@@ -1,0 +1,2821 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Harbor v2.15.4 taken apart, part 3: jobservice on gocraft/work and the two records of every job, the status hook, job credentials in Redis, schedules and the enqueuer, replication from planner to blob ladder, the proxy cache's push into itself, P2P preheat, failure and recovery, and what v2.16.0 changes."
+    />
+    <meta name="author" content="Suraj Sharma" />
+    <meta name="theme-color" content="#ffffff" />
+    <link rel="icon" href="../../assets/favicon.svg" />
+    <link rel="canonical" href="https://quirq.ai/harbor/jobs/" />
+    <meta property="og:title" content="Jobs that move bytes: jobservice, replication, proxy cache, preheat" />
+    <meta property="og:description" content="Part 3 of a four-part Harbor teardown at v2.15.4 (0a6bf30d): seventeen job types in one process, a job's state kept in Redis and Postgres and joined by a hook that checks no caller at v2.15.4 (fixed in v2.16.0, not in v2.15.5), policy IDs that collide, replication's 202 mount and silent skips, a proxy cache that downloads every missed blob twice and pushes it into its own /v2/, and preheat that matches nothing under content trust." />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://quirq.ai/harbor/jobs/" />
+    <meta property="og:image" content="https://quirq.ai/assets/og.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Jobs that move bytes: jobservice, replication, proxy cache, preheat" />
+    <meta name="twitter:description" content="Harbor v2.15.4 taken apart, part 3: jobservice, replication, the proxy cache and preheat, read from the source." />
+    <title>Jobs that move bytes: jobservice, replication, proxy cache, preheat — XO Research</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --paper: #ffffff;
+        --paper-soft: #f7f7f5;
+        --paper-warm: #fff8ea;
+        --ink: #252525;
+        --ink-soft: #4f4f4b;
+        --ink-faint: #777772;
+        --line: #deded9;
+        --line-dark: #b8b8b1;
+        --orange: #d98226;
+        --orange-soft: #f7e3c8;
+        --green: #367f59;
+        --green-soft: #dfede5;
+        --blue: #3c6f97;
+        --blue-soft: #e0ebf2;
+        --purple: #765b98;
+        --purple-soft: #ece6f3;
+        --red: #ad4b43;
+        --red-soft: #f3dfdc;
+        --sans:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu,
+          Cantarell, "Helvetica Neue", Arial, sans-serif;
+        --serif:
+          "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino,
+          Georgia, serif;
+        --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        --text: 704px;
+        --middle: 1000px;
+        --page: 1120px;
+        --shadow: 0 12px 38px rgba(30, 30, 25, 0.08);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--paper);
+        font-family: var(--sans);
+        font-size: 17px;
+        line-height: 1.62;
+        text-rendering: optimizeLegibility;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: inherit;
+        text-decoration-color: rgba(37, 37, 37, 0.32);
+        text-underline-offset: 0.18em;
+      }
+
+      a:hover {
+        text-decoration-color: currentColor;
+      }
+
+      ::selection {
+        color: var(--ink);
+        background: #f7dcb8;
+      }
+
+      :focus-visible {
+        outline: 3px solid rgba(217, 130, 38, 0.58);
+        outline-offset: 3px;
+      }
+
+      .threadbar {
+        display: flex;
+        min-height: 58px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        padding: 0 18px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .thread-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+        color: var(--ink);
+        font-size: 14px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+
+      .xo-logo {
+        display: block;
+        width: 34px;
+        height: 34px;
+        flex: 0 0 auto;
+      }
+
+      .thread-status {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10px;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+      }
+
+      .masthead {
+        padding: clamp(64px, 9vw, 110px) 24px clamp(36px, 5vw, 56px);
+        border-bottom: 1px solid var(--line);
+      }
+
+      .masthead-inner {
+        max-width: var(--middle);
+        margin: 0 auto;
+      }
+
+      .kicker {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin: 0 0 24px;
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .kicker::before {
+        width: 34px;
+        height: 2px;
+        background: currentColor;
+        content: "";
+      }
+
+      .masthead h1 {
+        margin: 0 0 22px;
+        font: 500 clamp(40px, 6vw, 68px) / 1.02 var(--serif);
+        letter-spacing: -0.042em;
+        max-width: 880px;
+      }
+
+      .dek {
+        max-width: 720px;
+        margin: 0;
+        color: var(--ink-soft);
+        font-family: var(--serif);
+        font-size: clamp(18px, 2vw, 21px);
+        letter-spacing: -0.01em;
+        line-height: 1.56;
+      }
+
+      .masthead-byline {
+        margin: 22px 0 0;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11px;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+      }
+
+      .status-pill {
+        display: inline-block;
+        padding: 2.5px 9px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        background: var(--paper-soft);
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 9px;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+        vertical-align: middle;
+        margin-left: 10px;
+      }
+
+      main {
+        max-width: var(--middle);
+        margin: 0 auto;
+        padding: 0 24px 80px;
+      }
+
+      .prose {
+        max-width: var(--text);
+      }
+
+      .prose p {
+        margin: 0 0 1.25em;
+      }
+
+      .prose p.lede {
+        font-family: var(--serif);
+        font-size: 19.5px;
+        color: var(--ink-soft);
+      }
+
+      h2 {
+        margin: 2.6em 0 0.7em;
+        font: 600 clamp(26px, 3.4vw, 34px) / 1.18 var(--sans);
+        letter-spacing: -0.028em;
+        scroll-margin-top: 24px;
+      }
+
+      h2 .secnum {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 0.62em;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        margin-right: 12px;
+        vertical-align: 0.18em;
+      }
+
+      h3 {
+        margin: 2em 0 0.6em;
+        font: 650 20px/1.3 var(--sans);
+        letter-spacing: -0.015em;
+        scroll-margin-top: 24px;
+      }
+
+      code {
+        font-family: var(--mono);
+        font-size: 0.86em;
+        background: var(--paper-soft);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 0.08em 0.35em;
+        white-space: nowrap;
+      }
+
+      pre {
+        overflow-x: auto;
+        margin: 1.4em 0;
+        padding: 18px 20px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--paper-soft);
+        font-family: var(--mono);
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      pre code {
+        background: none;
+        border: 0;
+        padding: 0;
+        white-space: pre;
+      }
+
+      .toc {
+        margin: clamp(36px, 5vw, 54px) 0 0;
+        padding: 26px 28px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--paper-soft);
+        max-width: var(--text);
+      }
+
+      .toc-title {
+        margin: 0 0 14px;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .toc ol {
+        margin: 0;
+        padding: 0 0 0 1.4em;
+        columns: 2;
+        column-gap: 36px;
+        font-size: 14.5px;
+        line-height: 1.9;
+      }
+
+      .toc a {
+        text-decoration: none;
+      }
+
+      .toc a:hover {
+        text-decoration: underline;
+      }
+
+      @media (max-width: 640px) {
+        .toc ol {
+          columns: 1;
+        }
+      }
+
+      .figure {
+        margin: 2.2em 0;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        overflow: hidden;
+        box-shadow: var(--shadow);
+        max-width: var(--middle);
+      }
+
+      .figure-head {
+        display: flex;
+        align-items: baseline;
+        gap: 14px;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--line);
+        background: var(--paper-soft);
+      }
+
+      .figure-label {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      .figure-title {
+        margin: 0;
+        font-size: 14.5px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      .figure-body {
+        padding: 22px;
+        overflow-x: auto;
+      }
+
+      .figure-caption {
+        margin: 0;
+        padding: 14px 20px 16px;
+        border-top: 1px solid var(--line);
+        color: var(--ink-faint);
+        font-size: 13.5px;
+        line-height: 1.6;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+        line-height: 1.55;
+      }
+
+      th {
+        text-align: left;
+        padding: 9px 12px;
+        border-bottom: 2px solid var(--line-dark);
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      td {
+        padding: 9px 12px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: top;
+      }
+
+      tr:last-child td {
+        border-bottom: 0;
+      }
+
+      td code {
+        white-space: nowrap;
+      }
+
+      .stack {
+        display: grid;
+        gap: 8px;
+        font-family: var(--mono);
+        font-size: 12.5px;
+      }
+
+      .stack-row {
+        display: grid;
+        grid-template-columns: 190px 1fr;
+        gap: 8px;
+        align-items: stretch;
+      }
+
+      .stack-cell {
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 11px 14px;
+        background: var(--paper);
+      }
+
+      .stack-cell.head {
+        background: var(--paper-soft);
+        color: var(--ink-soft);
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+      }
+
+      .stack-cell.hl-blue { background: var(--blue-soft); }
+      .stack-cell.hl-green { background: var(--green-soft); }
+      .stack-cell.hl-purple { background: var(--purple-soft); }
+      .stack-cell.hl-orange { background: var(--orange-soft); }
+      .stack-cell.hl-red { background: var(--red-soft); }
+
+      @media (max-width: 640px) {
+        .stack-row {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .callout {
+        margin: 1.8em 0;
+        padding: 18px 22px;
+        border-left: 3px solid var(--orange);
+        border-radius: 0 8px 8px 0;
+        background: var(--paper-warm);
+        max-width: var(--text);
+        font-size: 15.5px;
+      }
+
+      .callout p {
+        margin: 0 0 0.8em;
+      }
+
+      .callout p:last-child {
+        margin-bottom: 0;
+      }
+
+      .callout .k {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        display: block;
+        margin-bottom: 6px;
+      }
+
+      .tier-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 12px;
+      }
+
+      @media (max-width: 760px) {
+        .tier-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .tier-card {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 16px 18px;
+      }
+
+      .tier-card h4 {
+        margin: 0 0 4px;
+        font-size: 15px;
+        letter-spacing: -0.01em;
+      }
+
+      .tier-card .sub {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .tier-card p {
+        margin: 10px 0 0;
+        font-size: 13.5px;
+        color: var(--ink-soft);
+        line-height: 1.6;
+      }
+
+      .tier-card.ep { background: var(--blue-soft); }
+      .tier-card.se { background: var(--purple-soft); }
+      .tier-card.pr { background: var(--green-soft); }
+
+      /* ── Wide diagrams ─────────────────────────────────────── */
+
+      .figure.wide {
+        max-width: var(--page);
+        margin-left: calc((var(--text) - var(--page)) / 2);
+      }
+
+      @media (max-width: 1180px) {
+        .figure.wide {
+          max-width: 100%;
+          margin-left: 0;
+        }
+      }
+
+      .figure-body.plain {
+        padding: 0;
+      }
+
+      .figure svg {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+
+      .svg-lane { font: 600 11px var(--mono); fill: var(--ink-faint); letter-spacing: 0.06em; }
+      .svg-step { font: 500 12px var(--sans); fill: var(--ink); }
+      .svg-sub  { font: 400 10.5px var(--mono); fill: var(--ink-faint); }
+      .svg-num  { font: 700 10px var(--mono); fill: var(--orange); }
+      .svg-note { font: italic 11px var(--serif); fill: var(--ink-soft); }
+
+      /* ── Journey cards ─────────────────────────────────────── */
+
+      .journeys {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 12px;
+        margin: 1.8em 0;
+      }
+
+      @media (max-width: 700px) {
+        .journeys {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .jcard {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 15px 17px;
+        background: var(--paper-soft);
+      }
+
+      .jcard h4 {
+        margin: 0 0 3px;
+        font-size: 14.5px;
+        letter-spacing: -0.01em;
+      }
+
+      .jcard .who {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10px;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+      }
+
+      .jcard p {
+        margin: 9px 0 0;
+        font-size: 13px;
+        color: var(--ink-soft);
+        line-height: 1.55;
+      }
+
+      /* ── Measured-number strip ─────────────────────────────── */
+
+      .measured {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 1px;
+        margin: 1.8em 0;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        overflow: hidden;
+        background: var(--line);
+      }
+
+      @media (max-width: 760px) {
+        .measured {
+          grid-template-columns: repeat(2, 1fr);
+        }
+      }
+
+      .measured div {
+        background: var(--paper);
+        padding: 14px 16px;
+      }
+
+      .measured .n {
+        font-family: var(--mono);
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+
+      .measured .k {
+        margin-top: 5px;
+        color: var(--ink-faint);
+        font-size: 12px;
+        line-height: 1.45;
+      }
+
+      .footnote {
+        color: var(--ink-faint);
+        font-size: 13.5px;
+      }
+
+      .site-footer {
+        border-top: 1px solid var(--line);
+        padding: 26px 24px 54px;
+      }
+
+      .footer-inner {
+        max-width: var(--middle);
+        margin: 0 auto;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11.5px;
+        letter-spacing: 0.03em;
+      }
+
+      .footer-inner a {
+        color: var(--ink-soft);
+      }
+      /* ── Reading chrome: progress bar, floating TOC, contents rail ──────
+         Standard blocks lifted from what-is-quirq/index.html (the flagship).
+         Keep selectors and values in sync with writings/AGENTS.md §5. */
+
+      .progress {
+        position: fixed;
+        inset: 0 auto auto 0;
+        z-index: 100;
+        width: 0;
+        height: 3px;
+        background: linear-gradient(
+          90deg,
+          var(--orange),
+          #e5b73f,
+          var(--green),
+          var(--blue),
+          var(--purple)
+        );
+      }
+
+      .floating-toc {
+        position: fixed;
+        top: 12px;
+        left: 12px;
+        z-index: 90;
+        visibility: hidden;
+        opacity: 0;
+        transform: translateY(-6px);
+        transition:
+          opacity 150ms ease,
+          transform 150ms ease,
+          visibility 150ms;
+      }
+
+      .floating-toc.visible {
+        visibility: visible;
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      .toc-button {
+        display: flex;
+        max-width: min(340px, calc(100vw - 24px));
+        min-height: 30px;
+        align-items: center;
+        gap: 9px;
+        padding: 5px 10px;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.96);
+        box-shadow: 0 3px 14px rgba(30, 30, 25, 0.08);
+        cursor: pointer;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+
+      .toc-button-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .toc-menu {
+        position: absolute;
+        top: 38px;
+        left: 0;
+        display: none;
+        width: min(340px, calc(100vw - 24px));
+        max-height: min(70vh, 560px);
+        padding: 7px;
+        overflow-y: auto;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.98);
+        box-shadow: var(--shadow);
+      }
+
+      .floating-toc.open .toc-menu {
+        display: grid;
+      }
+
+      .toc-menu a {
+        padding: 8px 10px;
+        border-radius: 3px;
+        color: var(--ink-soft);
+        font-size: 12px;
+        line-height: 1.3;
+        text-decoration: none;
+      }
+
+      .toc-menu a:hover,
+      .toc-menu a.active {
+        color: var(--ink);
+        background: var(--paper-soft);
+      }
+
+      .toc-parent {
+        font-weight: 700;
+      }
+
+      .toc-subsections {
+        display: grid;
+        gap: 1px;
+        margin: 2px 0 5px 12px;
+        padding-left: 8px;
+        border-left: 1px solid var(--line);
+      }
+
+      .toc-subsections a {
+        padding-top: 7px;
+        padding-bottom: 7px;
+        font-size: 11px;
+      }
+
+      .contents-rail {
+        position: fixed;
+        top: 88px;
+        left: 20px;
+        z-index: 70;
+        width: 154px;
+        max-height: calc(100vh - 108px);
+        padding-right: 8px;
+        overflow-y: auto;
+        visibility: hidden;
+        opacity: 0;
+        transform: translateX(-8px);
+        transition:
+          opacity 180ms ease,
+          transform 180ms ease,
+          visibility 180ms;
+      }
+
+      .contents-rail.visible {
+        visibility: visible;
+        opacity: 1;
+        transform: translateX(0);
+      }
+
+      .contents-rail-title {
+        margin: 0 0 12px;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .contents-rail nav {
+        display: grid;
+        gap: 2px;
+        padding-left: 12px;
+        border-left: 1px solid var(--line);
+      }
+
+      .contents-rail a {
+        position: relative;
+        padding: 5px 0;
+        color: var(--ink-faint);
+        font-size: 11px;
+        line-height: 1.3;
+        text-decoration: none;
+        transition: color 140ms ease;
+      }
+
+      .contents-rail a::before {
+        position: absolute;
+        top: 9px;
+        left: -15px;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: transparent;
+        content: "";
+      }
+
+      .contents-rail a:hover,
+      .contents-rail a.active {
+        color: var(--ink);
+      }
+
+      .contents-rail a.active::before {
+        background: var(--orange);
+      }
+
+      .contents-parent {
+        color: var(--ink-soft);
+        font-weight: 700;
+      }
+
+      .contents-subsections {
+        display: grid;
+        gap: 1px;
+        margin: 1px 0 4px 5px;
+        padding-left: 9px;
+        border-left: 1px solid var(--line);
+      }
+
+      .contents-subsections a {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        font-size: 10.5px;
+      }
+
+      .contents-subsections a::before {
+        top: 8px;
+        left: -12px;
+      }
+
+      /* Wide screens: hide the floating TOC, shift the article clear of the
+         fixed rail (rail column ends at 174px; 184px = rail + 10px gap). */
+      @media (min-width: 1180px) {
+        .floating-toc {
+          display: none;
+        }
+
+        main {
+          margin-right: 0;
+          margin-left: calc(184px + max(0px, (100vw - 184px - var(--middle)) / 2));
+        }
+      }
+
+      /* Between 1180 and 1319px the negative pull of .figure.wide would slide
+         under the rail; clamp it to the main column in that band. */
+      @media (min-width: 1180px) and (max-width: 1319px) {
+        .figure.wide {
+          max-width: 100%;
+          margin-left: 0;
+        }
+      }
+
+      /* Narrow screens: no rail; the floating TOC takes over. */
+      @media (max-width: 1179px) {
+        .contents-rail {
+          display: none;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+
+        *,
+        *::before,
+        *::after {
+          scroll-behavior: auto !important;
+          transition-duration: 0.01ms !important;
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+        }
+      }
+
+      @media print {
+        .progress,
+        .floating-toc,
+        .contents-rail,
+        .threadbar {
+          display: none !important;
+        }
+      }
+      /* epistemic badges — see j-space/ */
+      .src, .recon {
+        display: inline-block;
+        margin-left: 4px;
+        padding: 1.5px 7px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        font-family: var(--mono);
+        font-size: 9px;
+        font-weight: 400;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+        white-space: nowrap;
+        vertical-align: 2px;
+      }
+      .src { background: var(--paper-soft); color: var(--ink-faint); }
+      .recon { background: var(--paper-warm); border-color: var(--orange-soft); color: #a8641a; }
+      .prose ul, .prose ol { max-width: var(--text); }
+      .prose li { margin: 0.35em 0; }
+    </style>
+  </head>
+  <body>
+    <div class="progress" aria-hidden="true"></div>
+    <header class="threadbar">
+      <a class="thread-brand" href="../../" aria-label="Writings, home">
+        <svg class="xo-logo" viewBox="0 0 500 500" role="img" aria-label="XO">
+          <polyline points="36.99 165.84 118.47 247.31 31.16 334.61" fill="none" stroke="#000" stroke-width="15.38"></polyline>
+          <polyline points="328.12 165.06 246.65 246.53 333.95 333.84" fill="none" stroke="#83d63a" stroke-width="15.38"></polyline>
+          <polyline points="380.51 165.06 461.99 246.53 374.68 333.84" fill="none" stroke="#83d63a" stroke-width="15.38"></polyline>
+          <polyline points="244.91 165.84 163.44 247.31 250.74 334.61" fill="none" stroke="#000" stroke-width="15.38"></polyline>
+        </svg>
+        <span>Writings</span>
+      </a>
+      <span class="thread-status">Suraj Sharma · XO Labs</span>
+    </header>
+
+    <div class="floating-toc" aria-label="Floating contents">
+      <button
+        class="toc-button"
+        type="button"
+        aria-expanded="false"
+        aria-controls="toc-menu"
+      >
+        <span aria-hidden="true">☰</span>
+        <span class="toc-button-label">01 · One process, one Redis, two ledgers</span>
+      </button>
+      <nav class="toc-menu" id="toc-menu" aria-label="Article sections">
+        <a class="toc-parent" href="#p3-one-process">01 · One process, one Redis, two ledgers</a>
+        <a class="toc-parent" href="#p3-scan-as-job">02 · The push becomes a job: submit, run, report</a>
+        <a class="toc-parent" href="#p3-schedules">03 · Schedules: a zset, a two-minute enqueuer, and a GC that is two jobs</a>
+        <a class="toc-parent" href="#p3-replication">04 · Replication: a planner in core, a copier in jobservice</a>
+        <a class="toc-parent" href="#p3-proxy-cache">05 · The proxy cache: no job, a push into itself</a>
+        <a class="toc-parent" href="#p3-preheat">06 · Preheat: telling Dragonfly to pull from Harbor</a>
+        <a class="toc-parent" href="#p3-failure">07 · When jobs fail, stop, or vanish</a>
+        <a class="toc-parent" href="#p3-v216">08 · Sidebar: what changes in v2.16.0</a>
+        <a class="toc-parent" href="#p3-sources">09 · Sources</a>
+      </nav>
+    </div>
+
+    <aside class="contents-rail" aria-label="Contents">
+      <p class="contents-rail-title">Contents</p>
+      <nav aria-label="Article contents">
+        <a href="#p3-one-process">01 · One process, one Redis</a>
+        <a href="#p3-scan-as-job">02 · The scan as a job</a>
+        <a href="#p3-schedules">03 · Schedules</a>
+        <a href="#p3-replication">04 · Replication</a>
+        <a href="#p3-proxy-cache">05 · The proxy cache</a>
+        <a href="#p3-preheat">06 · Preheat</a>
+        <a href="#p3-failure">07 · Failure and stop</a>
+        <a href="#p3-v216">08 · What v2.16.0 changes</a>
+        <a href="#p3-sources">09 · Sources</a>
+      </nav>
+    </aside>
+
+    <section class="masthead">
+      <div class="masthead-inner">
+        <p class="kicker">XO Labs · Languages & Tools</p>
+        <h1>Jobs that move bytes: jobservice, replication, proxy cache, preheat<span class="status-pill">Teardown</span></h1>
+        <p class="dek">
+          Harbor's background work runs as jobs in one separate process, each recorded twice and joined by an HTTP hook that checks no caller at v2.15.4. This third part of a four-part teardown follows library/hello:1.0 through a scan, a schedule, replication, a proxy-cache pull and a preheat, and what v2.16.0 changes.
+        </p>
+        <p class="masthead-byline">Suraj Sharma · XO Labs · 26 November 2026 · Subject: <code>harbor@0a6bf30d</code> (Harbor v2.15.4) · Part 3 of 4 · Read from the source; measured where this machine allows; upstream status as of 26 November 2026</p>
+      </div>
+    </section>
+
+    <main>
+      <nav class="toc" aria-label="Article sections">
+        <p class="toc-title">Contents</p>
+        <ol>
+          <li><a href="#p3-one-process">One process, one Redis, two ledgers</a></li>
+          <li><a href="#p3-scan-as-job">The push becomes a job: submit, run, report</a></li>
+          <li><a href="#p3-schedules">Schedules: a zset, a two-minute enqueuer, and a GC that is two jobs</a></li>
+          <li><a href="#p3-replication">Replication: a planner in core, a copier in jobservice</a></li>
+          <li><a href="#p3-proxy-cache">The proxy cache: no job, a push into itself</a></li>
+          <li><a href="#p3-preheat">Preheat: telling Dragonfly to pull from Harbor</a></li>
+          <li><a href="#p3-failure">When jobs fail, stop, or vanish</a></li>
+          <li><a href="#p3-v216">Sidebar: what changes in v2.16.0</a></li>
+          <li><a href="#p3-sources">Sources</a></li>
+        </ol>
+      </nav>
+
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              <span class="src">from the code</span> marks a fact read in the pinned source or its in-tree docs, cited
+              as <code>repo/path:lines</code>: Harbor v2.15.4 (<code>0a6bf30d</code>), harbor-helm v1.19.4,
+              harbor-scanner-trivy v0.39.1 and goharbor/distribution v2.8.3-harbor.2
+              (<code>distribution-harbor/</code>); the queue library goharbor/work v0.5.1-patch, robfig/cron v3.0.1
+              and doublestar v1.3.4 as Harbor's <code>go.mod</code> pins them; Harbor v2.16.0 and main only where they
+              are named, read in the 20 and 26 November re-checks. <span class="src">from the tests</span> marks
+              Harbor's own test fixtures and expectations, with the test file.
+              <span class="recon">measured here</span> marks a count, parse or computation made on the research
+              machine by a script or command named in the sentence (scripts under <code>lab/results/</code>), over the
+              pinned trees or over one index the demo served on 30 October 2026; or an anonymous, read-only response
+              from the public demo instance, demo.goharbor.io, and then the sentence says so. The demo captures in
+              this post date from 30 Oct 2026, when demo.goharbor.io ran the published v2.15.4 portal image; its core
+              version is not visible to anonymous callers (one of v2.13.6, v2.14.5, v2.14.6, v2.15.3 or v2.15.4, most
+              likely v2.15.4). By 13 Nov it had moved to a 2.16 portal, which it still serves on 26 Nov. Facts from
+              web pages (documentation, specifications, pull requests) carry no badge: the sentence names the page,
+              read on 30 October 2026 unless it gives another date. Nothing else ran: that machine has no container
+              runtime, so no Harbor component (jobservice and the registry included), Go code, Postgres, Valkey,
+              Dragonfly or Kraken ran there, and nothing here is a trace of a running Harbor.
+              <span class="recon">reconstruction</span> marks a request flow traced through the code, an example key,
+              row or payload written from it, or a judgement.
+            </p>
+            <p>
+              Findings link by global number to the register at the end of Part 4, with their class in the register's
+              own words: A, a latent bug; B, fixed upstream after the pin; C, doc or comment drift; D, a gotcha,
+              behaviour that is correct or defensible and still surprises; E, a behaviour change. Split labels such as
+              A/C or B/E are kept as verification left them, "A or D" marks a verdict left open, and "D → E" is a
+              gotcha at the pin that v2.16.0 changes. Every finding in this part was reasoned from the code or its
+              tests, not run, unless its sentence names the demo instance or a script. Upstream status is as of 26
+              November 2026 (fully re-checked on 20 November, main re-confirmed on 26 November) against v2.15.5
+              (released 12 November 2026, <code>8c17ef6e</code>), v2.16.0 (released 10 November 2026,
+              <code>e69b1bfa</code>) and main (<code>7ab87806</code>). "Still present" means present at all three, and
+              so is any finding linked without a status; "code unchanged" means present at v2.15.5, with the cited
+              code unchanged at v2.16.0 and on main but not re-read there; any other status, a fix included, is
+              spelled out where the finding is.
+            </p>
+            <p>
+              The running example is the collection's: a synthetic two-layer image pushed as
+              <code>library/hello:1.0</code>, then scanned, replicated to <code>dr.example.com</code>, pulled through
+              a proxy-cache project and garbage-collected. The research was done on 30 October 2026. This is Part 3 of
+              4 of <a href="../">Harbor, taken apart</a>. <a href="../shape/">Part 1</a> is the shape: the containers,
+              the proxy that owns every request, the token, one push and one pull. <a href="../artifacts/">Part 2</a>
+              follows the push into storage files and Postgres rows, quota and garbage collection.
+              <a href="../trust/">Part 4</a> covers identity, policy and the project, and ends with the findings
+              register.
+            </p>
+          </div>
+
+          <h2 id="p3-one-process"><span class="secnum">01</span>One process, one Redis, two ledgers</h2>
+          <p class="lede">
+            Every background job in Harbor, the scan, scheduled garbage collection, replication, preheat, a webhook
+            delivery, runs in one separate process, jobservice, on gocraft/work, a Redis-backed job-queue library for Go.
+            Each job is recorded twice, as a Redis hash in jobservice and a task row in core's Postgres (not Part 2's files
+            and rows), and only an HTTP hook joins them; at the pin it checks no caller (fixed in v2.16.0, not in v2.15.5).
+            Most surprises here follow from that split: statuses that lag or stick, work that dies with a process,
+            decrypted credentials parked in a Valkey with no password (still so in v2.16.0). The proxy cache is the
+            exception: it fills itself with no job, by pushing into core's own <code>/v2/</code>, inside the proxy that, the
+            collection argues, owns every request. <a href="../shape/#p1-a-push">Part 1</a> carried one push of
+            <code>library/hello:1.0</code> through that proxy and <a href="../artifacts/#p2-rows">Part 2</a> into files and
+            rows. This part follows what happens next with no client waiting: the scan, the scheduled garbage collection,
+            the replication to <code>dr.example.com</code>, a pull through a proxy-cache project, and a preheat.
+          </p>
+          <p>
+            Jobservice is its own Go binary with its own Redis database: number 2 under compose and number 1 under Helm,
+            which swaps it with the registry's (<code>harbor/make/photon/prepare/utils/configs.py:459-486</code>,
+            <code>harbor-helm/values.yaml:1176-1185</code>, <code>:1201-1210</code>) <span class="src">from the code</span>. Every jobservice
+            replica, core (for queue-pause flags) and the exporter share that database under one namespace,
+            <code>{harbor_job_service_namespace}</code>. Its main keys, with <code>{ns}</code> for the namespace:
+          </p>
+          <table>
+            <thead>
+              <tr><th>key</th><th>type</th><th>what it holds</th><th>lifetime</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>{ns}:job_stats:&lt;jobID&gt;</code></td><td>hash</td><td>one job: status, revision, ack, parameters</td><td>none until a final status, then 1 or 7 days</td></tr>
+              <tr><td><code>{ns}:jobs:&lt;type&gt;</code></td><td>list</td><td>queued job JSON with its args; core sets <code>:paused</code> beside it</td><td>until dequeued</td></tr>
+              <tr><td><code>{ns}:scheduled</code>, <code>{ns}:retry</code></td><td>zsets</td><td>jobs due later; retries with full args</td><td>until due</td></tr>
+              <tr><td><code>{ns}:period:policies</code></td><td>zset</td><td>periodic policies, scored by a numeric ID</td><td>until unscheduled</td></tr>
+            </tbody>
+          </table>
+          <p>
+            Two curiosities: the braces are a Redis Cluster hash tag (<code>harbor/src/jobservice/runtime/bootstrap.go:125-126</code>)
+            in a product with no Redis Cluster client (<code>gap-state-replicas/redis_keys.py</code>)
+            <span class="recon">measured here</span>, and the library is the fork goharbor/work v0.5.1-patch
+            (<code>harbor/src/go.mod:32</code>, <code>:219-225</code>).
+          </p>
+          <h3>Seventeen names, and what "priority" and "retry" mean</h3>
+          <p>
+            Seventeen names are registered at the pin: thirteen functional jobs, the <code>SCHEDULER</code> tick among them,
+            the <code>DEMO</code> sample and three legacy names kept since v2.2 (<code>bootstrap.go:314-338</code>;
+            <code>jobservice/job_knobs.py</code>) <span class="recon">measured here</span>. Each becomes a gocraft job type
+            with <code>MaxFails</code>, <code>MaxConcurrency</code>, a priority and <code>SkipDead: true</code>, so an
+            exhausted job never lands in gocraft's dead set
+            (<code>harbor/src/jobservice/worker/cworker/c_worker.go:431-438</code>). Figure 1 is the
+            table.
+          </p>
+          <p>
+            Two knobs mean less than their names. Priority is a weighted random shuffle, so a heavier queue is only likelier
+            to go first, whatever the comment's "always process X jobs before Y jobs" says
+            (<code>harbor/src/jobservice/job/priority.go:24-26</code>; <a href="../trust/#D154">D154</a>, class C, present
+            at v2.15.5 and on main, code unchanged at v2.16.0); and every job weighs 1000 except <code>DEMO</code> and <code>SLACK</code>, at 1
+            (<code>priority.go:40-53</code>) <span class="src">from the code</span>. Retries are gocraft's automatic ones: a
+            failed job runs again while <code>MaxFails − Fails &gt; 0</code>. Harbor turns <code>ShouldRetry() == false</code>
+            into an absurd fail count (<code>harbor/src/jobservice/runner/redis.go:250-257</code>):
+          </p>
+<pre><code>func (rj *RedisJob) retry(j job.Interface, wj *work.Job) {
+	if !j.ShouldRetry() {
+		// Cancel retry immediately
+		// Make it big enough to avoid retrying
+		wj.Fails = 10000000000
+		return
+	}
+}</code></pre>
+          <p>
+            So retention declares three runs and gets one (<code>harbor/src/pkg/retention/job.go:49-61</code>). A
+            replication that keeps failing is retried twice, 16–74 s after the first failure and 31–118 s after the second
+            (<code>jobservice/sched_math.py</code>) <span class="recon">measured here</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-job-catalogue">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">The seventeen job names at the pin, with the knobs gocraft runs them by</p>
+            </div>
+            <div class="figure-body plain">
+              <table style="font-size: 13px">
+                <thead>
+                  <tr><th>job</th><th>MaxFails</th><th>MaxConcurrency</th><th>ShouldRetry()</th><th>runs</th><th>credential in<br>parameters</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>IMAGE_SCAN</code></td><td>1</td><td>0</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>scanner registration, robot secret</td></tr>
+                  <tr><td><code>GARBAGE_COLLECTION</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>registry Redis URL</td></tr>
+                  <tr><td><code>REPLICATION</code></td><td>3</td><td>0</td><td>true</td><td>3</td><td>both endpoints' secrets</td></tr>
+                  <tr><td><code>RETENTION</code></td><td>3</td><td>0</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>P2P_PREHEAT</code></td><td>1</td><td>0</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>provider credentials, pull token</td></tr>
+                  <tr><td><code>WEBHOOK</code></td><td>env, 3</td><td>0</td><td>true</td><td>3</td><td>Authorization header, address</td></tr>
+                  <tr><td><code>SLACK</code></td><td>env, 3</td><td style="background: var(--purple-soft)">1</td><td>true</td><td>3</td><td>the Slack URL, itself the secret</td></tr>
+                  <tr><td><code>PURGE_AUDIT_LOG</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>SCAN_DATA_EXPORT</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>true</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>SYSTEM_ARTIFACT_CLEANUP</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>true</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>EXECUTION_SWEEP</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>AUDIT_LOGS_GDPR_COMPLIANT</code></td><td>3</td><td style="background: var(--purple-soft)">1</td><td>true</td><td>3</td><td>—</td></tr>
+                  <tr><td><code>SCHEDULER</code></td><td>3</td><td>0</td><td>true</td><td>3</td><td>—</td></tr>
+                  <tr><td><code>DEMO</code></td><td>3</td><td style="background: var(--purple-soft)">1</td><td>true</td><td>3</td><td>— (debug sample)</td></tr>
+                  <tr><td><code>IMAGE_REPLICATE</code>, <code>IMAGE_GC</code>, <code>IMAGE_SCAN_ALL</code></td><td>3</td><td>0</td><td>true</td><td>—</td><td>— (legacy)</td></tr>
+                  <tr><td style="border-top: 2px dashed var(--line-dark)"><code>EVENT_REPLICATION</code></td><td style="border-top: 2px dashed var(--line-dark)">3</td><td style="border-top: 2px dashed var(--line-dark)">0</td><td style="border-top: 2px dashed var(--line-dark)">true</td><td style="border-top: 2px dashed var(--line-dark)">3</td><td style="border-top: 2px dashed var(--line-dark)">as <code>REPLICATION</code>; new in v2.16.0</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Orange: runs once; <code>SCAN_DATA_EXPORT</code> and <code>SYSTEM_ARTIFACT_CLEANUP</code> say
+              <code>ShouldRetry()</code> true, but <code>MaxFails</code> 1 wins, one of D164's oddities. Purple: one at a
+              time per Redis; <code>MaxConcurrency</code> 0 means no cap. "env, 3":
+              <code>JOBSERVICE_WEBHOOK_JOB_MAX_RETRY</code>, 3 by default. Knobs from <code>jobservice/job_knobs.py</code>
+              <span class="recon">measured here</span>; credentials are <code>gap-secrets/job_params.py</code>'s parameter
+              keys, annotated by hand <span class="recon">reconstruction</span>. Dashed: the same script on the v2.16.0-rc1
+              tree; no jobservice file changed by GA.
+            </p>
+          </figure>
+
+          <p>
+            Webhook deliveries are jobs too: one <code>WEBHOOK</code> or <code>SLACK</code> job, with its own execution
+            and task, per policy and target, carrying the target's <code>Authorization</code> header in its parameters
+            (<code>harbor/src/controller/event/handler/util/util.go:39-63</code>,
+            <code>harbor/src/pkg/notifier/handler/notification/http_handler.go:56-93</code>). Both take
+            <code>MaxFails</code> from <code>notification.webhook_job_max_retry</code> in harbor.yml, three attempts by
+            default (<code>harbor/src/jobservice/job/impl/notification/webhook_job.go:37-49</code>)
+            <span class="src">from the code</span>. At a weight of 1 against 1000, a waiting Slack message is fetched
+            first about once in a thousand fetches during a scan backlog <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Two records and a hook</h3>
+          <p>
+            A job exists twice. In Redis it is the hash <code>{ns}:job_stats:&lt;jobID&gt;</code>, written in a
+            <code>MULTI</code> with an in-progress count (<code>harbor/src/jobservice/job/tracker.go:304-374</code>). Its
+            <code>revision</code>, a Unix timestamp in seconds set at the first save and at every reset, orders every later
+            write. Statuses are <code>Pending</code> 0, <code>Scheduled</code> 1, <code>Running</code> 2, and
+            <code>Stopped</code>, <code>Error</code> and <code>Success</code>, which share 3
+            (<code>harbor/src/jobservice/job/status.go:49-69</code>). Every status change goes through one Lua
+            compare-and-set (<code>harbor/src/jobservice/common/rds/scripts.go:76-78</code>):
+          </p>
+<pre><code>  -- set same status repeatedly is allowed
+  if rev &lt; aRev or ( rev == aRev and (code &lt; aCode or st == ARGV[1])) then
+    redis.call('hmset', KEYS[1], 'status', ARGV[1], 'update_time', ARGV[3])</code></pre>
+          <p>
+            At one revision, then, only a higher code or the same status again is written: a final status cannot replace
+            another. The same script gives the hash its first expiry, and only at
+            a final status: 86,400 s for <code>Success</code> or <code>Stopped</code>, 604,800 s for <code>Error</code>
+            (<code>scripts.go:88-93</code>) <span class="src">from the code</span>. Until then the hash, parameters
+            included, has none, which matters in §02.
+          </p>
+          <p>
+            In core's Postgres the same job is a <code>task</code> row under an <code>execution</code>, whose vendor type
+            names the kind of work (<code>IMAGE_SCAN</code>, <code>REPLICATION</code>, <code>SCHEDULER</code>, …); both
+            tables come from the v2.1.0 migration (<code>harbor/make/migrations/postgresql/0040_2.1.0_schema.up.sql:6-35</code>).
+            The hook joins them: every transition is POSTed as a <code>StatusChange</code> to
+            <code>&lt;core&gt;/service/notifications/tasks/&lt;taskID&gt;</code>, synchronously on the worker goroutine with a
+            30-second timeout (<code>tracker.go:468-491</code>, <code>harbor/src/jobservice/hook/hook_client.go:67-70</code>).
+            Core repeats the ordering rule in two SQL statements, a <code>run_count</code> bump guarded by
+            <code>status_revision &lt; ?</code> and then the status compare-and-set
+            (<code>harbor/src/pkg/task/dao/task.go:174-206</code>) <span class="src">from the code</span>. Figure
+            2 shows both.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-two-ledgers">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">One job, two records: jobservice's Redis hash and core's task row, joined only by the status hook</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 500" style="min-width: 700px" role="img" aria-label="Left, jobservice's Redis: the hash ns job_stats jobID with fields status, revision, ack, parameters and web_hook_url, written only through a Lua compare-and-set that writes a newer revision always and, at the same revision, only a higher status code or the same status again; no TTL until a final status, then one or seven days. Middle, a thick arrow: the status hook, a POST to core's service notifications tasks path, synchronous with a 30 second timeout. Right, core's Postgres: the task row with job_id, status_code, status_revision and run_count, updated by two SQL statements, belonging to an execution whose status is derived from its tasks. Bottom right, a key in core's Redis database 0 marks the execution outdated; a refresher on every core replica reads it every 30 seconds.">
+                <defs>
+                  <marker id="fig-p3-two-ledgers-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-two-ledgers-fx" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p3-two-ledgers-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">JOBSERVICE · ITS OWN REDIS DB</text>
+                <text x="20" y="42" class="svg-sub">{ns} = {harbor_job_service_namespace}</text>
+                <rect x="20" y="54" width="360" height="168" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="34" y="76" class="svg-step">{ns}:job_stats:&lt;jobID&gt;  (hash)</text>
+                <text x="34" y="102" class="svg-sub">status</text>
+                <text x="140" y="102" class="svg-sub">Pending … Running, then final</text>
+                <text x="34" y="126" class="svg-sub">revision</text>
+                <text x="140" y="126" class="svg-sub">unix seconds, new per reset</text>
+                <text x="34" y="150" class="svg-sub">ack</text>
+                <text x="140" y="150" class="svg-sub">status core took on a first send</text>
+                <text x="34" y="174" class="svg-sub">parameters</text>
+                <text x="140" y="174" class="svg-sub">job JSON, credentials too</text>
+                <text x="34" y="198" class="svg-sub">web_hook_url</text>
+                <text x="140" y="198" class="svg-sub">core's URL for this task</text>
+                <rect x="20" y="238" width="360" height="40" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="34" y="263" class="svg-sub">{ns}:job_track:inprogress  job → count</text>
+                <rect x="20" y="300" width="360" height="92" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="34" y="322" class="svg-step">Lua compare-and-set</text>
+                <text x="34" y="344" class="svg-sub">newer revision: always written</text>
+                <text x="34" y="362" class="svg-sub">same revision: only a higher status code,</text>
+                <text x="34" y="380" class="svg-sub">or the same status again</text>
+                <path d="M200,300 L200,280" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p3-two-ledgers-fx)" fill="none"/>
+                <path d="M380,337 L410,337 L410,140 L382,140" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p3-two-ledgers-fx)" fill="none"/>
+                <text x="20" y="418" class="svg-note">So at one revision Stopped, Error and Success, all code 3,</text>
+                <text x="20" y="436" class="svg-note">cannot replace one another. TTL: none until a final status;</text>
+                <text x="20" y="454" class="svg-note">then Success or Stopped 86,400 s, Error 604,800 s.</text>
+
+                <line x1="382" y1="96" x2="696" y2="96" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-two-ledgers-ctl)"/>
+                <text x="555" y="62" text-anchor="middle" class="svg-step">the status hook</text>
+                <text x="555" y="84" text-anchor="middle" class="svg-sub">POST /service/notifications/tasks/&lt;id&gt;</text>
+                <text x="555" y="116" text-anchor="middle" class="svg-sub">StatusChange JSON, on the worker</text>
+                <text x="555" y="134" text-anchor="middle" class="svg-sub">goroutine, 30 s client timeout</text>
+                <text x="555" y="160" text-anchor="middle" class="svg-note">no caller check at the pin (§02)</text>
+
+                <text x="700" y="24" class="svg-lane">CORE · POSTGRES AND REDIS DB 0</text>
+                <rect x="700" y="54" width="360" height="132" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="714" y="76" class="svg-step">task  (one per jobservice job)</text>
+                <text x="714" y="98" class="svg-sub">job_id, status, status_code</text>
+                <text x="714" y="120" class="svg-sub">status_revision, run_count</text>
+                <text x="714" y="146" class="svg-sub">1. run_count+1 if revision is newer</text>
+                <text x="714" y="166" class="svg-sub">2. status if newer, or same and higher</text>
+                <line x1="880" y1="186" x2="880" y2="216" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-two-ledgers-data)"/>
+                <text x="890" y="206" class="svg-sub">N tasks, 1 execution</text>
+                <rect x="700" y="218" width="360" height="96" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="714" y="240" class="svg-step">execution  (vendor IMAGE_SCAN, …)</text>
+                <text x="714" y="264" class="svg-sub">status derived from its tasks:</text>
+                <text x="714" y="284" class="svg-sub">any open task → Running, else Error,</text>
+                <text x="714" y="302" class="svg-sub">else Stopped, else Success</text>
+                <rect x="700" y="356" width="360" height="62" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="714" y="380" class="svg-sub">cache:execution:id:&lt;n&gt;:vendor:&lt;T&gt;:</text>
+                <text x="714" y="400" class="svg-sub">status_outdate  (deleted after refresh)</text>
+                <path d="M700,170 L676,170 L676,387 L698,387" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p3-two-ledgers-fx)" fill="none"/>
+                <text x="664" y="300" text-anchor="end" class="svg-note">hook handler</text>
+                <text x="664" y="318" text-anchor="end" class="svg-note">flags the execution</text>
+                <path d="M1040,356 L1040,316" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p3-two-ledgers-fx)" fill="none"/>
+                <text x="1030" y="340" text-anchor="end" class="svg-note">every 30 s, on every core</text>
+
+                <text x="20" y="488" class="svg-note">Thick black: the hook call. Dashed purple: state written as a side effect. Thin blue: a row reference. Names and constants from the code; the drawing is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The hook is the only join. Each side orders writes by the same revision, so a late, repeated or reordered
+              hook is settled by its revision and status code, not by when it arrives. Names and constants
+              <span class="src">from the code</span>; the layout is a reconstruction.
+            </p>
+          </figure>
+
+          <p>
+            An execution's status is derived from its tasks under an optimistic revision
+            (<code>harbor/src/pkg/task/dao/execution.go:224-287</code>), and by default asynchronously: the hook handler drops
+            a <code>status_outdate</code> key into core's Redis, and a loop scans for those keys every 30 s, deleting each
+            after its refresh (<code>execution.go:40-45</code>, <code>:453-486</code>, <code>:543</code>;
+            <code>harbor/src/lib/config/metadata/metadatalist.go:199</code>). Every core replica runs that loop with no lock, as its own
+            comment admits (<code>execution.go:501-505</code>; <a href="../trust/#D32">D32</a>, class B/E). v2.16.0 and main,
+            not v2.15.5, drain one Redis set with <code>SPOP</code> instead, so each execution goes to one replica. It never
+            reads the old keys: an execution whose last hook landed just before the upgrade keeps its status, and a
+            <code>Running</code> one stays so until §07's 168-hour sweep rule <span class="recon">reconstruction</span>.
+          </p>
+
+          <h2 id="p3-scan-as-job"><span class="secnum">02</span>The push becomes a job: submit, run, report</h2>
+          <p>
+            In the running example, <code>library</code> has scan-on-push on. The push event runs it in a background
+            goroutine (<code>harbor/src/controller/event/handler/internal/artifact.go:288-305</code>), which creates one
+            <code>IMAGE_SCAN</code> execution for <code>hello:1.0</code> and one task per scanned artifact; only
+            <code>IMAGE</code>-typed artifacts are ever offered to a scanner (<code>harbor/src/controller/scan/checker.go:123-134</code>). Each task
+            mints a project robot for the scanner to pull with, which never expires and is deleted only when the scan's
+            final hook arrives; a failed delete is just logged (<code>harbor/src/controller/scan/base_controller.go:851-893</code>,
+            <code>:966-993</code>, <code>harbor/src/controller/scan/callback.go:86-103</code>; <a href="../trust/#D233">D233</a>, class D)
+            <span class="src">from the code</span>. What the scan does with that robot and its reports is
+            <a href="../trust/#p4-scanning">Part 4</a>'s. This section follows Harbor's job.
+          </p>
+          <h3>Submit</h3>
+          <p>
+            <code>task.Create</code> writes a <code>Pending</code> task row, submits the job, then writes the returned job ID
+            back; a failed submit deletes the row (<code>harbor/src/pkg/task/task.go:104-138</code>). The body names the job,
+            its parameters, the hook URL and a kind: <code>Generic</code> here, run once, where <code>Scheduled</code> runs
+            once later and <code>Periodic</code> on a cron (<code>harbor/src/jobservice/job/models.go:30-48</code>).
+            It goes to <code>POST /api/v1/jobs</code>, one of eight jobservice routes that all demand
+            <code>Authorization: Harbor-Secret &lt;CORE_SECRET&gt;</code>, compared in constant time, except
+            <code>/api/v1/stats</code> (<code>harbor/src/jobservice/api/router.go:73-105</code>,
+            <code>authenticator.go:28-75</code>) <span class="src">from the code</span>. Core's own comment at the submit names the race this starts
+            (<code>harbor/src/pkg/task/task.go:112-116</code>):
+          </p>
+<pre><code>	// submit job to jobservice
+	// As all database operations are in a transaction which is committed until API returns,
+	// when the job is submitted to the jobservice and running, the task record may not
+	// insert yet, this will cause the status hook handler returning 404, and the jobservice
+	// will re-send the status hook again</code></pre>
+          <p>
+            The 404 is deliberate: core's hook handler does not swallow the not-found error, so jobservice retries until the
+            row commits (<code>harbor/src/server/handler/job_status_hook.go:45-58</code>). Jobservice has a race of its own.
+            <code>LaunchJob</code> enqueues into gocraft first and saves the stats hash second
+            (<code>harbor/src/jobservice/core/controller.go:65-97</code>), so a fast worker can dequeue a job whose stats do
+            not exist yet. The runner absorbs that by looking the job up as many as seven times, waiting 500, 1,055, 1,388,
+            1,499, 1,388 and 1,055 ms between tries, a parabola, −111x² + 666x + 500 (<code>harbor/src/jobservice/runner/redis.go:264-274</code>),
+            6,885 ms in all (<code>:38-41</code>, <code>:84-115</code>; <code>jobservice/sched_math.py</code>)
+            <span class="recon">measured here</span>. If the stats never appear it sets the fail count to ten billion, so
+            gocraft never retries, and leaves what the code's comment calls a zombie, "pending forever"
+            (<code>redis.go:110-112</code>).
+          </p>
+          <h3>Run</h3>
+          <p>
+            Once found, the stored status decides. <code>Pending</code> or <code>Scheduled</code> runs; <code>Stopped</code>
+            and <code>Success</code> exit silently; <code>Running</code> or <code>Error</code> means a crash or a retry, so
+            the hash is reset to a new revision first (<code>redis.go:172-205</code>). Every run gets a new zero-valued job
+            struct made by reflection (<code>harbor/src/jobservice/runner/wrapper.go:24-34</code>) and a job context that
+            reloads core's full configuration over REST (<code>harbor/src/jobservice/job/impl/context.go:104-142</code>). A
+            panic inside <code>Run</code> becomes an ordinary error carrying up to 1 MiB of stack
+            (<code>redis.go:160-169</code>). The outcome is decided after <code>Run</code> returns: an error is
+            <code>Error</code>, and nil is <code>Success</code> unless someone set <code>Stopped</code> meanwhile
+            (<code>redis.go:117-158</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>Report: a hook that asks nobody</h3>
+          <p>
+            Each transition goes back to core as the hook of §01, with the whole stats record as <code>metadata</code>. On
+            core it lands in <code>HookHandler.Handle</code>, which finds the task by the job ID in the body, or by
+            <code>metadata.upstream_job_id</code> for a periodic execution, and not by the task ID in the URL
+            (<code>harbor/src/pkg/task/hook.go:61-83</code>). At the pin nothing in front of that asks who is calling. The
+            handler decodes and applies (<code>harbor/src/server/handler/job_status_hook.go:37-45</code>):
+          </p>
+<pre><code>func (j *jobStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+
+	sc := &amp;job.StatusChange{}
+	if err := json.NewDecoder(r.Body).Decode(sc); err != nil {
+		libhttp.SendError(w, err)
+		return
+	}
+	if err := j.handler.Handle(r.Context(), sc); err != nil {</code></pre>
+          <p>
+            That is <a href="../trust/#D27">D27</a>, class B: fixed in v2.16.0 and on main, not in v2.15.5. The missing
+            gate is the caller check in <code>ServeHTTP</code>; the route sits under <code>/service/</code>, which the CSRF
+            middleware skips for requests that carry no session (<code>harbor/src/server/middleware/csrf/csrf.go:94-102</code>)
+            <span class="src">from the code</span>. A caller who reaches it can rewrite one task's status and counts, since
+            the body's job ID picks the task. The precondition is network reach to core's <code>/service/</code>
+            path plus a job ID; IDs are 24 random hex characters, but project developers can read some
+            (<a href="../trust/#p4-every-door">Part&nbsp;4</a> has where). Only a v2.15.x install, v2.15.5 included, behind
+            the chart's ingress or Gateway API route is exposed; compose and the chart's own nginx answer 404 for
+            <code>/service/notifications</code> before core (<a href="../shape/#p1-no-road">Part&nbsp;1</a> has the
+            exposure and a stopgap). This is reasoned from the code, not run <span class="recon">reconstruction</span>. The
+            fix is v2.16.0: every hook route requires the solution user, the identity jobservice's own secret carries,
+            bodies without a job ID or metadata are refused, and <code>/tasks/:id</code> is bound to its task
+            (<code>7396332d</code>, <a href="https://github.com/goharbor/harbor/pull/24137">#24137</a>).
+          </p>
+          <h3>The parameters, and where copies sit</h3>
+          <p>
+            The scan job's parameters carry the robot's plaintext secret and the scanner registration with its access
+            credential decrypted (<code>base_controller.go:944-957</code>). Jobservice stores parameters as one JSON string in
+            the <code>job_stats</code> hash, which has no expiry until a final status
+            (<code>harbor/src/jobservice/job/tracker.go:334-338</code>) <span class="src">from the code</span>. Six of the
+            thirteen functional job kinds carry a credential this way (keys from <code>gap-secrets/job_params.py</code>
+            <span class="recon">measured here</span>, marked by hand <span class="recon">reconstruction</span>). The copies, for any of them:
+          </p>
+          <table>
+            <thead>
+              <tr><th>copy</th><th>lifetime</th><th>who can read it</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>parameters</code> in <code>job_stats</code></td><td>no expiry until final, then 1 or 7 days</td><td>jobservice; core via <code>GET /api/v1/jobs/{id}</code>; the exporter's connection; anything on the internal network</td></tr>
+              <tr><td>queue and retry entries</td><td>until dequeued or re-run</td><td>the same</td></tr>
+              <tr><td>a unique job's key name (preheat only)</td><td>24 h, or until a worker takes it</td><td>the same</td></tr>
+              <tr><td>jobservice's log at <code>log_level: debug</code></td><td>log retention</td><td>log readers</td></tr>
+            </tbody>
+          </table>
+          <p>
+            "Anything on the internal network" is literal: the bundled Valkey has no password in either installer.
+            <code>prepare</code> leaves it empty, the shipped Valkey config turns protected mode off and leaves
+            <code>requirepass</code> commented out, and Helm's helper returns an empty password for the internal one
+            (<code>configs.py:459-467</code>, <code>harbor/make/photon/valkey/redis.conf:88</code>, <code>:500</code>,
+            <code>harbor-helm/templates/_helpers.tpl:182-186</code>) <span class="src">from the code</span>. Together that is
+            <a href="../trust/#D179">D179</a>, class D, present at v2.15.5, v2.16.0 and on main. Compose publishes no Redis
+            port to the host and the chart ships no NetworkPolicy, so the exposure is to whatever shares the internal
+            network. On an install of your own, count the <code>job_stats</code> hashes, as Sources does, but never print
+            one: its parameters come back decrypted. <a href="../trust/#p4-secrets">Part 4</a> has the rest of Harbor's
+            secrets.
+          </p>
+          <p>
+            The scanner keeps a queue of its own. The Trivy adapter queues in Redis database 5, and with two or more adapter
+            replicas its per-job lock is taken at dequeue, lasts 5 minutes and is never released, so a backlog can scan one
+            job twice (<code>harbor-scanner-trivy/pkg/queue/worker.go:42-95</code>; <a href="../trust/#D24">D24</a>, class
+            A or D; the code is confirmed, the outcome plausible and not run).
+          </p>
+
+          <h2 id="p3-schedules"><span class="secnum">03</span>Schedules: a zset, a two-minute enqueuer, and a GC that is two jobs</h2>
+          <p>
+            Harbor does not use gocraft's periodic enqueuer or its manual-retry call (<code>RetryJob</code> returns "not
+            implemented"); periodic work goes through Harbor's own <code>period</code> package
+            (<code>harbor/src/jobservice/worker/cworker/c_worker.go:256-265</code>, <code>:374-376</code>). A cron has six
+            fields, seconds first, parsed by robfig/cron v3.0.1 (<code>harbor/src/common/utils/utils.go:328-330</code>). A
+            periodic policy is a JSON blob stored as a member of the zset <code>{ns}:period:policies</code>, and its score
+            doubles as the policy's numeric ID (<code>harbor/src/jobservice/period/basic_scheduler.go:91-98</code>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>	pid := time.Now().Unix() + rand.Int63n(10)
+
+	// Save to redis db
+	if _, err := conn.Do("ZADD", rds.KeyPeriodicPolicy(bs.namespace), pid, rawJSON); err != nil {
+		return -1, err
+	}
+
+	return pid, nil</code></pre>
+          <p>
+            <code>Schedule</code> runs the first enqueue round for the new policy before that <code>ZADD</code>
+            (<code>basic_scheduler.go:82-88</code>). After that one node enqueues per round: it must win
+            <code>SET {ns}:period:lock &lt;nodeID&gt; NX EX 30</code> and find the last round more than 2 minutes old, and it
+            releases the lock with a <code>GET</code> and then a <code>DEL</code>, not atomically
+            (<code>harbor/src/jobservice/period/enqueuer.go:259-287</code>,
+            <code>harbor/src/jobservice/common/rds/utils.go:113-139</code>; one of the small oddities in
+            <a href="../trust/#D164">D164</a>, class D, present at v2.15.5 and on main, code unchanged at v2.16.0). The loop sleeps about two minutes: 117–121 s
+            after a miss, 123–127 s after a hit. The comment promises a random <code>[0,8)</code> seconds; the code draws
+            <code>rand.Intn(5)</code> (<code>enqueuer.go:115-134</code>; <code>jobservice/sched_math.py</code>)
+            <span class="recon">measured here</span>.
+          </p>
+          <p>
+            Each round turns every fire time in the next 4 minutes into a gocraft job in the <code>{ns}:scheduled</code>
+            zset, scored by the fire epoch, each with a stats hash of its own named <code>&lt;policyID&gt;@&lt;epoch&gt;</code>
+            (<code>enqueuer.go:170-251</code>). At start the scheduler deletes scheduled jobs more than 4 minutes overdue, so
+            runs missed while jobservice was down are dropped, not caught up (<code>basic_scheduler.go:57-65</code>,
+            <code>:209-240</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Two controls reach further than they look. Pausing the <code>SCHEDULER</code> queue in the portal's Job Service
+            Dashboard pauses every schedule in Harbor at once, because the "schedules paused" flag is literally that queue's
+            status (<code>harbor/src/controller/jobservice/schedule.go:95-103</code>); a pause is a
+            <code>{ns}:jobs:&lt;type&gt;:paused</code> flag plus a <code>job_queue_status</code> row
+            (<code>harbor/src/controller/jobmonitor/monitor.go:306-325</code>). And at boot a sync worker on every
+            jobservice replica copies paused queues and schedules from Postgres back into Redis, re-creating any
+            <code>SCHEDULER</code> policy Redis has lost (<code>harbor/src/jobservice/sync/schedule.go:188-273</code>)
+            <span class="src">from the code</span>; §07 shows where that restore goes wrong.
+          </p>
+          <h3>Two ways to lose a schedule</h3>
+          <p>
+            Unscheduling removes by score, which is the ID (<code>harbor/src/jobservice/period/basic_scheduler.go:160-162</code>):
+          </p>
+<pre><code>	// REM from redis db
+	// Accurately remove the item with the specified score
+	removed, err := redis.Int64(conn.Do("ZREMRANGEBYSCORE", rds.KeyPeriodicPolicy(bs.namespace), numericID, numericID))</code></pre>
+          <p>
+            Any other policy that drew the same number goes with it. Policies created less than 10 s apart can share an ID:
+            two in the same second do with probability 0.10, five with 0.70 (<code>sched_math.py</code>)
+            <span class="recon">measured here</span>. That is <a href="../trust/#D143">D143</a>, class A, present at
+            v2.15.5, v2.16.0 and on main. Core's own pair is the case to watch: it creates two system schedules back to back
+            at start-up, system-artifact cleanup and then the execution sweep, and re-creates the sweep whenever its cron
+            string changes (<code>harbor/src/core/main.go:314-325</code>,
+            <code>harbor/src/controller/task/sweep.go:101-113</code>). If the two drew one ID, changing the sweep's cron
+            removes the cleanup schedule from Redis as well, until the sync worker restores it at the next jobservice
+            start <span class="recon">reconstruction</span>. Several cores booting at once add nothing here, because
+            <code>schedule</code> has been <code>UNIQUE (vendor_type, vendor_id)</code> since 2.2.0
+            (<code>0050_2.2.0_schema.up.sql:295-296</code>). How often the two collide was not measured; Sources has a
+            read-only check that finds a shared score.
+          </p>
+          <p>
+            A cron that can never fire is the other trap. <code>0 0 3 30 2 *</code>, 30 February, parses. robfig's
+            <code>Next</code> gives up after searching five years and returns the zero time, which is always before the
+            horizon (<code>harbor/src/jobservice/period/enqueuer.go:162-170</code>) <span class="src">from the code</span>:
+          </p>
+<pre><code>	horizon := nowTime.Add(enqueuerHorizon)
+	schedule, err := comUtils.CronParser().Parse(p.CronSpec)
+	if err != nil {
+		// The cron spec should be already checked at upper layers.
+		// Just in cases, if error occurred, ignore it
+		e.lastEnqueueErr = err
+		logger.Errorf("Invalid corn spec in periodic policy %s %s: %s", lib.TrimLineBreaks(p.JobName), p.ID, err)
+	} else {
+		for t := schedule.Next(nowTime); t.Before(horizon); t = schedule.Next(t) {</code></pre>
+          <p>
+            The loop never ends. Because <code>Schedule</code> runs that first round before its <code>ZADD</code>, the spin
+            is in the jobservice call that submits the schedule: it never returns, never stores the policy, and rewrites
+            one stats hash in Redis on every pass until jobservice restarts, a "CPU spin" in the fix's own title; what core
+            then sees was not traced. This is reasoned from the code, not run <span class="recon">reconstruction</span>. That is
+            <a href="../trust/#D150">D150</a>, class B: fixed in v2.16.0 and on main by <code>bcea998e</code>
+            (<a href="https://github.com/goharbor/harbor/pull/23925">#23925</a>), which stops at a zero time and rejects
+            unreachable crons at validation; not in v2.15.5.
+          </p>
+          <h3>Core's half: a row, a check-in and a callback</h3>
+          <p>
+            On core's side a schedule is a row plus a periodic job. <code>Schedule</code> writes the <code>schedule</code> row,
+            an execution of vendor <code>SCHEDULER</code> and a task carrying a <code>Periodic</code> job with the cron, in one
+            transaction, because "when checkin hook comes, the database record must exist"
+            (<code>harbor/src/pkg/scheduler/scheduler.go:137-169</code>). The <code>SCHEDULER</code> job does no work: its
+            <code>Run</code> is a single check-in (<code>periodic_job.go:50-53</code>), which reaches core as a hook. Core drops
+            duplicates by moving <code>schedule.revision</code> forward only for a newer check-in, then calls the callback the
+            row names (<code>harbor/src/pkg/scheduler/callback.go:71-99</code>). For GC that callback starts a new execution whose task submits the real
+            <code>GARBAGE_COLLECTION</code> job (<code>harbor/src/controller/gc/callback.go:46-53</code>)
+            <span class="src">from the code</span>. A scheduled GC is two jobs, Figure 3;
+            what the second one deletes is <a href="../artifacts/#p2-gc">Part 2</a>'s. Unscheduling runs the other way. Core
+            stops the <code>SCHEDULER</code> execution, waits at most 10 s, logs a timeout rather than reporting it ("will be
+            stopped eventually"), and deletes the row (<code>scheduler.go:197-227</code>); jobservice turns the stop of a
+            periodic job into <code>UnSchedule</code>.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-scheduled-gc">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">A scheduled GC: a periodic SCHEDULER job checks in, and core starts the real GC job</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 436" style="min-width: 700px" role="img" aria-label="Eight numbered steps across two lanes. Core: 1, Schedule writes a schedule row, a SCHEDULER execution and a task in one transaction and submits a Periodic job. Jobservice: 2, after a first enqueue round the policy becomes a member of the period policies zset scored now plus a random 0 to 9; 3, one node's enqueuer, every two minutes or so, materialises fire times up to four minutes ahead; 4, each fire time is a gocraft job in the scheduled zset; 5, the SCHEDULER job runs and only checks in. Core: 6, the check-in hook moves schedule.revision forward and drops duplicates; 7, the GC callback creates a new execution and task. Jobservice: 8, the GARBAGE_COLLECTION job, a singleton never retried. Two red notes: unschedule by score removes any policy sharing the score, and a cron that never fires makes the enqueuer loop forever.">
+                <defs>
+                  <marker id="fig-p3-scheduled-gc-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-scheduled-gc-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">CORE</text>
+                <rect x="20" y="40" width="300" height="84" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="32" y="62" class="svg-num">1</text>
+                <text x="48" y="62" class="svg-step">Schedule()</text>
+                <text x="32" y="86" class="svg-sub">schedule row, SCHEDULER execution</text>
+                <text x="32" y="106" class="svg-sub">and task: one transaction</text>
+                <rect x="620" y="40" width="226" height="84" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="632" y="62" class="svg-num">6</text>
+                <text x="648" y="62" class="svg-step">check-in hook</text>
+                <text x="632" y="86" class="svg-sub">revision moves forward</text>
+                <text x="632" y="106" class="svg-sub">only; duplicates dropped</text>
+                <rect x="876" y="40" width="184" height="84" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="888" y="62" class="svg-num">7</text>
+                <text x="904" y="62" class="svg-step">GC callback</text>
+                <text x="888" y="86" class="svg-sub">new GC execution</text>
+                <text x="888" y="106" class="svg-sub">and task</text>
+
+                <text x="130" y="232" class="svg-lane">JOBSERVICE AND ITS REDIS</text>
+                <text x="340" y="232" class="svg-sub">{ns} = {harbor_job_service_namespace}</text>
+                <rect x="20" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="266" class="svg-num">2</text>
+                <text x="48" y="266" class="svg-step">{ns}:period:policies</text>
+                <text x="32" y="290" class="svg-sub">member: policy JSON</text>
+                <text x="32" y="310" class="svg-sub">score: now+rand(0..9)</text>
+                <text x="32" y="330" class="svg-sub">ZADD after round one</text>
+                <rect x="234" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="246" y="266" class="svg-num">3</text>
+                <text x="262" y="266" class="svg-step">enqueuer</text>
+                <text x="246" y="290" class="svg-sub">one node, ~every 2 min</text>
+                <text x="246" y="310" class="svg-sub">fire times &lt; 4 min out</text>
+                <rect x="448" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="460" y="266" class="svg-num">4</text>
+                <text x="476" y="266" class="svg-step">{ns}:scheduled</text>
+                <text x="460" y="290" class="svg-sub">a job per fire time</text>
+                <text x="460" y="310" class="svg-sub">&lt;policyID&gt;@&lt;epoch&gt;</text>
+                <rect x="662" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="674" y="266" class="svg-num">5</text>
+                <text x="690" y="266" class="svg-step">SCHEDULER job</text>
+                <text x="674" y="290" class="svg-sub">Run() is a check-in</text>
+                <text x="674" y="310" class="svg-sub">no work of its own</text>
+                <rect x="876" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="888" y="266" class="svg-num">8</text>
+                <text x="904" y="266" class="svg-step">GC job</text>
+                <text x="888" y="290" class="svg-sub">singleton, no retry</text>
+                <text x="888" y="310" class="svg-sub">the sweep: Part 2</text>
+
+                <line x1="112" y1="124" x2="112" y2="242" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <text x="122" y="176" class="svg-sub">POST /api/v1/jobs,</text>
+                <text x="122" y="194" class="svg-sub">kind Periodic, the cron</text>
+                <line x1="204" y1="292" x2="232" y2="292" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-scheduled-gc-data)"/>
+                <line x1="418" y1="292" x2="446" y2="292" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-scheduled-gc-data)"/>
+                <line x1="632" y1="292" x2="660" y2="292" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <line x1="754" y1="244" x2="754" y2="126" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <text x="764" y="186" class="svg-sub">check-in hook</text>
+                <line x1="846" y1="82" x2="874" y2="82" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <line x1="968" y1="124" x2="968" y2="242" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <text x="978" y="176" class="svg-sub">submit,</text>
+                <text x="978" y="194" class="svg-sub">Generic</text>
+
+                <rect x="20" y="362" width="290" height="48" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="32" y="382" class="svg-sub">UnSchedule: ZREMRANGEBYSCORE id id removes</text>
+                <text x="32" y="400" class="svg-sub">any policy sharing the score (D143)</text>
+                <line x1="112" y1="340" x2="112" y2="362" stroke="#ad4b43" stroke-width="1.4" stroke-dasharray="4 3"/>
+                <rect x="330" y="362" width="430" height="48" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="342" y="382" class="svg-sub">a cron that never fires: Next() is zero,</text>
+                <text x="342" y="400" class="svg-sub">the loop never ends (D150, fixed in v2.16.0)</text>
+                <line x1="360" y1="340" x2="360" y2="362" stroke="#ad4b43" stroke-width="1.4" stroke-dasharray="4 3"/>
+                <text x="20" y="428" class="svg-note">Thick black: calls and hooks. Thin blue: writes into Redis. Red: the two schedule findings. Names from the code; the sequence is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Two jobs and two records for one scheduled GC: the periodic <code>SCHEDULER</code> job only checks in, and the
+              check-in, de-duplicated by <code>schedule.revision</code>, makes core submit the real one
+              <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h2 id="p3-replication"><span class="secnum">04</span>Replication: a planner in core, a copier in jobservice</h2>
+          <p>
+            The admin registers <code>dr.example.com</code> as an endpoint: a <code>registry</code> row whose secret is
+            encrypted on write and decrypted on every read (<code>harbor/src/pkg/reg/manager.go:198-212</code>,
+            <code>:233-246</code>). It can be
+            saved only after a health check, and for an endpoint with no credential a <code>/v2/</code> that answers 401 counts
+            as healthy (<code>harbor/src/controller/registry/controller.go:88-110</code>,
+            <code>harbor/src/pkg/reg/adapter/native/adapter.go:117-131</code>, <code>:230-241</code>). A rule is one <code>replication_policy</code>
+            row with exactly one local side (<code>harbor/src/controller/replication/model/model.go:77-82</code>). The local
+            side is registry ID 0, never stored: a synthesised "Local" Harbor at core's internal URL that authenticates with
+            the jobservice secret (<code>manager.go:164-179</code>) <span class="src">from the code</span>. Our rule pushes
+            <code>library/**</code>, tags <code>1.*</code>, on events. Creating it takes a system-level permission that no
+            project role holds; <a href="../trust/#p4-what-may-you-do">Part 4</a> has the model.
+          </p>
+          <h3>From a push to tasks, inside core</h3>
+          <p>
+            The manifest PUT of <code>hello:1.0</code> fires a push event that carries only the first tag of the push and no
+            labels (<code>harbor/src/controller/artifact/controller.go:194-203</code>). The notifier runs each handler in a
+            goroutine and only logs its error (<code>harbor/src/pkg/notifier/notifier.go:199-224</code>), so a core that dies
+            between the response and the handler loses the trigger
+            (<a href="../trust/#D69">D69</a>, class D, code unchanged). The replication handler loads every rule and
+            filters in memory: enabled, local source, event-based, and filters that match
+            (<code>controller/event/handler/replication/event/handler.go:69-110</code>) <span class="src">from the code</span>. A rule that requires a label
+            therefore never fires on a push (<a href="../trust/#D165">D165</a>), and an event trigger on a pull
+            rule is accepted and never fires (<a href="../trust/#D166">D166</a>), both class D.
+          </p>
+          <p>
+            <code>Start</code> inserts an <code>execution</code> of vendor <code>REPLICATION</code> with trigger
+            <code>EVENT</code>, born <code>Running</code>, and returns. Planning runs in a goroutine from a pool of ten per core
+            process, which first re-reads the execution row because the HTTP transaction may not have committed yet
+            (<code>harbor/src/controller/replication/execution.go:86</code>, <code>:101-170</code>). It builds both adapters,
+            renames for the destination, lets a Harbor destination create <code>library</code> copying only the source
+            project's <code>public</code> flag, and writes one task per repository (<code>flow/copy.go:50-158</code>,
+            <code>harbor/src/pkg/reg/adapter/harbor/base/adapter.go:139-210</code>). Each task's parameters serialise both
+            endpoints' registries, whose credentials marshal <code>access_secret</code> decrypted
+            (<code>harbor/src/pkg/reg/model/registry.go:85-86</code>) <span class="src">from the code</span>; they land in
+            jobservice's Redis like the scan's in §02. Figure 4 lays out the hops.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-replication-swimlane">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">Event replication of library/hello:1.0 to dr.example.com, across four places</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 536" style="min-width: 700px" role="img" aria-label="Four lanes separated by rules. Core: 1 push event with the first tag and no labels; 2 the event handler goroutine filters all rules in memory; 3 Start writes an execution row with trigger EVENT; 4 a planner goroutine, ten per core, writes one task per repository; 10 status hooks update task and execution rows. From step 4 a call goes down to the destination lane: 5 PrepareForPush creates library on dr. From step 4 a submit goes to jobservice: 6 the REPLICATION job, whose parameters hold both endpoints' secrets decrypted; 7 Run rebuilds both adapters. Bytes come up from the source lane, 8, core's own /v2/ read with the jobservice secret, into Run, and go down from Run to the destination lane, 9, HEAD, blobs, then a PUT of the exact manifest bytes. Run sends status hooks up to 10.">
+                <defs>
+                  <marker id="fig-p3-replication-swimlane-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-replication-swimlane-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <line x1="20" y1="145" x2="1060" y2="145" stroke="#deded9" stroke-width="1"/>
+                <line x1="20" y1="265" x2="1060" y2="265" stroke="#deded9" stroke-width="1"/>
+                <line x1="20" y1="385" x2="1060" y2="385" stroke="#deded9" stroke-width="1"/>
+                <line x1="20" y1="505" x2="1060" y2="505" stroke="#deded9" stroke-width="1"/>
+
+                <text x="20" y="60" class="svg-lane">CORE</text>
+                <text x="20" y="78" class="svg-sub">plans and books</text>
+                <text x="20" y="180" class="svg-lane">JOBSERVICE</text>
+                <text x="20" y="198" class="svg-sub">and its Redis:</text>
+                <text x="20" y="216" class="svg-sub">copies</text>
+                <text x="20" y="300" class="svg-lane">SOURCE</text>
+                <text x="20" y="318" class="svg-sub">local Harbor,</text>
+                <text x="20" y="336" class="svg-sub">registry ID 0</text>
+                <text x="20" y="420" class="svg-lane">DESTINATION</text>
+                <text x="20" y="438" class="svg-sub">dr.example.com</text>
+
+                <rect x="165" y="45" width="130" height="70" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="175" y="65" class="svg-num">1</text>
+                <text x="189" y="65" class="svg-step">push event</text>
+                <text x="175" y="87" class="svg-sub">first tag only,</text>
+                <text x="175" y="105" class="svg-sub">no labels</text>
+                <rect x="315" y="45" width="130" height="70" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="325" y="65" class="svg-num">2</text>
+                <text x="339" y="65" class="svg-step">event handler</text>
+                <text x="325" y="87" class="svg-sub">a goroutine; all</text>
+                <text x="325" y="105" class="svg-sub">rules in memory</text>
+                <rect x="465" y="45" width="130" height="70" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="475" y="65" class="svg-num">3</text>
+                <text x="489" y="65" class="svg-step">Start</text>
+                <text x="475" y="87" class="svg-sub">execution row,</text>
+                <text x="475" y="105" class="svg-sub">trigger EVENT</text>
+                <rect x="615" y="45" width="130" height="70" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="625" y="65" class="svg-num">4</text>
+                <text x="639" y="65" class="svg-step">planner</text>
+                <text x="625" y="87" class="svg-sub">10 per core; one</text>
+                <text x="625" y="105" class="svg-sub">task per repo</text>
+                <rect x="915" y="45" width="130" height="70" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="925" y="65" class="svg-num">10</text>
+                <text x="945" y="65" class="svg-step">status hooks</text>
+                <text x="925" y="87" class="svg-sub">task and</text>
+                <text x="925" y="105" class="svg-sub">execution rows</text>
+                <text x="165" y="136" class="svg-note">fire-and-forget: a core crash before step 2 loses the trigger (D69)</text>
+
+                <rect x="765" y="170" width="130" height="70" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="775" y="190" class="svg-num">6</text>
+                <text x="789" y="190" class="svg-step">REPLICATION</text>
+                <text x="775" y="212" class="svg-sub">both endpoints'</text>
+                <text x="775" y="230" class="svg-sub">secrets decrypted</text>
+                <rect x="915" y="170" width="130" height="70" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="925" y="190" class="svg-num">7</text>
+                <text x="939" y="190" class="svg-step">Run</text>
+                <text x="925" y="212" class="svg-sub">rebuilds both</text>
+                <text x="925" y="230" class="svg-sub">adapters</text>
+
+                <rect x="765" y="290" width="130" height="70" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="775" y="310" class="svg-num">8</text>
+                <text x="789" y="310" class="svg-step">core's /v2/</text>
+                <text x="775" y="332" class="svg-sub">internal URL,</text>
+                <text x="775" y="350" class="svg-sub">jobservice secret</text>
+
+                <rect x="615" y="410" width="130" height="70" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="625" y="430" class="svg-num">5</text>
+                <text x="639" y="430" class="svg-step">PrepareForPush</text>
+                <text x="625" y="452" class="svg-sub">creates library,</text>
+                <text x="625" y="470" class="svg-sub">public flag only</text>
+                <rect x="915" y="410" width="130" height="70" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="925" y="430" class="svg-num">9</text>
+                <text x="939" y="430" class="svg-step">push to dr</text>
+                <text x="925" y="452" class="svg-sub">HEAD, blobs, PUT;</text>
+                <text x="925" y="470" class="svg-sub">same digest</text>
+
+                <line x1="295" y1="80" x2="313" y2="80" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-replication-swimlane-ctl)"/>
+                <line x1="445" y1="80" x2="463" y2="80" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-replication-swimlane-ctl)"/>
+                <line x1="595" y1="80" x2="613" y2="80" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-replication-swimlane-ctl)"/>
+                <line x1="680" y1="115" x2="680" y2="408" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-replication-swimlane-ctl)"/>
+                <path d="M745,95 L830,95 L830,168" stroke="#252525" stroke-width="2.4" fill="none" marker-end="url(#fig-p3-replication-swimlane-ctl)"/>
+                <text x="752" y="87" class="svg-sub">submit</text>
+                <line x1="895" y1="205" x2="913" y2="205" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-replication-swimlane-ctl)"/>
+                <line x1="980" y1="170" x2="980" y2="117" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-replication-swimlane-ctl)"/>
+                <path d="M895,325 L950,325 L950,242" stroke="#3c6f97" stroke-width="1.4" fill="none" marker-end="url(#fig-p3-replication-swimlane-data)"/>
+                <text x="958" y="300" class="svg-sub">bytes</text>
+                <line x1="1012" y1="240" x2="1012" y2="408" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-replication-swimlane-data)"/>
+                <text x="1020" y="332" class="svg-sub">bytes</text>
+                <text x="20" y="526" class="svg-note">Thick black: calls, submits and hooks. Thin blue: bytes, which pass through jobservice. Names from the code; the flow for this push is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Core plans and jobservice copies: the bytes come up from core's own <code>/v2/</code> into the jobservice
+              process and go out from there to <code>dr</code>, so the two registries never talk to each other
+              <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h3>Filters that rewrite</h3>
+          <p>
+            Name and tag patterns are doublestar globs over the whole string: <code>*</code> stops at <code>/</code>,
+            <code>**</code> crosses it, and an empty pattern matches everything (<code>harbor/src/pkg/reg/util/pattern.go:24-30</code>).
+            The name filter sees <code>library/hello</code>, never the bare name. A tag filter does not only select, it
+            rewrites: the copy keeps just the matching tags, so <code>1.*</code> replicates the digest under
+            <code>1.0</code> and not under <code>latest</code> (<code>harbor/src/pkg/reg/filter/artifact.go:191-226</code>). The
+            <code>resource</code> filter (image or artifact) did nothing from v2.8.0 to the pin: <code>BuildArtifactFilters</code>
+            handles only label and tag (<code>artifact.go:34-55</code>), so an "image only" rule copied charts too
+            <span class="src">from the code</span>. That is <a href="../trust/#D151">D151</a>, class B, fixed in v2.15.5
+            (<code>0b661619</code>, <a href="https://github.com/goharbor/harbor/pull/24180">#24180</a>) and v2.16.0
+            (<code>a360e527</code>, <a href="https://github.com/goharbor/harbor/pull/24176">#24176</a>). Validation checks
+            shapes, not patterns: a malformed glob is saved; in a scheduled rule's cron, <code>*</code> is refused in the
+            minutes field but <code>*/1</code>, the same schedule, passes (<code>model.go:112-118</code>); and the whole
+            filter JSON must fit 1,024 characters (<a href="../trust/#D169">D169</a>, class D).
+          </p>
+          <p>
+            Where a copy lands is a rename. With no destination namespace the source path is kept. With one, a flattening
+            count N replaces the first N path components, the legacy −1 keeps only the last, and a count larger than the path
+            allows is an error that fails the whole run before any task exists
+            (<code>harbor/src/controller/replication/flow/stage.go:186-213</code>, <code>:88-92</code>)
+            <span class="src">from the code</span>. Harbor's own table pins the cases: <code>b/c</code> and
+            <code>a/b/c</code> both become <code>n/c</code> under −1, and <code>a/b/c</code> becomes <code>n/a/b/c</code>,
+            <code>n/b/c</code> and <code>n/c</code> for counts 0, 1 and 2 (<code>flow/stage_test.go:118-198</code>)
+            <span class="src">from the tests</span>.
+          </p>
+          <h3>The copy, inside jobservice</h3>
+          <p>
+            <code>REPLICATION</code> allows three runs (<code>harbor/src/jobservice/job/impl/replication/replication.go:62-80</code>).
+            <code>Run</code> rebuilds both adapters from the serialised registries and copies references one after another;
+            one failure fails the task with a generic message, and the retry walks every reference again
+            (<code>harbor/src/controller/replication/transfer/image/transfer.go:132-203</code>). Per reference it pulls the
+            source manifest, HEADs the destination, and decides (<code>transfer.go:224-236</code>):
+          </p>
+<pre><code>	if exist {
+		// the same artifact already exists
+		if digest == digest2 {
+			t.logger.Infof("the artifact %s:%s already exists on the destination registry, skip",
+				dstRepo, dstRef)
+			return nil
+		}
+		// the same name artifact exists, but not allowed to override
+		if !override {
+			t.logger.Warningf("the same name artifact %s:%s exists on the destination registry, but the \"override\" is set to false, skip",
+				dstRepo, dstRef)
+			return nil
+		}</code></pre>
+          <p>
+            With override off, a different image under the same name on <code>dr</code> is a warning in the job log and a
+            task that succeeds (<a href="../trust/#D168">D168</a>, class D); that warning, "is set to false, skip", is the
+            only trace to search task logs for. Otherwise every referenced blob and child goes first and the manifest
+            last, pushed back as the exact bytes it was pulled with, so <code>dr</code> gets the same digest
+            (<code>transfer.go:242-252</code>, <code>:490-509</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Each blob climbs a ladder, Figure 5. If <code>dr</code> already has it, nothing is copied.
+            If <code>dr</code> can mount it, Harbor mounts. Only two adapters implement <code>CanBeMount</code>,
+            <code>harbor</code> and <code>native</code>, and the native one always says no, so only a Harbor destination is
+            asked, through its API, which repository holds the digest (<code>replication/adapter_table.py</code>)
+            <span class="recon">measured here</span>. The mount call accepts any 2xx
+            (<code>harbor/src/pkg/registry/client.go:594-606</code>):
+          </p>
+<pre><code>func (c *client) MountBlob(srcRepository, digest, dstRepository string) error {
+	req, err := http.NewRequest(http.MethodPost, buildMountBlobURL(c.url, dstRepository, digest, srcRepository), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Length", "0")
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return nil
+}</code></pre>
+          <p>
+            The distribution spec says a registry that cannot mount should answer <code>202</code> with a new upload session
+            (<code>distribution-spec/spec.md:440-452</code>) <span class="src">from the code</span>. That makes
+            <a href="../trust/#D145">D145</a> a latent class A defect with no known trigger, present at v2.15.5, v2.16.0
+            and on main: on a 202 no bytes would be sent, the session would be abandoned and the failure would surface only
+            at the manifest push <span class="recon">reconstruction</span>, but whether a Harbor destination ever answers
+            202 was not established. Otherwise the blob is streamed from the source into a POST
+            and PUT, or, with <code>copy_by_chunk</code> and more than one chunk, 10 MiB by default, in ranges with resume.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-blob-ladder">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">The ladder each blob climbs, and the limits around it</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 450" style="min-width: 700px" role="img" aria-label="A decision ladder for one blob. First, HEAD on the destination: if present, done, nothing copied. Second, can the destination mount it, which only a Harbor says yes to: then a POST with mount and from parameters, where any 2xx counts as success; a red box says a 202 means not mounted, no bytes sent, the upload left behind and the manifest PUT failing later, finding D145. Third, copy by chunk on and larger than 10 MiB: then POST, PATCH in 10 MiB ranges and PUT with the digest, resuming from the Range header; otherwise a monolithic copy, GET from the source and POST plus PUT. A box on the right lists the limits: five tries with sleeps of 2, 4, 8 and 16 seconds, three runs per task so up to 15 attempts, a throttle of 128 bytes per second per unit on the source reader per task, a 30 minute timeout per request, and stop checked only between blobs.">
+                <defs>
+                  <marker id="fig-p3-blob-ladder-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-blob-ladder-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <rect x="20" y="40" width="150" height="56" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="32" y="63" class="svg-step">one blob</text>
+                <text x="32" y="83" class="svg-sub">digest, size</text>
+                <line x1="170" y1="68" x2="216" y2="68" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-blob-ladder-ctl)"/>
+
+                <rect x="220" y="40" width="220" height="56" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="232" y="63" class="svg-num">1</text>
+                <text x="248" y="63" class="svg-step">HEAD on dr</text>
+                <text x="232" y="83" class="svg-sub">is the blob there?</text>
+                <line x1="440" y1="68" x2="516" y2="68" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-blob-ladder-ctl)"/>
+                <text x="462" y="59" class="svg-sub">yes</text>
+                <rect x="520" y="40" width="280" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="532" y="63" class="svg-step">done</text>
+                <text x="532" y="83" class="svg-sub">nothing copied</text>
+                <line x1="330" y1="96" x2="330" y2="146" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-blob-ladder-ctl)"/>
+                <text x="340" y="126" class="svg-sub">no</text>
+
+                <rect x="220" y="150" width="220" height="56" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="232" y="173" class="svg-num">2</text>
+                <text x="248" y="173" class="svg-step">can dr mount it?</text>
+                <text x="232" y="193" class="svg-sub">only a Harbor says yes</text>
+                <line x1="440" y1="178" x2="516" y2="178" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-blob-ladder-ctl)"/>
+                <text x="462" y="169" class="svg-sub">yes</text>
+                <rect x="520" y="150" width="280" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="532" y="173" class="svg-step">POST …/uploads/?mount=&amp;from=</text>
+                <text x="532" y="193" class="svg-sub">any 2xx is taken as mounted</text>
+                <line x1="800" y1="178" x2="826" y2="178" stroke="#ad4b43" stroke-width="1.6" marker-end="url(#fig-p3-blob-ladder-red)"/>
+                <rect x="830" y="134" width="230" height="92" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="842" y="156" class="svg-step">202: not mounted</text>
+                <text x="842" y="176" class="svg-sub">no bytes sent; the upload</text>
+                <text x="842" y="194" class="svg-sub">is left behind, and the</text>
+                <text x="842" y="212" class="svg-sub">manifest PUT fails (D145)</text>
+                <line x1="330" y1="206" x2="330" y2="256" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-blob-ladder-ctl)"/>
+                <text x="340" y="236" class="svg-sub">no</text>
+
+                <rect x="220" y="260" width="220" height="56" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="232" y="283" class="svg-num">3</text>
+                <text x="248" y="283" class="svg-step">chunked, and &gt; 10 MiB?</text>
+                <text x="232" y="303" class="svg-sub">copy_by_chunk on the rule</text>
+                <line x1="440" y1="288" x2="516" y2="288" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-blob-ladder-ctl)"/>
+                <text x="462" y="279" class="svg-sub">yes</text>
+                <rect x="520" y="260" width="280" height="76" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="532" y="283" class="svg-step">POST, PATCH per 10 MiB, PUT</text>
+                <text x="532" y="303" class="svg-sub">ranges inclusive; ?digest= last</text>
+                <text x="532" y="321" class="svg-sub">a failed PATCH resumes at Range</text>
+                <line x1="330" y1="316" x2="330" y2="366" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-blob-ladder-ctl)"/>
+                <text x="340" y="346" class="svg-sub">no</text>
+                <rect x="220" y="370" width="220" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="232" y="393" class="svg-step">monolithic</text>
+                <text x="232" y="413" class="svg-sub">GET source, POST + PUT</text>
+
+                <rect x="830" y="250" width="230" height="176" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="842" y="272" class="svg-lane">AROUND EVERY BLOB</text>
+                <text x="842" y="296" class="svg-sub">5 tries: 2, 4, 8, 16 s</text>
+                <text x="842" y="316" class="svg-sub">× 3 runs: up to 15 tries</text>
+                <text x="842" y="340" class="svg-sub">throttle: 128 B/s per unit,</text>
+                <text x="842" y="360" class="svg-sub">source side, per task</text>
+                <text x="842" y="384" class="svg-sub">30 min per HTTP request</text>
+                <text x="842" y="408" class="svg-sub">stop: between blobs only</text>
+                <text x="20" y="446" class="svg-note">Order and constants from transfer.go, client.go and iothrottler.go; the ladder is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Three steps, one of which takes any 2xx as success. The limits wrap the whole ladder: retries per blob,
+              runs per task, and a timeout per request that a throttled monolithic copy can outlast
+              <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <p>
+            By default every blob gets five tries with sleeps of 2, 4, 8 and 16 s, and the job three runs, so a stubborn blob is tried
+            up to fifteen times per task (<code>transfer.go:47-56</code>, <code>:287-302</code>)
+            <span class="src">from the code</span>. The speed limit is in
+            kilobits: one unit is 128 bytes a second on the source reader of the blob in flight, so it caps a task, not a
+            rule, and a rule whose tasks run side by side moves up to that many times the limit
+            (<code>harbor/src/lib/iothrottler.go:34-43</code>); the column is <code>speed_kb</code> and the job log says
+            <code>kb/s</code> (<a href="../trust/#D155">D155</a>, class C). Every registry request has a 30-minute
+            whole-request timeout (<code>harbor/src/pkg/registry/client.go:66-90</code>); at a 1,000 Kbps limit that is about
+            230 MB for one monolithic blob, arithmetic rather than a run <span class="recon">reconstruction</span>
+            (<a href="../trust/#D170">D170</a>, class D). The
+            way out is <code>copy_by_chunk</code> on the rule, or a larger <code>REGISTRY_HTTP_CLIENT_TIMEOUT</code>, in
+            minutes, in jobservice's environment. Stop is checked before each manifest and blob, never inside one, and a
+            stopped copy returns, leaving the task <code>Stopped</code> (<code>transfer.go:330-333</code>;
+            <a href="../trust/#D173">D173</a>, class D). A chunked copy into a Harbor destination records each blob
+            smaller than it is, in its row and in quota (<a href="../trust/#D110">D110</a>, class A, still present;
+            v2.16.0 changes only by how much, <a href="../artifacts/#p2-sizes-from-headers">Part 2</a>).
+          </p>
+          <h3>Deletions, and other quiet successes</h3>
+          <p>
+            Deletions replicate too, when the rule asks for it. With the default client and a Harbor destination, the
+            destination is asked to delete the manifest by digest. Two adapters do something else
+            (<code>harbor/src/pkg/reg/adapter/githubcr/adapter.go:213-215</code>,
+            <code>harbor/src/pkg/reg/adapter/awsecr/adapter.go:235-241</code>):
+          </p>
+<pre><code>func (a *adapter) DeleteManifest(_, _ string) error {
+	return nil
+}
+
+func (a *adapter) DeleteManifest(repository, reference string) error {
+	_, err := a.cacheSvc.BatchDeleteImage(context.TODO(), &amp;awsecrapi.BatchDeleteImageInput{
+		RepositoryName: &amp;repository,
+		ImageIds:       []types.ImageIdentifier&#123;&#123;ImageTag: aws.String(reference)&#125;&#125;,
+	})
+	return err
+}</code></pre>
+          <p>
+            What a rule does, by its settings; every row holds at v2.15.5, v2.16.0 and on main unless it says
+            otherwise <span class="src">from the code</span>:
+          </p>
+          <table>
+            <thead>
+              <tr><th>if the rule</th><th>what happens</th><th>finding</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>deletes on GHCR</td><td>nothing is deleted; the task succeeds</td><td><a href="../trust/#D146">D146</a>, A</td></tr>
+              <tr><td>deletes on ECR</td><td>a digest goes out as a tag; per-image failures are dropped</td><td><a href="../trust/#D147">D147</a>, A</td></tr>
+              <tr><td>deletes tags on a plain registry, or any adapter without its own <code>DeleteTag</code></td><td>the task fails</td><td><a href="../trust/#D171">D171</a>, D</td></tr>
+              <tr><td>was created through the API with only <code>replicate_deletion</code>, as the swagger says</td><td>deletions never replicate: only the deprecated <code>deletion</code> field is read</td><td><a href="../trust/#D148">D148</a>, A/C</td></tr>
+              <tr><td>replicates deletions from a project under retention</td><td>what retention removes on the primary is removed on <code>dr</code></td><td><a href="../trust/#D172">D172</a>, D</td></tr>
+              <tr><td>covers a proxy-cache project, with no tag filter</td><td>each new fill is copied untagged, because the fill pushes by digest first</td><td><a href="../trust/#D172">D172</a>, D</td></tr>
+              <tr><td>copied signatures or SBOMs (accessories) at the pin</td><td>a failed nested accessory lookup was swallowed</td><td><a href="../trust/#D152">D152</a>, B: fixed in v2.15.5 and v2.16.0 (§08)</td></tr>
+              <tr><td>is event-based</td><td>its task waits in the same <code>REPLICATION</code> queue as a full scheduled sync</td><td><a href="../trust/#D167">D167</a>, D → E: changed in v2.16.0, not v2.15.5 (§08)</td></tr>
+              <tr><td>is event-based with a tag filter, for a cosign signature tagged <code>sha256-….sig</code></td><td>the signature's own tag is tested, not its subject's, so <code>1.*</code> never copies it; a scheduled run tests the subject's tags</td><td>none; reasoned from the code, not run</td></tr>
+            </tbody>
+          </table>
+          <p>
+            Behind that row: the event handler builds its artifact without the accessory mark
+            (<code>harbor/src/controller/event/handler/replication/replication.go:85-91</code>); only a marked accessory
+            is matched by its subject's tags (<code>harbor/src/pkg/reg/filter/artifact.go:164-171</code>); and only the
+            Harbor adapter's scheduled listing sets it
+            (<code>harbor/src/pkg/reg/adapter/harbor/v2/client.go:105-114</code>) <span class="recon">reconstruction</span>.
+            Untagged referrers were not traced.
+          </p>
+
+          <h2 id="p3-proxy-cache"><span class="secnum">05</span>The proxy cache: no job, a push into itself</h2>
+          <p>
+            A proxy-cache project is an ordinary project row with a non-zero <code>registry_id</code>; "is proxy" is literally
+            <code>RegistryID &gt; 0</code> (<code>harbor/src/pkg/project/models/project.go:93-95</code>). Only a system admin
+            may create one, over one of nine permitted upstream types (<code>harbor/make/photon/prepare/templates/core/env.jinja:42</code>).
+            Three metadata keys tune it, <code>proxy_speed_kb</code>, <code>max_upstream_conn</code> and
+            <code>proxy_cache_local_on_not_found</code>, each off when missing (<code>project.go:161-194</code>). Creation
+            also attaches a retention policy that keeps what was pulled in the last 7 days, the cache's only expiry, run as a
+            <code>RETENTION</code> job (<code>harbor/src/server/v2.0/handler/project.go:64-65</code>, <code>:241-252</code>).
+            Proxy middlewares sit on six of the thirteen <code>/v2</code> routes (<code>proxy-cache/repoproxy_hooks.py</code>)
+            <span class="recon">measured here</span>; <a href="../shape/#p1-a-push">Part 1</a> has the route table. The fill
+            itself runs no job: it works inside the request and in goroutines of core, though what it triggers, a scan, a
+            replication, a preheat, does. Much of this is recent, by the first tags that carry it in the git history: no
+            push event for an artifact already cached since v2.13.0, pushes by digest and tag since v2.14.0, the connection
+            cap since v2.15.0, local copies on a not-found since v2.15.1 (<a href="../trust/#D187">D187</a>, class E, code
+            unchanged) <span class="src">from the code</span>.
+          </p>
+          <h3>Deciding who answers</h3>
+          <p>
+            Pull <code>hello:1.0</code> through a proxy-cache project, <code>proxy/library/hello:1.0</code>, and core decides in
+            five steps, Figure 6. An endpoint whose row is not <code>Healthy</code> is skipped
+            (<code>harbor/src/server/middleware/repoproxy/proxy.go:301-314</code>). A pull by digest of something already in
+            Harbor's database is served locally with no upstream call. A pull by tag always costs one manifest HEAD upstream
+            (<code>harbor/src/controller/proxy/controller.go:172-183</code>); Docker documents that a HEAD does not count
+            against Hub's pull limit ("Using HEAD won't", <a href="https://docs.docker.com/docker-hub/usage/pulls/">Docker's docs</a>), so a tag whose digest has not moved costs Hub no pull. If the upstream says the tag is
+            gone, Harbor answers 404 even with a cached copy, unless the project opted in to local copies (v2.15.1). A rate
+            limit serves the local copy if there is one, however stale; any other upstream error is logged and whatever is
+            local is served, just as stale (<code>controller.go:184-216</code>, <code>proxy.go:152-168</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-proxy-decision">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">A manifest GET or HEAD in a proxy-cache project: five questions before any manifest body is fetched</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 574" style="min-width: 700px" role="img" aria-label="A flowchart. Start: GET or HEAD proxy/library/hello:1.0. One, is the endpoint healthy; if not, fall through to the local registry. Two, by digest and in the database; if so, served locally with no upstream call. Three, an upstream manifest HEAD, made for every by-tag pull: 404 gives 404 unless the project opted in to local copies, drawn grey as the upstream's verdict passed on; 429 gives the local copy if any, else 429, and any other error serves whatever is local, logged only, both drawn in red as answers that may be stale with no sign. Four, an index copy in Redis under cache manifestlist: if present core writes the bytes itself, drawn purple. Five, does the local digest equal upstream's: if yes the local registry answers, drawn blue; if no, core GETs upstream, serves it and stores it in the background, drawn orange.">
+                <defs>
+                  <marker id="fig-p3-proxy-decision-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <rect x="20" y="20" width="320" height="40" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="34" y="45" class="svg-step">GET or HEAD proxy/library/hello:1.0</text>
+                <line x1="180" y1="60" x2="180" y2="94" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+
+                <rect x="20" y="96" width="320" height="48" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="32" y="116" class="svg-num">1</text>
+                <text x="48" y="116" class="svg-step">endpoint healthy?</text>
+                <text x="48" y="134" class="svg-sub">the registry row's status</text>
+                <line x1="340" y1="120" x2="418" y2="120" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <text x="352" y="112" class="svg-sub">no</text>
+                <rect x="420" y="100" width="340" height="40" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="432" y="125" class="svg-sub">fall through: the local registry answers</text>
+                <line x1="180" y1="144" x2="180" y2="174" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <text x="190" y="164" class="svg-sub">yes</text>
+
+                <rect x="20" y="176" width="320" height="48" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="32" y="196" class="svg-num">2</text>
+                <text x="48" y="196" class="svg-step">by digest, and in the database?</text>
+                <text x="48" y="214" class="svg-sub">rows, not registry storage</text>
+                <line x1="340" y1="200" x2="418" y2="200" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <text x="352" y="192" class="svg-sub">yes</text>
+                <rect x="420" y="180" width="340" height="40" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="432" y="205" class="svg-sub">served locally, no upstream call</text>
+                <line x1="180" y1="224" x2="180" y2="254" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <text x="190" y="244" class="svg-sub">no</text>
+
+                <rect x="20" y="256" width="320" height="56" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="32" y="278" class="svg-num">3</text>
+                <text x="48" y="278" class="svg-step">upstream manifest HEAD</text>
+                <text x="48" y="298" class="svg-sub">one per by-tag pull</text>
+                <path d="M340,284 L380,284" stroke="#252525" stroke-width="2.4" fill="none"/>
+                <path d="M380,246 L380,326" stroke="#252525" stroke-width="2.4" fill="none"/>
+                <line x1="380" y1="246" x2="418" y2="246" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <line x1="380" y1="286" x2="418" y2="286" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <line x1="380" y1="326" x2="418" y2="326" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <rect x="420" y="228" width="340" height="36" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="432" y="251" class="svg-sub">404: 404, unless the project opted in</text>
+                <rect x="420" y="268" width="340" height="36" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="432" y="291" class="svg-sub">429: the local copy if any, else 429</text>
+                <rect x="420" y="308" width="340" height="36" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="432" y="331" class="svg-sub">other error: whatever is local, logged</text>
+                <text x="790" y="251" class="svg-note">Docker Hub sees one HEAD per by-tag</text>
+                <text x="790" y="269" class="svg-note">pull, and a GET only when the digest</text>
+                <text x="790" y="287" class="svg-note">moved; HEADs do not count against</text>
+                <text x="790" y="305" class="svg-note">its pull limit (Docker's docs).</text>
+                <line x1="180" y1="312" x2="180" y2="344" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <text x="190" y="331" class="svg-sub">found</text>
+
+                <rect x="20" y="346" width="320" height="48" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="32" y="366" class="svg-num">4</text>
+                <text x="48" y="366" class="svg-step">an index copy in Redis?</text>
+                <text x="48" y="384" class="svg-sub">cache:manifestlist:&lt;repo&gt;:&lt;d&gt;</text>
+                <line x1="340" y1="370" x2="418" y2="370" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <text x="352" y="362" class="svg-sub">yes</text>
+                <rect x="420" y="352" width="340" height="36" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="432" y="375" class="svg-sub">core writes the bytes itself; TTL a week</text>
+                <line x1="180" y1="394" x2="180" y2="424" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <text x="190" y="414" class="svg-sub">no</text>
+
+                <rect x="20" y="426" width="320" height="48" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="32" y="446" class="svg-num">5</text>
+                <text x="48" y="446" class="svg-step">local digest = upstream's?</text>
+                <text x="48" y="464" class="svg-sub">the artifact row's digest</text>
+                <path d="M340,450 L380,450" stroke="#252525" stroke-width="2.4" fill="none"/>
+                <path d="M380,430 L380,476" stroke="#252525" stroke-width="2.4" fill="none"/>
+                <line x1="380" y1="430" x2="418" y2="430" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <line x1="380" y1="476" x2="418" y2="476" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-proxy-decision-ctl)"/>
+                <rect x="420" y="412" width="340" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="432" y="435" class="svg-sub">yes: the local registry answers</text>
+                <rect x="420" y="456" width="340" height="40" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="432" y="481" class="svg-sub">no: GET upstream, serve, store later</text>
+                <text x="790" y="472" class="svg-note">the store is a push into core's own</text>
+                <text x="790" y="490" class="svg-note">/v2/, in a goroutine (next figure)</text>
+                <text x="20" y="526" class="svg-note">Blue: the local registry answers. Purple: core answers from its Redis copy. Orange: fetched from the upstream now.</text>
+                <text x="20" y="544" class="svg-note">Grey: the upstream's 404 passed on. Red: an answer that may be stale, with no sign of it.</text>
+                <text x="20" y="562" class="svg-note">From repoproxy/proxy.go and controller/proxy/controller.go; the flow is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The upstream is asked one question per by-tag pull, and its errors are mostly turned into local answers:
+              availability first, freshness second <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <p>
+            Response headers tell who answered. The local registry, or core's manifest cache in front of it, adds
+            <code>docker-distribution-api-version: registry/2.0</code> and quotes its Etag; answers that core composes carry
+            neither (<code>harbor/src/server/registry/manifest.go:84-92</code>, <code>proxy.go:316-323</code>)
+            <span class="src">from the code</span>. On 30 October
+            2026, 25 anonymous requests, most of them to the <code>dockerhub</code> proxy-cache project, showed every case
+            <span class="recon">measured here</span>, against the public demo instance (v2.15.4 portal, core most likely
+            v2.15.4):
+          </p>
+          <table>
+            <thead>
+              <tr><th>request</th><th>version header</th><th>Etag</th><th>answered by</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>HEAD by tag <code>chainguard/static:latest</code></td><td>absent</td><td>unquoted</td><td>core</td></tr>
+              <tr><td>GET by the same tag: 1,121-byte index</td><td>absent</td><td>unquoted</td><td>core, from its Redis copy</td></tr>
+              <tr><td>HEAD by digest of a cached manifest</td><td><code>registry/2.0</code></td><td>quoted</td><td>the local registry</td></tr>
+              <tr><td>HEAD by digest of the uncached amd64 child</td><td>absent</td><td>unquoted</td><td>core, relaying the upstream's HEAD</td></tr>
+              <tr><td>GET <code>dockerhub/alpine</code></td><td>—</td><td>—</td><td>core, with a 301 to <code>…/library/alpine</code></td></tr>
+            </tbody>
+          </table>
+          <p>
+            The 301 is core adding Docker Hub's default <code>library/</code> to a one-segment name
+            (<code>proxy.go:170-196</code>) <span class="src">from the code</span>. Two of the responses, one after the other, with the date, request-ID and HSTS
+            lines dropped, digests and media types shortened, and the session cookie elided:
+          </p>
+<pre><code>HEAD …/chainguard/static/manifests/latest
+HTTP/2 200
+content-type: …oci.image.index.v1+json
+content-length: 1121
+docker-content-digest: sha256:fc42af33e643…
+etag: sha256:fc42af33e643…
+set-cookie: sid=…; Path=/; HttpOnly
+
+HEAD …/manifests/sha256:9cf5326ca551…
+HTTP/2 200
+content-type: …oci.image.manifest.v1+json
+content-length: 29588
+docker-content-digest: sha256:9cf5326ca551…
+docker-distribution-api-version: registry/2.0
+etag: "sha256:9cf5326ca551…"
+set-cookie: sid=…; Path=/; HttpOnly</code></pre>
+          <p>
+            The demo's artifact API listed no <code>latest</code> and no index in that repository, so the index was coming from the
+            Redis copy, not from storage <span class="recon">reconstruction</span>.
+          </p>
+          <h3>A miss, downloaded twice</h3>
+          <p>
+            A blob the local registry lacks is streamed from upstream to the client, inside a connection slot when
+            <code>max_upstream_conn</code> is set; then the headers are set
+            (<code>harbor/src/server/middleware/repoproxy/proxy.go:121-138</code>):
+          </p>
+<pre><code>		defer connection.Limiter.Release(context.Background(), client, key) // use background context in defer to avoid been canceled
+	}
+
+	size, reader, err := proxyCtl.ProxyBlob(ctx, p, art)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	// Use io.CopyN to avoid out of memory when pulling big blob
+	written, err := io.CopyN(w, reader, size)
+	if err != nil {
+		return err
+	}
+	if written != size {
+		return errors.Errorf("The size mismatch, actual:%d, expected: %d", written, size)
+	}
+	setHeaders(w, size, "", art.Digest)
+	return nil</code></pre>
+          <p>
+            By then net/http has sent the status line, so the digest and Etag never reach the client, and a blob larger than
+            net/http's 2,048-byte buffer goes out chunked with no length <span class="src">from the code</span>
+            (<a href="../trust/#D153">D153</a>, class B; fixed in
+            v2.16.0 by <code>c9e825a5</code>, <a href="https://github.com/goharbor/harbor/pull/23374">#23374</a>; not in
+            v2.15.5). The fix's commit message names the risk: without a length, a truncated upstream read reaches the
+            client as a complete-looking chunked 200 that a fronting HTTP cache can store. How docker or containerd react
+            was not traced.
+          </p>
+          <p>
+            <code>ProxyBlob</code> also starts a goroutine that opens a second reader to the upstream for the same digest and
+            pushes that (<code>controller.go:285-318</code>): every missed blob is downloaded twice, and neither the second
+            download nor the per-pull HEAD counts against <code>max_upstream_conn</code> (<a href="../trust/#D174">D174</a>,
+            class D). The limiter fails closed, so any Redis error makes every proxied miss a 429, and a crashed core keeps its
+            slots for up to an hour (<a href="../trust/#D175">D175</a>, class D). The push goes to core itself: the local
+            helper is a registry client pointed at <code>CORE_LOCAL_URL</code>, by default <code>http://127.0.0.1:8080</code>
+            (<code>harbor/src/controller/proxy/local.go:92-101</code>), so a fill passes through the whole <code>/v2/</code>
+            stack and makes the rows <a href="../artifacts/#p2-rows">Part 2</a> describes. It authenticates with
+            <code>Authorization: Proxy-Cache-Secret</code> and a fresh secret per request: 8 random characters bound to one
+            repository, valid 15 seconds, used once, held in a per-process map that the loopback guarantees is the one that
+            checks it (<code>harbor/src/pkg/proxy/secret/manager.go:26-30</code>, <code>:75-96</code>). The identity is
+            <code>harbor#proxy-cache-service</code>, which may pull, push and delete only in that project
+            (<code>harbor/src/common/security/proxycachesecret/context.go:29-32</code>, <code>:73-97</code>)
+            <span class="src">from the code</span>.
+            Figure 7 puts it in order.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-one-blob-two-downloads">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">One missed blob, two downloads, and a push into core's own /v2/</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 480" style="min-width: 700px" role="img" aria-label="Sequence across five lifelines: client, core's proxy middleware, core's loopback /v2/, the local registry, and the upstream. The client GETs a blob that misses. Core opens stream one to the upstream inside the connection slot and copies the bytes to the client, setting length, digest and Etag only after the body. A goroutine opens stream two, a second reader outside the slot, receives the same bytes again, and pushes them to 127.0.0.1:8080 with a Proxy-Cache-Secret of 8 characters, valid 15 seconds, used once, as harbor#proxy-cache-service, through the full /v2/ stack into the registry. A note says manifests wait in goroutines, 20 seconds times 10 for a plain manifest and 20 seconds times 20 for an index, and that all of it is lost on a core restart.">
+                <style>.p3bd-halo{paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}</style>
+                <defs>
+                  <marker id="fig-p3-one-blob-two-downloads-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-one-blob-two-downloads-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="80" y="30" text-anchor="middle" class="svg-lane">CLIENT</text>
+                <text x="330" y="30" text-anchor="middle" class="svg-lane">CORE · REPOPROXY</text>
+                <text x="590" y="30" text-anchor="middle" class="svg-lane">CORE · LOOPBACK /V2/</text>
+                <text x="800" y="30" text-anchor="middle" class="svg-lane">REGISTRY</text>
+                <text x="990" y="30" text-anchor="middle" class="svg-lane">UPSTREAM</text>
+                <line x1="80" y1="40" x2="80" y2="180" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="330" y1="40" x2="330" y2="340" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="590" y1="40" x2="590" y2="340" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="800" y1="40" x2="800" y2="340" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="990" y1="40" x2="990" y2="340" stroke="#b8b8b1" stroke-width="1.2"/>
+
+                <text x="92" y="66" class="svg-sub p3bd-halo">GET …/blobs/&lt;digest&gt;: a miss</text>
+                <line x1="82" y1="74" x2="326" y2="74" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-one-blob-two-downloads-ctl)"/>
+                <rect x="324" y="84" width="12" height="70" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="344" y="98" class="svg-sub p3bd-halo">stream 1, inside the slot if capped</text>
+                <line x1="336" y1="106" x2="986" y2="106" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-one-blob-two-downloads-ctl)"/>
+                <line x1="988" y1="128" x2="84" y2="128" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-one-blob-two-downloads-data)"/>
+                <text x="600" y="122" class="svg-sub p3bd-halo">bytes, io.CopyN to the client</text>
+                <text x="92" y="150" class="svg-sub p3bd-halo" style="fill:#ad4b43">headers set after</text>
+                <text x="92" y="166" class="svg-sub p3bd-halo" style="fill:#ad4b43">the body (D153)</text>
+
+                <text x="344" y="196" class="svg-sub p3bd-halo">goroutine: stream 2, a second reader, outside the slot</text>
+                <line x1="332" y1="204" x2="986" y2="204" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-one-blob-two-downloads-ctl)"/>
+                <line x1="988" y1="226" x2="334" y2="226" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-one-blob-two-downloads-data)"/>
+                <text x="760" y="220" class="svg-sub p3bd-halo">the same bytes again</text>
+                <text x="344" y="256" class="svg-sub p3bd-halo">push to 127.0.0.1:8080</text>
+                <line x1="332" y1="264" x2="586" y2="264" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-one-blob-two-downloads-ctl)"/>
+                <text x="344" y="284" class="svg-sub p3bd-halo">Proxy-Cache-Secret: 8 chars,</text>
+                <text x="344" y="300" class="svg-sub p3bd-halo">15 s, one use, one repository</text>
+                <text x="602" y="256" class="svg-sub p3bd-halo">as harbor#proxy-cache-service</text>
+                <line x1="592" y1="264" x2="796" y2="264" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-one-blob-two-downloads-ctl)"/>
+                <text x="602" y="284" class="svg-sub p3bd-halo">full /v2/ stack: quota,</text>
+                <text x="602" y="300" class="svg-sub p3bd-halo">blob and artifact rows</text>
+
+                <rect x="300" y="360" width="760" height="58" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="314" y="382" class="svg-sub">manifest: a goroutine sleeps 20 s and checks the layers, up to 10 times, then pushes by digest and tag</text>
+                <text x="314" y="404" class="svg-sub">index: up to 20 × 20 s, rebuilt from the children present, so its digest changes</text>
+                <path d="M290,186 L280,186 L280,418 L290,418" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" fill="none"/>
+                <text x="20" y="276" class="svg-note">all of this lives in</text>
+                <text x="20" y="294" class="svg-note">core goroutines: a</text>
+                <text x="20" y="312" class="svg-note">restart loses it,</text>
+                <text x="20" y="330" class="svg-note">nothing retries (D182)</text>
+                <text x="20" y="462" class="svg-note">Thick black: requests and pushes. Thin blue: bytes. Orange: the connection slot. Dashed purple: state only in memory. From the code; the order is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The client's stream and the cache's copy are two separate downloads, and only the first is inside the slot the
+              project's connection cap counts <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h3>Manifests wait; indexes change</h3>
+          <p>
+            A plain manifest waits for its layers: a goroutine sleeps 20 s and checks, up to 10 times, then fetches any layer
+            still missing itself and pushes by digest and then by tag
+            (<code>harbor/src/controller/proxy/manifestcache.go:190-238</code>). An index waits up to 20 rounds of 20 s,
+            400 s, under a comment that says "30 mins" (<code>manifestcache.go:128-147</code>; <a href="../trust/#D156">D156</a>, class
+            C). It is never stored as sent: Harbor rebuilds it from the children it holds and re-serialises it, dropping
+            index annotations and each descriptor's <code>artifactType</code> (<code>manifestcache.go:109-126</code>;
+            <code>distribution-harbor/manifest/manifestlist/manifestlist.go:149-178</code>)
+            <span class="src">from the code</span>. Doing the same in Python to the 1,121-byte index the demo served on 30 October gives 703 bytes and another digest with every child present,
+            405 with only the first (<code>proxy-cache/reserialize_index.py</code>, an imitation of the Go code)
+            <span class="recon">measured here</span>. So a cached index never keeps its upstream digest, and with no child
+            after 400 s it is not stored at all and lives only as the week-long Redis copy (<a href="../trust/#D176">D176</a>,
+            class D). A pull pinned to the upstream index digest never finds a row, so each one costs an upstream HEAD and is
+            served the upstream's exact bytes from that Redis copy; what it gets once the week is out was not traced
+            <span class="recon">reconstruction</span>. The key that maps upstream to local digests never expires
+            (<a href="../trust/#D90">D90</a>, class D; present at v2.15.5 and on main, cited code unchanged at v2.16.0).
+          </p>
+          <p>What else a fill leaves behind <span class="src">from the code</span>:</p>
+          <table>
+            <thead>
+              <tr><th>when</th><th>what happens</th><th>finding</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>core restarts while a fill waits</td><td>the fill is lost; nothing retries it before the next pull</td><td><a href="../trust/#D182">D182</a>, D</td></tr>
+              <tr><td>a HEAD by digest misses</td><td>a 10-minute loop to attach the tag starts with an empty tag, so it spends its 60 tries for nothing</td><td><a href="../trust/#D183">D183</a>, D</td></tr>
+              <tr><td>a GET by tag misses</td><td>the digest headers go out empty (read in the code, not observed)</td><td><a href="../trust/#D177">D177</a>, D</td></tr>
+              <tr><td>a fill creates an artifact</td><td>one push event, digest first and so untagged: an event rule with no tag filter copies it untagged (§04), preheat's push trigger never fires (§06)</td><td><a href="../trust/#D172">D172</a>, <a href="../trust/#D178">D178</a>, D</td></tr>
+              <tr><td>an update changes a project's <code>registry_id</code></td><td>ignored with a 200 at the pin, v2.15.5 and v2.16.0; main rejects it (<code>57d50ce8</code>, <a href="https://github.com/goharbor/harbor/pull/24162">#24162</a>)</td><td><a href="../trust/#D184">D184</a>, D, fixed on main only</td></tr>
+            </tbody>
+          </table>
+
+          <h2 id="p3-preheat"><span class="secnum">06</span>Preheat: telling Dragonfly to pull from Harbor</h2>
+          <p>
+            P2P preheat moves no bytes itself. It tells a peer-to-peer network to fetch an image from Harbor before nodes ask
+            for it. Two providers exist, in a static map, <code>dragonfly</code> and <code>kraken</code>, and the versions the
+            UI shows, 2.1.59 and 0.1.3, are strings in the drivers
+            (<code>harbor/src/pkg/p2p/preheat/provider/known_drivers.go:22-33</code>, <code>dragonfly.go:187-196</code>,
+            <code>kraken.go:45-54</code>).
+            Provider credentials live in <code>p2p_preheat_instance.auth_data</code>, encrypted since v2.15.1; older rows stay
+            plaintext until rewritten (<code>harbor/src/pkg/p2p/preheat/instance/manager.go:172-196</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            A policy filters candidates by repository, tag, label, signature and vulnerability, in that fixed order. The last
+            two are thrown away at run time and rebuilt from the project's own content-trust and vulnerability settings, and
+            with "prevent vulnerable images" on, an artifact with no successful scan counts as severity 99 and is never
+            preheated (<code>harbor/src/controller/p2p/preheat/enforcer.go:599-644</code>, <code>:482-505</code>; <a href="../trust/#D180">D180</a>,
+            class D). Candidates are <code>IMAGE</code> or <code>CNAI</code> (AI-model) artifacts, one per tag; untagged ones never
+            qualify. Policies run by hand, on a schedule, or on three events: a push, a finished scan, a new label
+            (<code>harbor/src/controller/event/handler/init.go:54-57</code>) <span class="src">from the code</span>. The push trigger needs a tag and takes only the
+            first, so a proxy-cache fill, pushed digest first and then tagged without an event, never fires it; with scan-on-push the scan-completed trigger still
+            preheats single-architecture fills (<a href="../trust/#D178">D178</a>, class D).
+          </p>
+          <p>
+            Each candidate becomes one task. Its image is Harbor's external manifest URL by tag, with an
+            <code>Authorization: Bearer</code> header holding a pull-only token core mints for the subject
+            <code>distributor</code>, a name and not an account; the token expires <code>token_expiration</code> minutes,
+            30 by default, after the task is created (<code>enforcer.go:59</code>, <code>:150-176</code>;
+            <code>harbor/src/core/service/token/authutils.go:113-135</code>,
+            <code>harbor/src/lib/config/metadata/metadatalist.go:122</code>) <span class="src">from the code</span>. The task also
+            carries the provider instance with its credentials decrypted (<code>enforcer.go:398-468</code>), so both sit in
+            jobservice's Redis as in §02. For Dragonfly the job then sends, reconstructed from the code by
+            <code>proxy-cache/preheat_payloads.py</code> and sent nowhere <span class="recon">reconstruction</span>:
+          </p>
+<pre><code>POST &lt;dragonfly-endpoint&gt;/oapi/v1/jobs
+{
+  "type": "preheat",
+  "args": {
+    "type": "image",
+    "url": "https://harbor.example.com/v2/library/hello/manifests/1.0",
+    "tag": "",
+    "filtered_query_params": "",
+    "headers": { "Authorization": "Bearer &lt;JWT: sub=distributor, pull on library/hello&gt;" },
+    "scope": "all_peers",
+    "concurrent_count": 0,
+    "timeout": 0
+  },
+  "scheduler_cluster_ids": [1]
+}</code></pre>
+          <p>
+            The job never retries and polls the provider every 10 s for up to 1,801 s
+            (<code>harbor/src/pkg/p2p/preheat/job.go:32-35</code>, <code>:41-54</code>), so a job that waited in the queue,
+            or a provider still fetching after half an hour, works with an expired token
+            <span class="recon">reconstruction</span>. At debug level the provider client logs the whole POST
+            body, token included (<code>provider/client/http_client.go:167-177</code>) <span class="src">from the code</span>,
+            not observed; it is part of <a href="../trust/#D179">D179</a>. Kraken gets a registry-style notification with no Harbor
+            credential, and its progress check is a stub that always answers success; a Dragonfly <code>208</code> fails the
+            job (<a href="../trust/#D181">D181</a>, class D).
+          </p>
+          <h3>Under content trust, nothing</h3>
+          <p>
+            With the project's content-trust policy on, the injected signature filter wants every tag signed, and it looks
+            the answer up in the candidate's <code>Signatures</code> map (<code>harbor/src/lib/selector/selectors/signature/selector.go:45</code>).
+            Since Notary v1 was removed in v2.9.0 (<code>bf7c82b9</code>, by the git history), candidates have been built
+            without one (<code>harbor/src/controller/p2p/preheat/enforcer.go:522-531</code>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>			candidates = append(candidates, &amp;selector.Candidate{
+				NamespaceID:           p.ProjectID,
+				Namespace:             p.Name,
+				Repository:            pureRepository(p.Name, a.RepositoryName),
+				Kind:                  strings.ToLower(a.Type),
+				Digest:                a.Digest,
+				Tags:                  []string{t.Name},
+				Labels:                getLabels(a.Labels),
+				VulnerabilitySeverity: sev,
+			})</code></pre>
+          <p>
+            Every lookup reads false and every candidate is dropped. Each enforcement has already created its execution, and
+            with nothing left it marks it done, "no artifacts to preheat" (<code>enforcer.go:373-391</code>)
+            <span class="src">from the code</span>: a project under content trust collects a stream of successful, empty
+            preheat runs. That is <a href="../trust/#D149">D149</a>, class A, present at v2.15.5,
+            v2.16.0 and on main. It fails closed: nothing is preheated, nothing unsigned slips through.
+            <a href="../trust/#p4-policies">Part 4</a> covers content trust itself.
+          </p>
+
+          <h2 id="p3-failure"><span class="secnum">07</span>When jobs fail, stop, or vanish</h2>
+          <p>
+            Recovery is layered, and each layer leaks a little; Figure 8 puts its clocks on one
+            scale. A hook that fails, core down, slow or answering anything but 200, is retried in a background goroutine
+            for at most 5 minutes (<code>harbor/src/jobservice/hook/hook_agent.go:97-104</code>, <code>:260-268</code>). Only a successful first
+            send writes an ACK into the stats hash; one that gets through on a retry writes none, so the reaper later sees it
+            as unsent and fires it again, and the retries live in the process that ran the job and die with it
+            (<code>hook_agent.go:107-156</code>; <a href="../trust/#D157">D157</a>, class D)
+            <span class="src">from the code</span>.
+          </p>
+          <h3>Read-only mode refuses the hook</h3>
+          <p>
+            In read-only mode core refuses writes except for a list of exempt paths, and the hook's is not on it
+            (<code>harbor/src/core/middlewares/middlewares.go:73-77</code>):
+          </p>
+<pre><code>		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/adminjob/"+numericRegexp.String())),
+		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/replication/"+numericRegexp.String())),
+		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/replication/task/"+numericRegexp.String())),
+		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/retention/task/"+numericRegexp.String())),
+		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/schedules/"+numericRegexp.String())),</code></pre>
+          <p>
+            All five are legacy paths, and the last does not even match its own route,
+            <code>/service/notifications/schedules/:id</code> (<code>harbor/src/server/route.go:53</code>); the live
+            <code>/service/notifications/tasks/:id</code> is missing. So every task hook gets "The system is in read-only
+            mode", jobservice retries for five minutes, the reaper re-fires it hourly, and the task row keeps its last status
+            until read-only ends. This is reasoned from the code, not run (<a href="../trust/#D9">D9</a>, class A, present
+            at v2.15.5, v2.16.0 and on main). The git history dates the list to 2020-02-25 and the <code>/tasks/:id</code> route to 2020-06-16
+            <span class="src">from the code</span>.
+          </p>
+          <h3>The reaper, the floors and the restore</h3>
+          <p>
+            The reaper runs on every jobservice replica, with no lock. Five seconds after start it pushes the in-progress
+            jobs of dead worker pools back onto their queues. Then, after 5 minutes and every hour, it compares each
+            in-progress job with its ACK: no ACK or a newer status fires the hook again, an older status adopts the ACKed one,
+            and a job not updated within the maximum duration becomes <code>Error</code>
+            (<code>harbor/src/jobservice/worker/cworker/reaper.go:34-37</code>, <code>:161-214</code>)
+            <span class="src">from the code</span>. That maximum cannot go below 24 hours: <code>prepare</code> rewrites
+            smaller values of <code>jobservice.max_job_duration_hours</code> to 24 (Helm:
+            <code>jobservice.reaper.max_update_hours</code>), the Go side honours only values above 24, and
+            <code>max_dangling_hours</code> at or below 168 is ignored the same way (<a href="../trust/#D160">D160</a>, class
+            D). So a replication task still copying after 24 hours, which never checks in, is marked <code>Error</code> and
+            keeps running ("the task will continue to run",
+            <code>harbor/make/photon/prepare/templates/jobservice/config.yml.jinja:69</code>); its final
+            <code>Success</code>, at the same revision and status code, is refused by §01's compare-and-set and sends no
+            hook, so the task stays <code>Error</code>, reasoned from the code, not run
+            <span class="recon">reconstruction</span>. A requeued job comes back <code>Running</code>, is reset and runs
+            from the start without consuming a fail, so even a <code>MaxFails 1</code> job like GC runs again after a crash,
+            as the comment intends (<a href="../trust/#D159">D159</a>, class D, present at v2.15.5 and on main, code
+            unchanged at v2.16.0).
+          </p>
+          <p>
+            The sync worker's schedule restore from §03 has its own flaw
+            (<code>harbor/src/jobservice/job/tracker.go:348-354</code>):
+          </p>
+<pre><code>	// For restoring if ACK is not nil.
+	if stats.Info.HookAck != nil {
+		ack := stats.Info.HookAck.JSON()
+		if len(ack) &gt; 0 {
+			args = append(args, "ack")
+		}
+	}</code></pre>
+          <p>
+            The field name goes in without its value, so the <code>HMSET</code> queued in <code>MULTI</code> has an odd
+            argument count. Valkey rejects it only at <code>EXEC</code>, the other queued commands still apply, and redigo
+            reports no error: the restored policy is scheduled, but its stats hash is never written
+            (<a href="../trust/#D144">D144</a>, class A, still present). Its runs still fire, since the enqueuer reads the
+            zset; what is lost is the policy's own record <span class="recon">reconstruction</span>. The outcome is
+            reasoned from Valkey 8.1.1's source, whose check the shipped 9.0.3 keeps, not run; the sync-worker test mocks
+            the save that would catch it.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-failure-clock">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">The clocks around a failing job, each from its own start</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 456" style="min-width: 700px" role="img" aria-label="A log-scale timeline from under a second to about ten days, one row per mechanism, each measured from the event that starts its own clock. Stats lookup, from dequeue: seven tries from 0.5 to 6.9 seconds. Hook send, from a failed send: background retries from 2 seconds, doubling, until 5 minutes. Gocraft retry, from the first failure: 16 to 74 seconds, then 31 to 118 seconds after the second failure, drawn after the first. Reaper, from jobservice start: requeue at 5 seconds, first reconcile at 5 minutes, then hourly. Hung job, from the last update: not updated for 24 hours becomes Error. Job stats TTL, from the final status: one day after Success or Stopped, seven days after Error. Execution sweep: daily, and Running executions with no running task closed after 168 hours. Preheat, from task creation: polls every 10 seconds until 1,801 seconds, while its token expires at 30 minutes.">
+                <defs>
+                  <marker id="fig-p3-failure-clock-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">TIME FROM THE EVENT THAT STARTS EACH CLOCK, LOG SCALE</text>
+                <line x1="241" y1="40" x2="241" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="377" y1="40" x2="377" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="484" y1="40" x2="484" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="620" y1="40" x2="620" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="726" y1="40" x2="726" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="914" y1="40" x2="914" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="1030" y1="40" x2="1030" y2="360" stroke="#deded9" stroke-width="1"/>
+
+                <text x="20" y="56" class="svg-step">stats lookup</text>
+                <text x="20" y="70" class="svg-sub">from dequeue</text>
+                <rect x="200" y="53" width="155" height="14" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="364" y="64" class="svg-sub">7 tries, 6.9 s in all</text>
+
+                <text x="20" y="96" class="svg-step">hook send</text>
+                <text x="20" y="110" class="svg-sub">from a failed send</text>
+                <rect x="282" y="93" width="297" height="14" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="588" y="104" class="svg-sub">2 s, doubling, ±50 %, to 5 min</text>
+
+                <text x="20" y="136" class="svg-step">gocraft retry</text>
+                <text x="20" y="150" class="svg-sub">from the first failure</text>
+                <rect x="405" y="130" width="91" height="9" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="469" y="141" width="83" height="9" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="562" y="144" class="svg-sub">16–74 s; then 31–118 s after the second</text>
+
+                <text x="20" y="176" class="svg-step">reaper</text>
+                <text x="20" y="190" class="svg-sub">from jobservice start</text>
+                <circle cx="336" cy="180" r="5" fill="#252525"/>
+                <circle cx="579" cy="180" r="5" fill="#252525"/>
+                <circle cx="726" cy="180" r="5" fill="#252525"/>
+                <line x1="733" y1="180" x2="900" y2="180" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-failure-clock-ctl)"/>
+                <text x="346" y="172" class="svg-sub">requeue</text>
+                <text x="589" y="172" class="svg-sub">reconcile</text>
+                <text x="746" y="172" class="svg-sub">then hourly</text>
+
+                <text x="20" y="216" class="svg-step">hung job</text>
+                <text x="20" y="230" class="svg-sub">from the last update</text>
+                <circle cx="914" cy="220" r="5" fill="#ad4b43"/>
+                <text x="904" y="224" text-anchor="end" class="svg-sub">not updated in 24 h → Error</text>
+
+                <text x="20" y="256" class="svg-step">job_stats TTL</text>
+                <text x="20" y="270" class="svg-sub">from the final status</text>
+                <circle cx="914" cy="260" r="5" fill="#765b98"/>
+                <circle cx="1030" cy="260" r="5" fill="#765b98"/>
+                <text x="904" y="264" text-anchor="end" class="svg-sub">Success, Stopped: 1 d</text>
+                <text x="1020" y="264" text-anchor="end" class="svg-sub">Error: 7 d</text>
+
+                <text x="20" y="296" class="svg-step">execution sweep</text>
+                <text x="20" y="310" class="svg-sub">from the execution's start</text>
+                <circle cx="914" cy="300" r="5" fill="#765b98"/>
+                <circle cx="1030" cy="300" r="5" fill="#765b98"/>
+                <text x="904" y="304" text-anchor="end" class="svg-sub">daily sweep</text>
+                <text x="1050" y="320" text-anchor="end" class="svg-sub">168 h: stuck Running closed (D158)</text>
+
+                <text x="20" y="336" class="svg-step">preheat job</text>
+                <text x="20" y="350" class="svg-sub">from task creation</text>
+                <rect x="377" y="333" width="308" height="14" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <circle cx="685" cy="340" r="5" fill="#ad4b43"/>
+                <text x="696" y="344" class="svg-sub">token dies at 30 min;</text>
+                <text x="696" y="360" class="svg-sub">polling runs to 1,801 s</text>
+
+                <line x1="200" y1="372" x2="1050" y2="372" stroke="#252525" stroke-width="1.2"/>
+                <text x="241" y="392" text-anchor="middle" class="svg-sub">1 s</text>
+                <text x="377" y="392" text-anchor="middle" class="svg-sub">10 s</text>
+                <text x="484" y="392" text-anchor="middle" class="svg-sub">1 min</text>
+                <text x="620" y="392" text-anchor="middle" class="svg-sub">10 min</text>
+                <text x="726" y="392" text-anchor="middle" class="svg-sub">1 h</text>
+                <text x="914" y="392" text-anchor="middle" class="svg-sub">1 d</text>
+                <text x="1030" y="392" text-anchor="middle" class="svg-sub">7 d</text>
+                <text x="20" y="424" class="svg-note">Bars: a span of retries or polls. Dots: one moment (black: a reaper pass; red: something fails there; purple: state is deleted or closed).</text>
+                <text x="20" y="442" class="svg-note">Constants from the code; the lookup and retry spans from jobservice/sched_math.py (measured here); the layout is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              A failed job is retried within minutes, reconciled within the hour, declared hung after a day and dropped
+              from Redis within a week; Postgres keeps executions by count <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <div class="callout">
+            <span class="k">During a restart or an upgrade</span>
+            <p>
+              Fire times that pass more than 4 minutes while jobservice is down are skipped (<a href="#p3-schedules">§03</a>). A job killed mid-run goes back on its queue once its worker pool is
+              found dead and reruns from the start, GC included (<a href="../trust/#D159">D159</a>). Hook retries and failed status writes held in memory
+              (<code>tracker.go:386-393</code>) die with their jobservice; the reaper repairs the status within the hour (<a href="../trust/#D157">D157</a>). Proxy-cache fills in flight die with
+              core (<a href="../trust/#D182">D182</a>). Read-only mode, if set for the window, freezes task statuses (<a href="../trust/#D9">D9</a>). Upgrading to v2.16.0
+              strands executions flagged just before (<a href="../trust/#D32">D32</a>, <a href="#p3-one-process">§01</a>)
+              <span class="recon">reconstruction</span>.
+            </p>
+          </div>
+
+          <h3>Stop, and how long history lasts</h3>
+          <p>
+            Stop is cooperative: a job must poll <code>OPCommand()</code>, and a stopped job that returns nil stays
+            <code>Stopped</code> (<code>harbor/src/jobservice/job/context.go:59-64</code>,
+            <code>harbor/src/jobservice/runner/redis.go:135-146</code>) <span class="src">from the code</span>. Stopping a queue's pending jobs from the Job Service Dashboard reads the queue and then
+            deletes the whole list, so a job enqueued in between vanishes with no status (<a href="../trust/#D163">D163</a>,
+            class D). In Postgres a daily <code>EXECUTION_SWEEP</code> keeps the newest execution per artifact for scans,
+            10 for audit purge and the sweep and 50 for the rest; <code>AUDIT_LOGS_GDPR_COMPLIANT</code> and
+            <code>SCHEDULER</code> are missing from its map and never pruned by count, and the overrides work only from
+            core's environment (<a href="../trust/#D161">D161</a>, class D). Before pruning it closes executions still
+            <code>Running</code> 168 hours after their start with no task running, and one whose tasks are all still
+            <code>Pending</code>, from a paused queue or a lost job, is closed as <code>Success</code>
+            (<code>harbor/src/pkg/task/sweep_manager.go:188-211</code>; <a href="../trust/#D158">D158</a>, class D). The DB
+            job logger writes only when the job ends, and enabling it beside <code>FILE</code> makes a running job's log
+            read as missing (<a href="../trust/#D162">D162</a>, class D).
+          </p>
+
+          <h2 id="p3-v216"><span class="secnum">08</span>Sidebar: what changes in v2.16.0</h2>
+          <p>
+            v2.16.0 (released 10 November 2026, <code>e69b1bfa</code>) is not the pin. The research read its release
+            candidate; a re-check on 20 November, with main re-confirmed on 26 November, held every Part 3 row against GA,
+            v2.15.5 and main <span class="src">from the code</span>. Right-hand line numbers are v2.16.0's. Green rows are this part's class B fixes; (E) marks
+            <a href="../trust/#D186">D186</a>'s eleven behaviour changes (class E); v2.15.5 has only the resource filter.
+          </p>
+          <table>
+            <thead>
+              <tr><th>area</th><th>at the pin, v2.15.4</th><th>in v2.16.0</th></tr>
+            </thead>
+            <tbody>
+              <tr class="hl-green" style="background: var(--green-soft)"><td>status hook (E)</td><td>no caller check</td><td>the solution user required, <code>/tasks/:id</code> bound to its task (<code>job_status_hook.go:61-65</code>): <a href="../trust/#D27">D27</a> fixed, <code>7396332d</code>, <a href="https://github.com/goharbor/harbor/pull/24137">#24137</a></td></tr>
+              <tr class="hl-green" style="background: var(--green-soft)"><td>unreachable cron (E)</td><td>the enqueuer spins</td><td>stops at the zero time, rejected at validation: <a href="../trust/#D150">D150</a> fixed, <code>bcea998e</code>, <a href="https://github.com/goharbor/harbor/pull/23925">#23925</a></td></tr>
+              <tr class="hl-green" style="background: var(--green-soft)"><td>status refresh (E)</td><td>every core rescans</td><td>one Redis set drained by <code>SPOP</code>, old keys orphaned (§01): <a href="../trust/#D32">D32</a> changed, <code>9373ef9f</code>, <a href="https://github.com/goharbor/harbor/pull/23183">#23183</a></td></tr>
+              <tr class="hl-green" style="background: var(--green-soft)"><td>resource filter (E)</td><td>inert</td><td>restored: <a href="../trust/#D151">D151</a> fixed, <code>a360e527</code>, <a href="https://github.com/goharbor/harbor/pull/24176">#24176</a>; in v2.15.5 as <code>0b661619</code></td></tr>
+              <tr class="hl-green" style="background: var(--green-soft)"><td>accessory fetch</td><td>errors swallowed</td><td><a href="../trust/#D152">D152</a> fixed, <code>d7ca84a2</code> (<a href="https://github.com/goharbor/harbor/pull/23569">#23569</a>) and <code>6339a529</code> (<a href="https://github.com/goharbor/harbor/pull/24203">#24203</a>); in v2.15.5 as <code>3e6984b2</code></td></tr>
+              <tr class="hl-green" style="background: var(--green-soft)"><td>proxied blob</td><td>headers after the body</td><td>headers first: <a href="../trust/#D153">D153</a> fixed, <code>c9e825a5</code>, <a href="https://github.com/goharbor/harbor/pull/23374">#23374</a></td></tr>
+              <tr><td>event tasks (E)</td><td>in <code>REPLICATION</code></td><td><code>EVENT_REPLICATION</code>, an 18th job type: its own FIFO, same priority (<code>replication.go:62-80</code>; <a href="../trust/#D167">D167</a>)</td></tr>
+              <tr><td>failed tasks (E)</td><td>no reason kept</td><td><code>status_message</code>, in the replication task API (<code>tracker.go:271-277</code>)</td></tr>
+              <tr><td>event rules (E)</td><td>all loaded per event</td><td>selected in SQL</td></tr>
+              <tr><td>chunked copy (E)</td><td><code>harbor</code> only</td><td><code>azure-acr</code> too</td></tr>
+              <tr><td>proxy-cache routes (E)</td><td>6 of 13</td><td>7, with referrers</td></tr>
+              <tr><td>proxy filter (E)</td><td>none</td><td><code>proxy_cache_filter_pattern</code>: which repositories a project may proxy (<code>repoproxy/proxy.go:127-130</code>)</td></tr>
+              <tr><td>cache expiry (E)</td><td>7 days at creation</td><td><code>retention_days</code>, chosen at creation</td></tr>
+              <tr><td><code>registry.access_key</code></td><td>—</td><td>widened to 4,096 characters (migration 0190)</td></tr>
+              <tr><td>proxy metrics</td><td>none</td><td>hit/miss counts a 429 skews (<a href="../trust/#D185">D185</a>, new)</td></tr>
+              <tr><td>preheat</td><td colspan="2">unchanged; <a href="../trust/#D149">D149</a> still ships</td></tr>
+              <tr><td>class A rows</td><td colspan="2">all still present in v2.16.0 and on main</td></tr>
+            </tbody>
+          </table>
+          <p>
+            Two cautions. v2.15.5 has only two of the six class B fixes, the resource filter and the accessory fix; a
+            2.15 install still has the unauthenticated hook, the cron spin, the per-replica refresh and the late blob
+            headers. And <code>EVENT_REPLICATION</code> is no higher priority, whatever its commit says: it keeps the
+            default weight of 1000 and gains only a queue that a full scheduled sync cannot block
+            <span class="src">from the code</span>. Every class C and D finding here holds at v2.15.5, v2.16.0 and on main, or its cited code is
+            unchanged there, except D167 (changed by v2.16.0), D184 (fixed on main only) and D185 (new in v2.16.0). One
+            upgrade trap is <a href="../shape/#p1-v216">Part 1</a>'s: v2.16.0's harbor.yml migration drops the network
+            block, so <code>allow_private_network_access: false</code> comes out <code>allow_all</code> for webhook
+            egress (<a href="../trust/#D96">D96</a>, class E).
+          </p>
+
+          <h2 id="p3-sources"><span class="secnum">09</span>Sources</h2>
+          <ul>
+            <li>Pins: <a href="https://github.com/goharbor/harbor/tree/v2.15.4">Harbor v2.15.4</a> (<code>0a6bf30d54e7</code>), <a href="https://github.com/goharbor/harbor-helm/tree/v1.19.4">harbor-helm v1.19.4</a>, <a href="https://github.com/goharbor/harbor-scanner-trivy/tree/v0.39.1">harbor-scanner-trivy v0.39.1</a>, <a href="https://github.com/goharbor/work/tree/v0.5.1-patch">goharbor/work v0.5.1-patch</a>, <a href="https://github.com/robfig/cron/tree/v3.0.1">robfig/cron v3.0.1</a>, <a href="https://github.com/bmatcuk/doublestar/tree/v1.3.4">doublestar v1.3.4</a>, and <a href="https://github.com/goharbor/distribution/tree/v2.8.3-harbor.2">goharbor/distribution v2.8.3-harbor.2</a> as <code>distribution-harbor/</code>, byte-identical where cited to the v2.8.2 that core's <code>go.mod</code> substitutes.</li>
+            <li>Compared with <a href="https://github.com/goharbor/harbor/tree/v2.16.0">v2.16.0</a> (<code>e69b1bfa</code>), <a href="https://github.com/goharbor/harbor/tree/v2.15.5">v2.15.5</a> (<code>8c17ef6e</code>), v2.16.0-rc1 (<code>e0cbb8eb</code>) and main (<code>7ab87806</code>). Research done on 30 October 2026; upstream status as of 26 November 2026 (full re-check 20 November, main re-confirmed 26 November).</li>
+            <li>The <a href="https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md">OCI distribution-spec v1.1.1</a>; <a href="https://github.com/valkey-io/valkey/blob/8.1.1/src/t_hash.c">Valkey 8.1.1</a>; goharbor.io on <a href="https://goharbor.io/docs/main/administration/configure-proxy-cache/">proxy cache</a>, <a href="https://goharbor.io/docs/main/administration/p2p-preheat/">preheat</a> and <a href="https://goharbor.io/docs/2.16.0/install-config/harbor-ha-helm/">HA</a>; Docker's <a href="https://docs.docker.com/docker-hub/usage/pulls/">pull usage</a>.</li>
+            <li><code>demo.goharbor.io</code>, anonymous GET and HEAD only, 30 October 2026 (published v2.15.4 portal; core v2.13.6, v2.14.5, v2.14.6, v2.15.3 or v2.15.4).</li>
+          </ul>
+          <p>Read-only checks for a compose install (Helm: <code>-n 1</code>; never print a <code>job_stats</code> hash):</p>
+<pre><code>docker exec redis valkey-cli -n 2 ZRANGE '{harbor_job_service_namespace}:period:policies' 0 -1 WITHSCORES | awk 'NR%2==0' | sort | uniq -d
+# output: an ID two policies share (D143)
+docker exec redis valkey-cli -n 2 --scan --pattern '{harbor_job_service_namespace}:job_stats:*' | wc -l
+# jobs held in Redis with their parameters (D179)</code></pre>
+          <p class="footnote">
+            <strong>Provenance.</strong> Paths, lines and excerpts were re-read from the pinned checkout. Counts and
+            computations come from Python scripts, named where used and not published; demo captures are anonymous, with
+            the session cookie elided. Flows, example keys, the preheat payload and the marked consequences are
+            reconstructions; no Harbor component, Go code, Valkey, Postgres, Dragonfly or Kraken ran here. Not verified: how often the two start-up schedules
+            share an ID; the <code>HMSET</code> outcome on a running Valkey; read-only mode freezing task status; a Harbor destination answering a mount with 202; where a throttled copy hits the 30-minute
+            timeout; empty digest headers on a by-tag miss; a second adapter replica scanning twice. Nothing was reported
+            upstream, apart from one finding withheld for a private report (<a href="../trust/#D188">D188</a>); the findings
+            register is in <a href="../trust/#p4-register">Part&nbsp;4</a>.
+          </p>
+        </section>
+      </article>
+
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <p>
+          <a href="../">Harbor, taken apart</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../shape/">Part 1: The shape of Harbor</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../artifacts/">Part 2: Artifacts and storage</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../trust/">Part 4: Trust, policy and the project</a>
+          <span aria-hidden="true"> · </span>
+          <a href="mailto:suraj@xo.builders">suraj@xo.builders</a>
+        </p>
+      </div>
+    </footer>
+    <script>
+      /*
+       * Inline copy of shared/paper.js — reading time, progress bar,
+       * floating TOC, contents rail, scroll-spy. Posts stay self-contained
+       * (a post never depends on the viewer); keep this in sync with
+       * shared/paper.js when that file changes. See AGENTS.md §5.
+       */
+(() => {
+  "use strict";
+
+  /* Reading time — #reading-time, computed from main's innerText. */
+  const readingTime = document.querySelector("#reading-time");
+  if (readingTime) {
+    const readingText = document.querySelector("main")?.innerText || "";
+    const wordCount = readingText.trim().split(/\s+/).filter(Boolean).length;
+    const roundedMinutes = Math.max(5, Math.round(wordCount / 225 / 5) * 5);
+    readingTime.textContent = `About ${roundedMinutes} minutes`;
+  }
+
+  const progress = document.querySelector(".progress");
+  const floatingToc = document.querySelector(".floating-toc");
+  const tocButton = floatingToc
+    ? floatingToc.querySelector(".toc-button")
+    : null;
+  const tocButtonLabel = floatingToc
+    ? floatingToc.querySelector(".toc-button-label")
+    : null;
+  const tocLinks = floatingToc
+    ? [...floatingToc.querySelectorAll(".toc-menu a")]
+    : [];
+  const contentsRail = document.querySelector(".contents-rail");
+  const railLinks = contentsRail
+    ? [...contentsRail.querySelectorAll("a")]
+    : [];
+  const contentsLinks = [...tocLinks, ...railLinks];
+  const introduction = document.querySelector("#introduction");
+
+  /* Floating TOC — open/close, Escape, click-outside, close on navigate. */
+  if (floatingToc && tocButton) {
+    const setTocOpen = (open) => {
+      floatingToc.classList.toggle("open", open);
+      tocButton.setAttribute("aria-expanded", String(open));
+    };
+
+    tocButton.addEventListener("click", () => {
+      setTocOpen(!floatingToc.classList.contains("open"));
+    });
+
+    document.addEventListener("click", (event) => {
+      if (!floatingToc.contains(event.target)) setTocOpen(false);
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && floatingToc.classList.contains("open")) {
+        setTocOpen(false);
+        tocButton.focus();
+      }
+    });
+
+    tocLinks.forEach((link) => {
+      link.addEventListener("click", () => setTocOpen(false));
+    });
+  }
+
+  /*
+   * Progress bar + nav reveal, rAF-throttled. The bar width is set
+   * directly with no transition, so prefers-reduced-motion is honored
+   * as-is (paper.css additionally zeroes all transition durations under
+   * the reduced-motion media query).
+   */
+  if (progress || floatingToc || contentsRail) {
+    let ticking = false;
+
+    const updateScroll = () => {
+      ticking = false;
+      if (progress) {
+        const available = document.documentElement.scrollHeight - innerHeight;
+        progress.style.width =
+          (available > 0 ? (scrollY / available) * 100 : 0) + "%";
+      }
+      if (floatingToc) {
+        floatingToc.classList.toggle("visible", scrollY > 420);
+      }
+      if (contentsRail) {
+        const threshold = introduction ? introduction.offsetTop - 180 : 420;
+        contentsRail.classList.toggle("visible", scrollY > threshold);
+      }
+    };
+
+    addEventListener(
+      "scroll",
+      () => {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(updateScroll);
+      },
+      { passive: true },
+    );
+    updateScroll();
+  }
+
+  /*
+   * Scroll-spy — observe every element inside <main> (or body) whose id
+   * has a corresponding href="#<id>" link in the rail or TOC; highlight
+   * those links and update the TOC button label.
+   */
+  if (contentsLinks.length && "IntersectionObserver" in window) {
+    const linkedIds = new Set(
+      contentsLinks.map((link) => (link.hash || "").slice(1)).filter(Boolean),
+    );
+    const scope = document.querySelector("main") || document.body;
+    const spyTargets = [...scope.querySelectorAll("[id]")].filter((element) =>
+      linkedIds.has(element.id),
+    );
+
+    if (spyTargets.length) {
+      const sectionObserver = new IntersectionObserver(
+        (entries) => {
+          const visible = entries
+            .filter((entry) => entry.isIntersecting)
+            .sort(
+              (a, b) => a.boundingClientRect.top - b.boundingClientRect.top,
+            );
+
+          if (!visible[0]) return;
+          const id = visible[0].target.id;
+
+          contentsLinks.forEach((link) => {
+            link.classList.toggle("active", link.hash === "#" + id);
+          });
+
+          const activeLink = tocLinks.find((link) => link.hash === "#" + id);
+          if (activeLink && tocButtonLabel) {
+            tocButtonLabel.textContent = activeLink.classList.contains(
+              "toc-parent",
+            )
+              ? activeLink.textContent
+              : "§ " + activeLink.textContent.replace(" · ", " ");
+          }
+        },
+        { rootMargin: "-14% 0px -72% 0px", threshold: 0 },
+      );
+
+      spyTargets.forEach((section) => sectionObserver.observe(section));
+    }
+  }
+})();
+    </script>
+  </body>
+</html>

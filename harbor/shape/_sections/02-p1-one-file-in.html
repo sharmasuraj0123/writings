@@ -1,0 +1,227 @@
+          <h2 id="p1-one-file-in"><span class="secnum">{{S}}</span>One file in, a dozen out: prepare, compose and Helm</h2>
+          <p>
+            An operator edits one file, <code>harbor.yml</code>, and runs <code>install.sh</code>. The script is thin. It
+            accepts <code>--help</code> and <code>--with-trivy</code> and exits on anything else, loads
+            <code>harbor*.tar.gz</code> if an offline bundle is present, runs <code>./prepare</code>, stops the stack and
+            starts it again with <code>docker compose up -d</code>. The stop is unconditional.
+            <code>make/install.sh:70-74</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>if [ -n "$DOCKER_COMPOSE ps -q"  ]
+    then
+        note "stopping existing Harbor instance ..." 
+        $DOCKER_COMPOSE down -v
+fi</code></pre>
+          <p>
+            The guard tests a literal string, which is never empty, so every run tears the stack down with
+            <code>down -v</code>. Run verbatim under bash, the test takes the true branch every time
+            (<code>lab/results/architecture-install/semantics.py</code>) <span class="recon">measured here</span>
+            (<a href="../trust/#D3">D3</a>, class A). The <code>-v</code> costs no data: the compose file declares no
+            volumes of its own and bind-mounts every data path from the host, so it removes only the anonymous volumes
+            Docker creates for the images' own <code>VOLUME</code> paths, such as nginx's cache
+            (<code>make/photon/nginx/Dockerfile:5</code>) <span class="src">from the code</span>. The cost is that every run stops and recreates every container, even
+            when nothing changed. The two pre-flight checks in <code>make/common.sh</code> drift as well: the Docker check
+            says 20.10.10 or newer but enforces 17.6, and the Compose check runs a command literally named
+            <code>[!</code>, so its error branch never fires (<a href="../trust/#D35">D35</a>, class C;
+            <a href="../trust/#D4">D4</a>, class A).
+          </p>
+
+          <h3>prepare is the installer</h3>
+          <p>
+            <code>./prepare</code> is a shell wrapper, and the real installer is the container it starts.
+            <code>make/prepare:61-67</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>docker run --rm -v $input_dir:/input \
+                    -v $data_path:/data \
+                    -v $harbor_prepare_path:/compose_location \
+                    -v $config_dir:/config \
+                    -v ${prepare_base_dir}:/hostfs${prepare_base_dir} \
+                    --privileged \
+                    goharbor/prepare:dev-legacy prepare $@</code></pre>
+          <p>
+            It runs privileged with the host's <code>/</code> mounted at <code>/hostfs</code> (<code>$HOME</code> on macOS),
+            because <code>harbor.yml</code> names certificate paths on the host and prepare must chown files under the data
+            volume to uid 10000 and 999. The image tag in the tree is a placeholder that packaging rewrites
+            (<code>Makefile:414-416</code>). Inside, prepare deletes every file under <code>common/config</code>, parses
+            and validates the file, then makes 16 calls in a fixed order: one per component, plus TLS, the trust CA, the
+            secret key, the registry CA and the compose file (<code>make/photon/prepare/commands/prepare.py:32-68</code>).
+            They render from 16 Jinja templates in 11 directories into <code>common/config/&lt;component&gt;/</code> and
+            <code>docker-compose.yml</code> (<code>lab/results/architecture-install/measure.py</code>)
+            <span class="recon">measured here</span>. A hand edit to a generated file lasts until the next run. So does a
+            custom nginx location. nginx includes extra <code>conf.d/harbor.https.*.conf</code> files, but prepare's code
+            for copying them in from <code>templates/nginx/ext</code> wraps the copy in a bare <code>map()</code>, which
+            Python 3 never evaluates, and files dropped into <code>common/config/nginx/conf.d/</code> are wiped by the next
+            run, so they last only if added after prepare (<a href="../trust/#D1">D1</a>, class A). Validation is thin
+            too. The placeholder hostname and <code>127.0.0.1</code> are refused, but the template's default admin and
+            database passwords pass as they are, and the HTTPS check compares the key path with the certificate's
+            placeholder, so a forgotten key passes and fails later, at the copy
+            (<code>make/photon/prepare/utils/configs.py:14-15</code>, <code>:32</code>) <span class="src">from the code</span> (<a href="../trust/#D6">D6</a>, class A).
+          </p>
+          <p>
+            Every run also re-mints secrets. <code>make/photon/prepare/utils/configs.py:307-314</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>    # auto generated secret string for core
+    config_dict['core_secret'] = generate_random_string(16)
+
+    # UAA configs
+    config_dict['uaa'] = configs.get('uaa') or {}
+
+    config_dict['registry_username'] = REGISTRY_USER_NAME
+    config_dict['registry_password'] = generate_random_string(32)</code></pre>
+          <p>
+            With <code>jobservice_secret</code> (16 characters, <code>:253</code>), a 32-character CSRF key and an
+            8-character prefix for the throwaway robot accounts each scan creates (<code>utils/core.py:25-26</code>), five
+            values are drawn fresh from <code>secrets.choice</code> on every run, and the registry's bcrypt htpasswd entry
+            is rewritten to match. Re-running prepare rotates the three inter-service credentials, core's secret,
+            jobservice's secret and the registry password, at once, so the containers must be recreated together
+            (<a href="../trust/#D44">D44</a>, class D). Scan robots minted before a re-run no longer match the new
+            prefix, so core stops recognising them as scanners (<a href="../trust/#D215">D215</a>, class D; v2.16.0 drops
+            the CSRF key from the rotation, <code>08cbdd0c</code>
+            (<a href="https://github.com/goharbor/harbor/pull/24311">PR #24311</a>), but not the prefix). Two things persist.
+            <code>/data/secret/keys/secretkey</code> is created once, 16 characters, and becomes core's AES key for the
+            secrets it stores in Postgres. An RSA-4096 key and a self-signed certificate with an empty subject and a
+            3650-day life are created once, at <code>/data/secret/core/private_key.pem</code> and
+            <code>/data/secret/registry/root.crt</code>; core signs registry tokens with that key
+            (<code>utils/cert.py:18-40</code>, <code>:48-53</code>, <code>:88-104</code>). Figure {{fig-p1-one-file-in}} sorts the outputs by
+            how long they live.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-one-file-in">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One file in, a dozen out: what one prepare run rewrites, re-mints and keeps</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 476" style="min-width: 700px" role="img" aria-label="Pipeline. harbor.yml and install.sh feed the privileged prepare container, which deletes common/config, parses and validates the file, and makes sixteen calls in a fixed order. Its outputs are sorted by lifetime: config files and docker-compose.yml rewritten on every run; core secret, jobservice secret, registry password, CSRF key and scan-robot prefix re-minted on every run; the AES secret key and the RSA token key pair created once and kept.">
+                <defs>
+                  <marker id="fig-p1-one-file-in-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-one-file-in-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">INPUT</text>
+                <rect x="20" y="60" width="180" height="78" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="84" class="svg-step">harbor.yml</text>
+                <text x="32" y="102" class="svg-sub">the one file an</text>
+                <text x="32" y="118" class="svg-sub">operator edits; 27 keys</text>
+                <rect x="20" y="180" width="180" height="110" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="204" class="svg-step">install.sh</text>
+                <text x="32" y="224" class="svg-sub">--help | --with-trivy</text>
+                <text x="32" y="244" class="svg-sub">1  ./prepare</text>
+                <text x="32" y="262" class="svg-sub">2  compose down -v</text>
+                <text x="32" y="280" class="svg-sub">3  compose up -d</text>
+                <line x1="200" y1="99" x2="248" y2="99" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-one-file-in-data)"/>
+                <line x1="200" y1="244" x2="248" y2="244" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-one-file-in-ctl)"/>
+
+                <text x="250" y="28" class="svg-lane">ONE CONTAINER, ONE RUN</text>
+                <rect x="250" y="40" width="310" height="400" rx="6" fill="#f7f7f5" stroke="#252525" stroke-width="1.4"/>
+                <text x="264" y="62" class="svg-step">goharbor/prepare</text>
+                <text x="264" y="84" class="svg-sub">--privileged · host / at /hostfs</text>
+                <rect x="266" y="100" width="278" height="40" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="278" y="125" class="svg-step">1  delete every file in common/config</text>
+                <rect x="266" y="152" width="278" height="40" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="278" y="177" class="svg-step">2  parse and validate harbor.yml</text>
+                <rect x="266" y="204" width="278" height="220" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="278" y="228" class="svg-step">3  16 calls, in this order</text>
+                <text x="286" y="252" class="svg-sub">portal</text>
+                <text x="286" y="268" class="svg-sub">log</text>
+                <text x="286" y="284" class="svg-sub">nginx</text>
+                <text x="286" y="300" class="svg-sub">core</text>
+                <text x="286" y="316" class="svg-sub">registry</text>
+                <text x="286" y="332" class="svg-sub">registryctl</text>
+                <text x="286" y="348" class="svg-sub">db</text>
+                <text x="286" y="364" class="svg-sub">jobservice</text>
+                <text x="420" y="252" class="svg-sub">redis</text>
+                <text x="420" y="268" class="svg-sub">internal TLS</text>
+                <text x="420" y="284" class="svg-sub">trust CA</text>
+                <text x="420" y="300" class="svg-sub">secret key</text>
+                <text x="420" y="316" class="svg-sub">registry CA</text>
+                <text x="420" y="332" class="svg-sub">exporter *</text>
+                <text x="420" y="348" class="svg-sub">trivy-adapter *</text>
+                <text x="420" y="364" class="svg-sub">compose file</text>
+                <text x="286" y="392" class="svg-note">* only with metric.enabled or</text>
+                <text x="286" y="408" class="svg-note">  --with-trivy</text>
+
+                <line x1="560" y1="115" x2="608" y2="115" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-one-file-in-data)"/>
+                <line x1="560" y1="261" x2="608" y2="261" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-one-file-in-data)"/>
+                <line x1="560" y1="386" x2="608" y2="386" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-one-file-in-data)"/>
+
+                <text x="610" y="28" class="svg-lane">OUTPUT, BY LIFETIME</text>
+                <rect x="610" y="40" width="450" height="152" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="624" y="62" class="svg-lane">REWRITTEN ON EVERY RUN</text>
+                <text x="624" y="84" class="svg-sub">common/config/&lt;component&gt;/: 16 templates, 11 dirs</text>
+                <text x="624" y="102" class="svg-sub">core/env, core/app.conf, registry/config.yml,</text>
+                <text x="624" y="118" class="svg-sub">jobservice/config.yml, registryctl/config.yml,</text>
+                <text x="624" y="134" class="svg-sub">nginx/nginx.conf, log/rsyslog_docker.conf, db/env, …</text>
+                <text x="624" y="156" class="svg-sub">docker-compose.yml, in the install directory</text>
+                <text x="624" y="178" class="svg-note">hand edits last until the next run</text>
+
+                <rect x="610" y="206" width="450" height="112" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="624" y="228" class="svg-lane">RE-MINTED ON EVERY RUN</text>
+                <text x="624" y="248" class="svg-sub">core_secret 16 · jobservice_secret 16</text>
+                <text x="624" y="268" class="svg-sub">registry password 32 → htpasswd (bcrypt)</text>
+                <text x="624" y="286" class="svg-sub">CSRF key 32 · scan-robot name prefix 8</text>
+                <text x="624" y="306" class="svg-note">every container must be recreated together</text>
+
+                <rect x="610" y="332" width="450" height="108" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="624" y="354" class="svg-lane">CREATED ONCE, THEN KEPT</text>
+                <text x="624" y="376" class="svg-sub">/data/secret/keys/secretkey · 16 chars, AES key</text>
+                <text x="624" y="394" class="svg-sub">/data/secret/core/private_key.pem · RSA-4096</text>
+                <text x="624" y="412" class="svg-sub">/data/secret/registry/root.crt · 3650 days</text>
+                <text x="624" y="430" class="svg-note">the token-signing pair; Helm makes a new one per render</text>
+
+                <text x="20" y="466" class="svg-note">After prepare, install.sh runs docker compose down -v on every run (its guard tests a literal string), then up -d.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Only three files under <code>/data/secret</code> survive the next prepare run: the encryption key and the
+              token-signing pair. Every other output is rewritten, and five values are re-minted, among them the three
+              inter-service credentials: core's secret, jobservice's secret and the registry password. Orange is rewritten,
+              red re-minted, green kept. Lifetimes are read from prepare's code; the 27 keys and 16 templates are counted
+              with <code>measure.py</code> <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <h3>Helm assembles the same binaries differently</h3>
+          <p>
+            On Kubernetes the chart replaces prepare. Chart v1.19.4 ships appVersion 2.15.4 and ten images, all tagged
+            <code>v2.15.4</code>: no prepare and no log container. Its default exposure is a Kubernetes Ingress, and
+            Harbor's own nginx is deployed only for the Service-based exposures; <a href="#p1-no-road">§03</a> shows what
+            that removes <span class="src">from the code</span>. Four choices differ from compose. The encryption key
+            (<code>secretKey</code>) and the registry password default to fixed strings published in the chart
+            (<code>harbor-helm/values.yaml:378-379</code>, <code>:895-896</code>), where compose randomises both, so every install
+            that keeps the defaults shares them (<a href="../trust/#D47">D47</a>, class D, present in chart v1.19.4, the
+            untagged 2.16 chart branch and chart main). Set <code>secretKey</code> and
+            <code>registry.credentials.password</code> before the first install: Harbor has no rotation path for the key,
+            no key id and nothing that re-encrypts, so changing it later leaves the secrets already stored encrypted under
+            the old one <span class="recon">reconstruction</span>; <a href="../trust/#p4-secrets">Part 4</a> covers them.
+            The core secret and CSRF key survive upgrades through <code>lookup</code>, but the token-signing pair does not:
+            <code>genCA "harbor-token-ca" 365</code> runs on every render
+            (<code>harbor-helm/templates/core/core-secret.yaml:17-21</code>), and the <code>checksum/secret</code> annotation then rolls
+            the core pods on every <code>helm upgrade</code>. Core verifies its own tokens
+            (<a href="#p1-the-token">§04</a>), so while the rollout lasts a token signed by one key fails verification on a
+            pod holding the other: core logs "failed to decode bearer token", treats the request as anonymous, and a push
+            gets a 401 <span class="recon">reconstruction</span> (<a href="../trust/#D48">D48</a>, class D). Redis
+            numbering is swapped: jobservice 1 and registry 2, against compose's registry 1 and jobservice 2, so a script
+            or dashboard that reads Redis by database number reads the wrong one under the other installer
+            (<a href="../trust/#D49">D49</a>, class D). Trivy and IPv6 are on by default in Helm and off in compose. The
+            chart's migration hook, a <code>pre-upgrade</code> Job running <code>harbor_core -mode=migrate</code>, is off by
+            default, so core pods migrate the schema when they start, as in compose.
+          </p>
+
+          <h3>A platform swap in a patch release</h3>
+          <p>
+            Patch release v2.15.2 changed both stateful backends. Redis became Valkey, cherry-picked from main, where it
+            landed on 2026-04-28; neither commit message gives a reason. PostgreSQL went from 15 to 18 with an automatic
+            <code>pg_upgrade</code> on first start, inside <a href="https://github.com/goharbor/harbor/pull/23360">PR #23360</a>, titled "build: use dev-legacy tags to decouple 2.15
+            builds from main", whose description never mentions PostgreSQL (<a href="../trust/#D94">D94</a>,
+            <a href="../trust/#D95">D95</a>, class E). The published v2.15.4 db image carries PostgreSQL 18.6 and a 15.19
+            tree used only by <code>pg_upgrade</code> (<code>gap-shipped-harbor/hub/read_layers.py</code>,
+            <code>strings_grep.py</code>, fetched 30 Oct 2026) <span class="recon">measured here</span>. Its entrypoint upgrades <code>$PGDATA/pg15</code> into
+            <code>$PGDATA/pg18</code> (<code>make/photon/db/docker-entrypoint.sh:35-81</code>)
+            <span class="src">from the code</span>. Data still in
+            <code>$PGDATA/pg14</code>, from an install last upgraded on v2.10.x or earlier, matches no upgrade branch: the
+            entrypoint starts a fresh, empty PostgreSQL 18 cluster beside it <span class="recon">reconstruction</span>
+            (<a href="../trust/#D56">D56</a>, class D, code unchanged). On compose that directory is
+            <code>/data/database/</code> on the host: before taking v2.15.2 or later, check that it holds
+            <code>pg15</code>, not <code>pg14</code> (<code>docker-compose.yml.jinja:125</code>).
+            <a href="../trust/#p4-project">Part 4</a> puts these swaps in the project's history.
+          </p>

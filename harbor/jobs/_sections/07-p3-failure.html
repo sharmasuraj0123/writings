@@ -1,0 +1,188 @@
+          <h2 id="p3-failure"><span class="secnum">{{S}}</span>When jobs fail, stop, or vanish</h2>
+          <p>
+            Recovery is layered, and each layer leaks a little; Figure {{fig-p3-failure-clock}} puts its clocks on one
+            scale. A hook that fails, core down, slow or answering anything but 200, is retried in a background goroutine
+            for at most 5 minutes (<code>harbor/src/jobservice/hook/hook_agent.go:97-104</code>, <code>:260-268</code>). Only a successful first
+            send writes an ACK into the stats hash; one that gets through on a retry writes none, so the reaper later sees it
+            as unsent and fires it again, and the retries live in the process that ran the job and die with it
+            (<code>hook_agent.go:107-156</code>; <a href="../trust/#D157">D157</a>, class D)
+            <span class="src">from the code</span>.
+          </p>
+          <h3>Read-only mode refuses the hook</h3>
+          <p>
+            In read-only mode core refuses writes except for a list of exempt paths, and the hook's is not on it
+            (<code>harbor/src/core/middlewares/middlewares.go:73-77</code>):
+          </p>
+<pre><code>		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/adminjob/"+numericRegexp.String())),
+		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/replication/"+numericRegexp.String())),
+		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/replication/task/"+numericRegexp.String())),
+		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/retention/task/"+numericRegexp.String())),
+		middleware.MethodAndPathSkipper(http.MethodPost, match("^/service/notifications/jobs/schedules/"+numericRegexp.String())),</code></pre>
+          <p>
+            All five are legacy paths, and the last does not even match its own route,
+            <code>/service/notifications/schedules/:id</code> (<code>harbor/src/server/route.go:53</code>); the live
+            <code>/service/notifications/tasks/:id</code> is missing. So every task hook gets "The system is in read-only
+            mode", jobservice retries for five minutes, the reaper re-fires it hourly, and the task row keeps its last status
+            until read-only ends. This is reasoned from the code, not run (<a href="../trust/#D9">D9</a>, class A, present
+            at v2.15.5, v2.16.0 and on main). The git history dates the list to 2020-02-25 and the <code>/tasks/:id</code> route to 2020-06-16
+            <span class="src">from the code</span>.
+          </p>
+          <h3>The reaper, the floors and the restore</h3>
+          <p>
+            The reaper runs on every jobservice replica, with no lock. Five seconds after start it pushes the in-progress
+            jobs of dead worker pools back onto their queues. Then, after 5 minutes and every hour, it compares each
+            in-progress job with its ACK: no ACK or a newer status fires the hook again, an older status adopts the ACKed one,
+            and a job not updated within the maximum duration becomes <code>Error</code>
+            (<code>harbor/src/jobservice/worker/cworker/reaper.go:34-37</code>, <code>:161-214</code>)
+            <span class="src">from the code</span>. That maximum cannot go below 24 hours: <code>prepare</code> rewrites
+            smaller values of <code>jobservice.max_job_duration_hours</code> to 24 (Helm:
+            <code>jobservice.reaper.max_update_hours</code>), the Go side honours only values above 24, and
+            <code>max_dangling_hours</code> at or below 168 is ignored the same way (<a href="../trust/#D160">D160</a>, class
+            D). So a replication task still copying after 24 hours, which never checks in, is marked <code>Error</code> and
+            keeps running ("the task will continue to run",
+            <code>harbor/make/photon/prepare/templates/jobservice/config.yml.jinja:69</code>); its final
+            <code>Success</code>, at the same revision and status code, is refused by §01's compare-and-set and sends no
+            hook, so the task stays <code>Error</code>, reasoned from the code, not run
+            <span class="recon">reconstruction</span>. A requeued job comes back <code>Running</code>, is reset and runs
+            from the start without consuming a fail, so even a <code>MaxFails 1</code> job like GC runs again after a crash,
+            as the comment intends (<a href="../trust/#D159">D159</a>, class D, present at v2.15.5 and on main, code
+            unchanged at v2.16.0).
+          </p>
+          <p>
+            The sync worker's schedule restore from §03 has its own flaw
+            (<code>harbor/src/jobservice/job/tracker.go:348-354</code>):
+          </p>
+<pre><code>	// For restoring if ACK is not nil.
+	if stats.Info.HookAck != nil {
+		ack := stats.Info.HookAck.JSON()
+		if len(ack) &gt; 0 {
+			args = append(args, "ack")
+		}
+	}</code></pre>
+          <p>
+            The field name goes in without its value, so the <code>HMSET</code> queued in <code>MULTI</code> has an odd
+            argument count. Valkey rejects it only at <code>EXEC</code>, the other queued commands still apply, and redigo
+            reports no error: the restored policy is scheduled, but its stats hash is never written
+            (<a href="../trust/#D144">D144</a>, class A, still present). Its runs still fire, since the enqueuer reads the
+            zset; what is lost is the policy's own record <span class="recon">reconstruction</span>. The outcome is
+            reasoned from Valkey 8.1.1's source, whose check the shipped 9.0.3 keeps, not run; the sync-worker test mocks
+            the save that would catch it.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-failure-clock">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The clocks around a failing job, each from its own start</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 456" style="min-width: 700px" role="img" aria-label="A log-scale timeline from under a second to about ten days, one row per mechanism, each measured from the event that starts its own clock. Stats lookup, from dequeue: seven tries from 0.5 to 6.9 seconds. Hook send, from a failed send: background retries from 2 seconds, doubling, until 5 minutes. Gocraft retry, from the first failure: 16 to 74 seconds, then 31 to 118 seconds after the second failure, drawn after the first. Reaper, from jobservice start: requeue at 5 seconds, first reconcile at 5 minutes, then hourly. Hung job, from the last update: not updated for 24 hours becomes Error. Job stats TTL, from the final status: one day after Success or Stopped, seven days after Error. Execution sweep: daily, and Running executions with no running task closed after 168 hours. Preheat, from task creation: polls every 10 seconds until 1,801 seconds, while its token expires at 30 minutes.">
+                <defs>
+                  <marker id="fig-p3-failure-clock-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">TIME FROM THE EVENT THAT STARTS EACH CLOCK, LOG SCALE</text>
+                <line x1="241" y1="40" x2="241" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="377" y1="40" x2="377" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="484" y1="40" x2="484" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="620" y1="40" x2="620" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="726" y1="40" x2="726" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="914" y1="40" x2="914" y2="360" stroke="#deded9" stroke-width="1"/>
+                <line x1="1030" y1="40" x2="1030" y2="360" stroke="#deded9" stroke-width="1"/>
+
+                <text x="20" y="56" class="svg-step">stats lookup</text>
+                <text x="20" y="70" class="svg-sub">from dequeue</text>
+                <rect x="200" y="53" width="155" height="14" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="364" y="64" class="svg-sub">7 tries, 6.9 s in all</text>
+
+                <text x="20" y="96" class="svg-step">hook send</text>
+                <text x="20" y="110" class="svg-sub">from a failed send</text>
+                <rect x="282" y="93" width="297" height="14" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="588" y="104" class="svg-sub">2 s, doubling, ±50 %, to 5 min</text>
+
+                <text x="20" y="136" class="svg-step">gocraft retry</text>
+                <text x="20" y="150" class="svg-sub">from the first failure</text>
+                <rect x="405" y="130" width="91" height="9" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="469" y="141" width="83" height="9" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="562" y="144" class="svg-sub">16–74 s; then 31–118 s after the second</text>
+
+                <text x="20" y="176" class="svg-step">reaper</text>
+                <text x="20" y="190" class="svg-sub">from jobservice start</text>
+                <circle cx="336" cy="180" r="5" fill="#252525"/>
+                <circle cx="579" cy="180" r="5" fill="#252525"/>
+                <circle cx="726" cy="180" r="5" fill="#252525"/>
+                <line x1="733" y1="180" x2="900" y2="180" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-failure-clock-ctl)"/>
+                <text x="346" y="172" class="svg-sub">requeue</text>
+                <text x="589" y="172" class="svg-sub">reconcile</text>
+                <text x="746" y="172" class="svg-sub">then hourly</text>
+
+                <text x="20" y="216" class="svg-step">hung job</text>
+                <text x="20" y="230" class="svg-sub">from the last update</text>
+                <circle cx="914" cy="220" r="5" fill="#ad4b43"/>
+                <text x="904" y="224" text-anchor="end" class="svg-sub">not updated in 24 h → Error</text>
+
+                <text x="20" y="256" class="svg-step">job_stats TTL</text>
+                <text x="20" y="270" class="svg-sub">from the final status</text>
+                <circle cx="914" cy="260" r="5" fill="#765b98"/>
+                <circle cx="1030" cy="260" r="5" fill="#765b98"/>
+                <text x="904" y="264" text-anchor="end" class="svg-sub">Success, Stopped: 1 d</text>
+                <text x="1020" y="264" text-anchor="end" class="svg-sub">Error: 7 d</text>
+
+                <text x="20" y="296" class="svg-step">execution sweep</text>
+                <text x="20" y="310" class="svg-sub">from the execution's start</text>
+                <circle cx="914" cy="300" r="5" fill="#765b98"/>
+                <circle cx="1030" cy="300" r="5" fill="#765b98"/>
+                <text x="904" y="304" text-anchor="end" class="svg-sub">daily sweep</text>
+                <text x="1050" y="320" text-anchor="end" class="svg-sub">168 h: stuck Running closed (D158)</text>
+
+                <text x="20" y="336" class="svg-step">preheat job</text>
+                <text x="20" y="350" class="svg-sub">from task creation</text>
+                <rect x="377" y="333" width="308" height="14" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <circle cx="685" cy="340" r="5" fill="#ad4b43"/>
+                <text x="696" y="344" class="svg-sub">token dies at 30 min;</text>
+                <text x="696" y="360" class="svg-sub">polling runs to 1,801 s</text>
+
+                <line x1="200" y1="372" x2="1050" y2="372" stroke="#252525" stroke-width="1.2"/>
+                <text x="241" y="392" text-anchor="middle" class="svg-sub">1 s</text>
+                <text x="377" y="392" text-anchor="middle" class="svg-sub">10 s</text>
+                <text x="484" y="392" text-anchor="middle" class="svg-sub">1 min</text>
+                <text x="620" y="392" text-anchor="middle" class="svg-sub">10 min</text>
+                <text x="726" y="392" text-anchor="middle" class="svg-sub">1 h</text>
+                <text x="914" y="392" text-anchor="middle" class="svg-sub">1 d</text>
+                <text x="1030" y="392" text-anchor="middle" class="svg-sub">7 d</text>
+                <text x="20" y="424" class="svg-note">Bars: a span of retries or polls. Dots: one moment (black: a reaper pass; red: something fails there; purple: state is deleted or closed).</text>
+                <text x="20" y="442" class="svg-note">Constants from the code; the lookup and retry spans from jobservice/sched_math.py (measured here); the layout is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              A failed job is retried within minutes, reconciled within the hour, declared hung after a day and dropped
+              from Redis within a week; Postgres keeps executions by count <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <div class="callout">
+            <span class="k">During a restart or an upgrade</span>
+            <p>
+              Fire times that pass more than 4 minutes while jobservice is down are skipped (<a href="#p3-schedules">§03</a>). A job killed mid-run goes back on its queue once its worker pool is
+              found dead and reruns from the start, GC included (<a href="../trust/#D159">D159</a>). Hook retries and failed status writes held in memory
+              (<code>tracker.go:386-393</code>) die with their jobservice; the reaper repairs the status within the hour (<a href="../trust/#D157">D157</a>). Proxy-cache fills in flight die with
+              core (<a href="../trust/#D182">D182</a>). Read-only mode, if set for the window, freezes task statuses (<a href="../trust/#D9">D9</a>). Upgrading to v2.16.0
+              strands executions flagged just before (<a href="../trust/#D32">D32</a>, <a href="#p3-one-process">§01</a>)
+              <span class="recon">reconstruction</span>.
+            </p>
+          </div>
+
+          <h3>Stop, and how long history lasts</h3>
+          <p>
+            Stop is cooperative: a job must poll <code>OPCommand()</code>, and a stopped job that returns nil stays
+            <code>Stopped</code> (<code>harbor/src/jobservice/job/context.go:59-64</code>,
+            <code>harbor/src/jobservice/runner/redis.go:135-146</code>) <span class="src">from the code</span>. Stopping a queue's pending jobs from the Job Service Dashboard reads the queue and then
+            deletes the whole list, so a job enqueued in between vanishes with no status (<a href="../trust/#D163">D163</a>,
+            class D). In Postgres a daily <code>EXECUTION_SWEEP</code> keeps the newest execution per artifact for scans,
+            10 for audit purge and the sweep and 50 for the rest; <code>AUDIT_LOGS_GDPR_COMPLIANT</code> and
+            <code>SCHEDULER</code> are missing from its map and never pruned by count, and the overrides work only from
+            core's environment (<a href="../trust/#D161">D161</a>, class D). Before pruning it closes executions still
+            <code>Running</code> 168 hours after their start with no task running, and one whose tasks are all still
+            <code>Pending</code>, from a paused queue or a lost job, is closed as <code>Success</code>
+            (<code>harbor/src/pkg/task/sweep_manager.go:188-211</code>; <a href="../trust/#D158">D158</a>, class D). The DB
+            job logger writes only when the job ends, and enabling it beside <code>FILE</code> makes a running job's log
+            read as missing (<a href="../trust/#D162">D162</a>, class D).
+          </p>

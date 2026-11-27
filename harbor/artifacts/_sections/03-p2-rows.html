@@ -1,0 +1,263 @@
+          <h2 id="p2-rows"><span class="secnum">{{S}}</span>What Postgres writes: from a manifest PUT to rows</h2>
+          <p>
+            Each layer has a row before any manifest mentions it. The blob hook on the upload PUT runs after the registry's
+            201, in a small named transaction of its own, outside the request's. It sizes the row from the PUT's
+            <code>Content-Length</code>, falls back to the PATCH total in Redis when that header is absent or zero, types the
+            row <code>application/octet-stream</code> and links it to the project.
+            <code>harbor/src/server/middleware/blob/put_blob_upload.go:47-70</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>		h := func(ctx context.Context) error {
+			logger := log.G(ctx).WithFields(log.Fields{"middleware": "blob"})
+
+			size, err := strconv.ParseInt(r.Header.Get("Content-Length"), 10, 64)
+			if err != nil || size == 0 {
+				size, err = blobController.GetAcceptedBlobSize(ctx, distribution.ParseSessionID(r.URL.Path))
+			}
+			if err != nil {
+				logger.Errorf("get blob size failed, error: %v", err)
+				return err
+			}
+
+			p, err := projectController.GetByName(ctx, distribution.ParseProjectName(r.URL.Path))
+			if err != nil {
+				logger.Errorf("get project failed, error: %v", err)
+				return err
+			}
+
+			digest := w.Header().Get("Docker-Content-Digest")
+			blobID, err := blobController.Ensure(ctx, digest, "application/octet-stream", size)
+			if err != nil {
+				logger.Errorf("ensure blob %s failed, error: %v", digest, err)
+				return err
+			}</code></pre>
+          <p>
+            The size is fixed at creation: <code>Ensure</code> is find-or-create, and the later manifest pass rewrites only
+            the content type. So an uploaded layer is owned by the project, and counted by quota, before any manifest refers
+            to it <span class="src">from the code</span>.
+          </p>
+          <h3>The manifest PUT</h3>
+          <p>
+            Every request through core except reads, blob PATCH and PUT uploads and the token endpoint runs in one Postgres
+            transaction that rolls back when the response is not a success
+            (<code>harbor/src/server/middleware/transaction/transaction.go:47-81</code>). For
+            <code>PUT /v2/library/hello/manifests/1.0</code> seven route middlewares wrap the handler, outermost first: the
+            metric operation ID, the proxy-cache upload block, tag immutability
+            (<a href="../trust/#p4-policies">Part 4</a>), quota, cosign, subject and blob (<code>route.go:74-84</code>). The handler first ensures a <code>repository</code> row, so the first manifest,
+            not the first blob, creates <code>library/hello</code>. Then it proxies the PUT by digest. Since v2.15.0 core
+            rewrites the tag to the digest of the body before the registry sees it, a step
+            <a href="../shape/#p1-a-push">Part 1</a> tells. For the rows the consequence is simple: the tag
+            <code>1.0</code> exists only in Harbor's <code>tag</code> table, and the registry never hears it
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            When the registry answers 201, core takes the digest from <code>Docker-Content-Digest</code> and calls
+            <code>artifact.Ctl.Ensure</code> with the tag, where Part 1 handed over. On a miss, <code>ensureArtifact</code>
+            stamps the push time and
+            abstracts the metadata, and the first thing that does is pull the manifest it has just proxied back out of
+            the registry (<code>harbor/src/controller/artifact/abstractor.go:58-87</code>). Then, after the envelope's media
+            type, it fills two more type fields and a size,
+            <code>harbor/src/controller/artifact/abstractor.go:128-147</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	// use the "manifest.config.mediatype" as the media type of the artifact
+	artifact.MediaType = manifest.Config.MediaType
+	if manifest.Annotations[wasm.AnnotationVariantKey] == wasm.AnnotationVariantValue || manifest.Annotations[wasm.AnnotationHandlerKey] == wasm.AnnotationHandlerValue {
+		artifact.MediaType = wasm.MediaType
+	}
+	/*
+		https://github.com/opencontainers/distribution-spec/blob/v1.1.0/spec.md#listing-referrers
+		For referrers list, if the artifactType is empty or missing in the image manifest, the value of artifactType MUST be set to the config descriptor mediaType value
+	*/
+	if manifest.ArtifactType != "" {
+		artifact.ArtifactType = manifest.ArtifactType
+	} else {
+		artifact.ArtifactType = manifest.Config.MediaType
+	}
+
+	// set size
+	artifact.Size = int64(len(content)) + manifest.Config.Size
+	for _, layer := range manifest.Layers {
+		artifact.Size += layer.Size
+	}</code></pre>
+          <p>
+            For the example, both type fields become the Docker image config type, and the size is 730 + 294 + 123 + 129 =
+            1,276 bytes. That is a logical size, summed per artifact, not storage. Harbor's own tests pin the rule: the six
+            fixtures whose expectations sit in <code>harbor/src/controller/artifact/abstractor_test.go:353-460</code>
+            expect 3,043, 1,916, 1,966 and 1,880 bytes for manifests and 668 and 801 for indexes
+            <span class="src">from the tests</span>, and a Python re-computation,
+            <code>artifact-model/size_rule_check.py</code>, reproduces every one <span class="recon">measured here</span>.
+            The row is typed <code>IMAGE</code> and inserted in a
+            nested transaction, which Harbor's ORM turns into a <code>SAVEPOINT</code>, so a unique-key conflict rolls
+            back only that far and the loser re-reads the winner's row
+            (<code>harbor/src/controller/artifact/controller.go:207-270</code>, <code>harbor/src/lib/orm/tx.go:61-76</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            A tag row is <code>(repository_id, artifact_id, name, push_time, pull_time)</code>. Pushing <code>1.0</code>
+            again with other bytes re-points <code>artifact_id</code> in place; no history of the earlier digest is kept. Two
+            concurrent first pushes of one new tag race on <code>unique_tag</code>, and the loser gets success with tag ID 0
+            (<a href="../trust/#D106">D106</a>, class A, a narrow race, still present; the one caller that uses the ID
+            retries and heals) <span class="src">from the code</span>. Figure {{fig-p2-manifest-to-rows}} lays the whole
+            request out.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-manifest-to-rows">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">PUT /v2/&#8203;library/&#8203;hello/&#8203;manifests/&#8203;1.0: twelve steps, one transaction, and the manifest read back out of the registry</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 580" style="min-width: 700px" role="img" aria-label="Three lanes, registry on the left, core in the middle, Postgres on the right. Core opens the request transaction, runs the before-hooks (quota reserves 730 bytes), ensures the repository row, rewrites the tag to the body's digest and proxies the PUT; the registry verifies the digest, checks three references and stores 730 bytes plus a 71-byte revision link. Core holds the 201, pulls the manifest and the config back out of the registry, computes size 1,276 and type IMAGE, inserts the artifact under a savepoint with tag 1.0, runs the blob, subject and cosign after-hooks that write blob, project_blob and four artifact_blob rows, and commits; only then is PUSH_ARTIFACT dispatched. A red branch: if an after-hook fails, every row rolls back while the manifest bytes stay in storage.">
+                <defs>
+                  <marker id="fig-p2-manifest-to-rows-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-manifest-to-rows-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-manifest-to-rows-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">REGISTRY</text>
+                <text x="300" y="24" class="svg-lane">CORE · ONE REQUEST</text>
+                <text x="764" y="24" class="svg-lane">POSTGRES</text>
+
+                <rect x="300" y="40" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="308" y="58" class="svg-num">1</text><text x="324" y="58" class="svg-sub">transaction middleware opens the request tx</text>
+                <rect x="764" y="40" width="296" height="28" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="772" y="58" class="svg-sub">BEGIN</text>
+                <line x1="700" y1="54" x2="760" y2="54" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-manifest-to-rows-d)"/>
+
+                <rect x="300" y="78" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="308" y="96" class="svg-num">2</text><text x="324" y="96" class="svg-sub">before: op-ID, proxy block, immutable, quota, blob probe</text>
+                <rect x="764" y="78" width="296" height="28" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="772" y="96" class="svg-sub">UPDATE quota_usage +730 (compare-and-set)</text>
+                <line x1="700" y1="92" x2="760" y2="92" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-manifest-to-rows-d)"/>
+
+                <rect x="300" y="116" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="308" y="134" class="svg-num">3</text><text x="324" y="134" class="svg-sub">putManifest: ensure the repository row</text>
+                <rect x="764" y="116" width="296" height="28" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="772" y="134" class="svg-sub">INSERT repository library/hello</text>
+                <line x1="700" y1="130" x2="760" y2="130" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-manifest-to-rows-d)"/>
+
+                <rect x="300" y="154" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="308" y="172" class="svg-num">4</text><text x="324" y="172" class="svg-sub">tag 1.0 → body digest (Part 1); core caps at 4 MiB</text>
+
+                <rect x="300" y="192" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="308" y="210" class="svg-num">5</text><text x="324" y="210" class="svg-sub">proxy PUT …/manifests/sha256:efc6…</text>
+                <rect x="20" y="188" width="250" height="36" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="28" y="203" class="svg-sub">cap 4 MiB, check digest, stat 3 refs,</text>
+                <text x="28" y="218" class="svg-sub">store 730 B + 71-B revision link</text>
+                <line x1="300" y1="206" x2="274" y2="206" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-manifest-to-rows-c)"/>
+
+                <rect x="300" y="230" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="308" y="248" class="svg-num">6</text><text x="324" y="248" class="svg-sub">201 held in a buffer; digest from the header</text>
+                <line x1="270" y1="244" x2="296" y2="244" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-manifest-to-rows-d)"/>
+                <text x="28" y="248" class="svg-sub">201 Docker-Content-Digest</text>
+
+                <rect x="300" y="268" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="308" y="286" class="svg-num">7</text><text x="324" y="286" class="svg-sub">Ensure: pull the manifest back out by digest</text>
+                <rect x="20" y="268" width="250" height="28" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="28" y="286" class="svg-sub">GET manifest (730 B)</text>
+                <line x1="300" y1="282" x2="274" y2="282" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-manifest-to-rows-c)"/>
+
+                <rect x="300" y="306" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="308" y="324" class="svg-num">8</text><text x="324" y="324" class="svg-sub">image processor: config into extra_attrs</text>
+                <rect x="20" y="306" width="250" height="28" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="28" y="324" class="svg-sub">GET config blob (294 B)</text>
+                <line x1="300" y1="320" x2="274" y2="320" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-manifest-to-rows-c)"/>
+
+                <rect x="300" y="344" width="400" height="28" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="308" y="362" class="svg-num">9</text><text x="324" y="362" class="svg-sub">size 1,276, type IMAGE; SAVEPOINT, insert</text>
+                <rect x="764" y="344" width="296" height="28" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="772" y="362" class="svg-sub">INSERT artifact · INSERT tag 1.0</text>
+                <line x1="700" y1="358" x2="760" y2="358" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-manifest-to-rows-d)"/>
+
+                <rect x="300" y="382" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="304" y="400" class="svg-num">10</text><text x="324" y="400" class="svg-sub">after-hooks, innermost first: blob, subject, cosign</text>
+                <rect x="764" y="378" width="296" height="36" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="772" y="393" class="svg-sub">UPDATE blob types · INSERT blob 730</text>
+                <text x="772" y="408" class="svg-sub">INSERT project_blob · artifact_blob ×4</text>
+                <line x1="700" y1="396" x2="760" y2="396" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-manifest-to-rows-d)"/>
+
+                <rect x="300" y="420" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="304" y="438" class="svg-num">11</text><text x="324" y="438" class="svg-sub">quota keeps the reservation; response is 2xx</text>
+                <rect x="764" y="420" width="296" height="28" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="772" y="438" class="svg-sub">COMMIT</text>
+                <line x1="700" y1="434" x2="760" y2="434" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-manifest-to-rows-d)"/>
+
+                <rect x="300" y="458" width="400" height="28" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text x="304" y="476" class="svg-num">12</text><text x="324" y="476" class="svg-sub">201 sent; then PUSH_ARTIFACT is dispatched</text>
+
+                <line x1="732" y1="40" x2="732" y2="448" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4"/>
+                <text x="764" y="476" class="svg-sub" style="fill:#765b98">dashed: steps 1 to 11 share one tx</text>
+
+                <path d="M300,396 L282,396 L282,520 L296,520" fill="none" stroke="#ad4b43" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#fig-p2-manifest-to-rows-r)"/>
+                <rect x="300" y="502" width="760" height="40" rx="3" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="310" y="518" class="svg-sub" style="fill:#ad4b43">an after-hook fails → response reset to an error → ROLLBACK of every row above</text>
+                <text x="310" y="534" class="svg-sub" style="fill:#ad4b43">but the 730 bytes and the revision link written in step 5 stay in storage</text>
+                <text x="20" y="566" class="svg-note">Reconstructed from the pinned code; no Harbor ran. Black: requests core sends the registry. Blue: data back, rows written.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Core writes the artifact from what it reads back, not from what the client sent. Everything in Postgres for
+              this request commits or rolls back together; the registry's copy does not take part in that transaction, and
+              both sides cap the body at 4 MiB. Order and statements are a reconstruction from <code>route.go</code>,
+              <code>manifest.go</code>, <code>controller.go</code> and the blob middleware.
+            </p>
+          </figure>
+
+          <h3>After the response</h3>
+          <p>
+            The blob hook runs once the handler has finished. It syncs the layer rows' content types from the manifest,
+            re-links every reference to the project, ensures a <code>blob</code> row for the manifest itself, 730 bytes, and
+            writes <code>artifact_blob</code> rows from the manifest digest to each reference plus a self-row for the
+            manifest (<code>harbor/src/server/middleware/blob/put_manifest.go:55-119</code>,
+            <code>harbor/src/controller/blob/controller.go:111-130</code>). Those rows are keyed by digest strings, not by
+            project, so the same manifest pushed into a second project finds them and writes nothing. <code>blob</code> is
+            global as well. Its <code>content_type</code> is last writer wins across every project, and Harbor decides
+            whether an artifact is unscannable, in-toto attestations for instance, from that shared column
+            (<a href="../trust/#D121">D121</a>, class D, still present) <span class="src">from the code</span>.
+          </p>
+          <p>
+            If any after-hook fails, the buffered response is reset to an error and the transaction rolls back, although
+            the registry already holds the 730 bytes (<code>harbor/src/server/middleware/middleware.go:74-90</code>). Only
+            after the commit does the notification layer, which sits outside the transaction, dispatch
+            <code>PUSH_ARTIFACT</code> <span class="src">from the code</span>. Audit log aside, the push ends with four <code>blob</code>,
+            four <code>project_blob</code>, four <code>artifact_blob</code>, one <code>repository</code>, one
+            <code>artifact</code> and one <code>tag</code> row, and quota usage up by exactly 1,276
+            <span class="recon">reconstruction</span>. Reads stay in Postgres too: a pull by tag is resolved to a digest
+            before core proxies it, an <code>If-None-Match</code> equal to the stored digest gets a 304 from core, and
+            <code>/tags/list</code> comes from the <code>tag</code> table <span class="src">from the code</span>. Tags
+            leaving storage is one of the behaviour changes inside the 2.15 line that the register collects as
+            <a href="../trust/#D140">D140</a> (class E; holds at v2.15.5, cited code unchanged at v2.16.0 and on main;
+            §07 lists them). A proxy-cache fill makes these
+            same rows, because it stores what it fetched by pushing into core's own <code>/v2/</code>
+            (<a href="../jobs/#p3-proxy-cache">Part 3</a>).
+          </p>
+          <h3 id="p2-sizes-from-headers">Sizes from headers</h3>
+          <p>
+            Back to the layer row's size, which comes from a request header. That is how a Harbor destination under-records
+            a chunked replication (<a href="../trust/#D110">D110</a>, class A, still present). A replication policy with
+            <code>copy_by_chunk</code>, a flag the portal's rule form starts unticked
+            (<code>create-edit-rule.component.ts:339</code> in <code>harbor/src/portal/</code>), sends blobs over 10 MiB
+            in 10 MiB chunks by default (<a href="../jobs/#p3-replication">Part 3</a>). At the pin <code>PushBlobChunk</code> sets
+            <code>Content-Length</code> only as a header, which Go's HTTP client never writes, so the closing PUT arrives
+            chunked and without a length (<code>harbor/src/pkg/registry/client.go:448-476</code>). The destination's hook
+            falls back to the PATCH total in Redis, the blob minus its last chunk, and records a 25 MiB layer as 20 MiB in
+            the row and in quota. From v2.16.0 the client sets the request's length, and the destination records only the
+            last chunk, 5 MiB: a larger error. The hook is the same in both versions, so the error follows the version of
+            the Harbor whose replication job runs the copy <span class="src">from the code</span>. A quota recount cannot
+            repair it, because it sums the same <code>blob.size</code> <span class="recon">reconstruction</span>. The
+            register has the pin's variant at v2.15.5 and the last-chunk variant at v2.16.0 and on main. It was reasoned
+            from the code, not run; it needs two Harbors.
+          </p>
+          <h3 id="p2-cache-layer">The cache layer</h3>
+          <p>
+            With <code>cache.enabled</code> in <code>harbor.yml</code>, off by default, artifacts, repositories, projects
+            and manifests are also cached in Redis for 24 hours. A save made inside a request's transaction is dropped
+            through the <code>CommittedKey</code> that the transaction middleware sets, so a rolled-back manifest PUT
+            cannot leave its row in the cache. The residue is the opposite order. Cached <code>Update</code> and
+            <code>Delete</code> evict their keys inside the transaction, before the commit, and a concurrent GET that
+            misses in that window re-caches the old row for 24 hours <span class="src">from the code</span>. A grep of
+            the pinned <code>src/</code> for <code>orm.WithTransaction(</code> outside the tests finds 31 call sites
+            that open a transaction directly <span class="recon">measured here</span>. The call sets no <code>CommittedKey</code> of its own, so those
+            that run outside a wrapped request, the blob-upload hook, event handlers and jobs among them, are not guarded
+            <span class="src">from the code</span>. That is <a href="../trust/#D88">D88</a>, class D,
+            partly fixed in v2.16.0 and on main for project metadata only (<code>8414559c</code>, <a href="https://github.com/goharbor/harbor/pull/24139">#24139</a>) and not in
+            v2.15.5. It is reasoned from the code; no Redis ran.
+          </p>

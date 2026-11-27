@@ -1,0 +1,146 @@
+          <h2 id="p1-the-token"><span class="secnum">{{S}}</span><code>docker login</code>, the push token, and what core checks</h2>
+          <p>
+            Before Alice's push sends a byte, Docker asks where to authenticate. Its first request, <code>GET /v2/</code>,
+            carries no credentials, and core's <code>v2auth</code> middleware answers 401 with a challenge that names the
+            token service (<code>src/server/middleware/v2auth/auth.go:92-116</code>) <span class="src">from the code</span>.
+            The public demo answered the same way on 30 October:
+          </p>
+<pre><code>&gt; GET /v2/
+&lt; 401 Unauthorized
+&lt; Docker-Distribution-Api-Version: registry/2.0
+&lt; Set-Cookie: sid=…; Path=/; HttpOnly
+&lt; Www-Authenticate: Bearer realm="https://demo.goharbor.io/service/token",service="harbor-registry"</code></pre>
+          <p>
+            These are lines of real output, measured here against the public demo instance (v2.15.4 portal, core most
+            likely v2.15.4, 30 Oct 2026), with the session value elided
+            <span class="recon">measured here</span>. The realm is built from the request's own <code>Host</code>
+            header with the scheme of the configured external URL, unless the host is core's internal address; Harbor's own
+            test then expects <code>https://harbor.core:8443/service/token</code>
+            (<code>auth_test.go:307-317</code>) <span class="src">from the tests</span>. Two rules shape the challenge. A
+            repository <code>GET</code> or <code>HEAD</code> without an <code>Authorization</code> header is always
+            challenged, even on a public project, so anonymous pulls fetch a token first. And any
+            <code>Authorization</code> header at all, an expired bearer token included, turns the answer into
+            <code>Basic realm="harbor"</code>, which does not send the client back to the token service
+            <span class="src">from the code</span> (<a href="../trust/#D61">D61</a>, class D).
+          </p>
+
+          <h3>The token service authenticates nothing itself</h3>
+          <p>
+            <code>/service/token</code> is still a beego controller with no authentication logic of its own. By the time it
+            runs, the global chain has tried up to nine credential generators and installed a security context;
+            <a href="../trust/#p4-who-are-you">Part 4</a> explains them. For Alice it is her basic auth, checked against a
+            PBKDF2-SHA256 hash. A caller with no credentials and no scope gets a bare 401, which is what
+            <code>docker login</code> probes (<code>src/core/service/token/creator.go:198-213</code>)
+            <span class="src">from the code</span>. A wrong password does not fail a scoped request: the basic-auth
+            generator returns nothing, the request falls through to the anonymous context, and the service issues an
+            anonymous token, so a mistyped password still pulls public images; traced in the code, not run
+            <span class="recon">reconstruction</span> (<a href="../trust/#D60">D60</a>, class D, code unchanged).
+          </p>
+          <p>
+            Docker asks for <code>scope=repository:library/hello:pull,push</code>. Harbor does not intersect that with what
+            Alice may do: it throws the requested actions away and writes every action she holds on the project.
+            <code>src/core/service/token/creator.go:166-185</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	resource := rbac_project.NewNamespace(project.ProjectID).Resource(rbac.ResourceRepository)
+	scopeList := make([]string, 0)
+	for s := range resourceScopes(ctx, resource) {
+		scopeList = append(scopeList, s)
+	}
+	a.Actions = scopeList
+	return nil
+}
+
+func resourceScopes(ctx context.Context, rc rbac.Resource) map[string]struct{} {
+	sCtx, _ := security.FromContext(ctx)
+	res := map[string]struct{}{}
+	for a, s := range actionScopeMap {
+		if sCtx.Can(ctx, a, rc) {
+			res[s] = struct{}{}
+		}
+	}
+
+	return res
+}</code></pre>
+          <p>
+            <code>resourceScopes</code> asks her context <code>Can</code> for each of pull, push, delete and scanner-pull on
+            the project's repository resource and keeps whatever passes. Harbor's own test feeds it projects with
+            different grants and no request at all, and expects the full grant back each time
+            (<code>src/core/service/token/token_test.go:300-350</code>) <span class="src">from the tests</span>. A
+            developer's token therefore says <code>[push, pull]</code> whatever was asked, and a maintainer's carries
+            <code>delete</code> as well. A project that does not exist yields the entry with an empty action list and a 200.
+            Against the public demo instance (v2.15.4 portal, core most likely v2.15.4, 30 Oct 2026), an anonymous request for
+            <code>pull,push,delete</code> came back as <code>["pull"]</code> <span class="recon">measured here</span>, which fits
+            but cannot show the over-grant, since that needs a login (<a href="../trust/#D59">D59</a>, class D). <a href="../trust/#p4-what-may-you-do">Part 4</a> says why a token carries project actions.
+          </p>
+
+          <h3>What is in the token, and what core checks</h3>
+          <p>
+            The token is an RS256 JWT signed with <code>/etc/core/private_key.pem</code>, unless
+            <code>TOKEN_PRIVATE_KEY_PATH</code> says otherwise. Core reads and parses that PEM again for every token it signs
+            and for every bearer-authenticated <code>/v2/</code> request (<code>src/pkg/token/options.go:42-103</code>)
+            <span class="src">from the code</span>, at a cost not measured here (<a href="../trust/#D65">D65</a>, class D, code unchanged). Figure {{fig-p1-token}}
+            decodes the demo's anonymous token. It names <code>library/openldap</code>, a public repository on the demo,
+            because nothing was pushed there; Alice's token would name <code>library/hello</code>.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-token">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Anatomy of a Harbor token: the demo's anonymous pull token, field by field</p>
+            </div>
+            <div class="figure-body">
+              <table style="font-size: 13px; min-width: 640px">
+                <thead><tr><th>Field</th><th>On the demo's token</th><th>What core does with it</th></tr></thead>
+                <tbody>
+                  <tr><td><code>alg</code></td><td>RS256</td><td>signs with its RSA key, re-reading the PEM each time (D65)</td></tr>
+                  <tr><td><code>kid</code></td><td><code>6BRD:JQFS:…</code>, 12 groups</td><td>a libtrust key ID, set "for compatibility with docker distribution's code"; the registry has not read tokens since v2.0.0, and core's own parser ignores it</td></tr>
+                  <tr><td><code>iss</code></td><td><code>harbor-token-issuer</code></td><td style="background: var(--red-soft)">never checked on the way back (D8)</td></tr>
+                  <tr><td><code>aud</code></td><td><code>harbor-registry</code>, a string</td><td>checked; a package <code>init</code> stops golang-jwt writing an array</td></tr>
+                  <tr><td><code>sub</code></td><td>absent</td><td>anonymous, so <code>GET /v2/</code> refuses it; Alice's token says <code>alice</code></td></tr>
+                  <tr><td><code>iat</code>, <code>nbf</code></td><td>equal</td><td><code>iat</code> must not predate the project (v2.15.0); no <code>iat</code>, refused (v2.15.2)</td></tr>
+                  <tr><td><code>exp</code></td><td><code>iat</code> + 1800 s</td><td><code>token_expiration</code>, 30 minutes by default, editable at runtime; checked with 60 s leeway</td></tr>
+                  <tr><td><code>jti</code></td><td>16 random characters, elided</td><td>not tracked</td></tr>
+                  <tr><td><code>access</code></td><td><code>repository</code>, <code>library/openldap</code>, <code>["pull"]</code></td><td style="background: var(--orange-soft)">substituted, not intersected (D59); read back by project name</td></tr>
+                  <tr><td>body</td><td><code>access_token: ""</code>, <code>expires_in: 1800</code></td><td><code>access_token</code> is always sent, empty: the shared model has no <code>omitempty</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Core checks the audience, signature, expiry and project age, never the issuer; the access list is the caller's
+              whole project grant, not the request. Header and claims of an anonymous token for
+              <code>library/openldap:pull</code>, measured here against the public demo instance (v2.15.4 portal,
+              core most likely v2.15.4, 30 Oct 2026); signature and <code>jti</code> withheld <span class="recon">measured here</span>. The right-hand
+              column is read from core's code (<code>authutils.go:113-157</code>, <code>pkg/token/token.go:63-78</code>,
+              <code>v2_token.go:44-118</code>, <code>claims/v2/claims.go:24-47</code>, <code>common/models/token.go:18-23</code>)
+              <span class="src">from the code</span>. Red: a check that never runs. Orange: the substitution of D59; this
+              anonymous token, which asked for pull and holds only pull, shows no over-grant.
+            </p>
+          </figure>
+
+          <p>
+            On every later <code>/v2/</code> request the <code>v2Token</code> generator verifies core's own token. It builds
+            its validator with <code>jwt.WithLeeway(common.JwtLeeway), jwt.WithAudience(svc_token.Registry)</code>
+            (<code>src/server/middleware/security/v2_token.go:65</code>), checks the signature with the public half of
+            core's key and the expiry with 60 seconds of leeway, and, since v2.15.0, refuses a token issued before the
+            project it is used against was created. The issuer is never checked. The only issuer check in the tree is
+            <code>src/pkg/token/claims/v2/claims.go:39-47</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>// Valid checks if the issuer is harbor
+func (c *Claims) Valid() error {
+	var v = jwt.NewValidator(jwt.WithLeeway(common.JwtLeeway), jwt.WithIssuer(Issuer))
+
+	if err := v.Validate(c.RegisteredClaims); err != nil {
+		return err
+	}
+	return nil
+}</code></pre>
+          <p>
+            golang-jwt v5 calls a claims type's <code>Validate()</code>, never <code>Valid()</code>, so this method is dead
+            code. Only core holds the signing key, so the impact is low (<a href="../trust/#D8">D8</a>, class A, low
+            impact). The resulting <code>v2token</code> context keys its access list by project name, the first path
+            segment, never by repository (<code>src/common/security/v2token/context.go:89-94</code>, <code>:106-128</code>).
+            Alice's token for <code>library/hello</code> works on every repository in <code>library</code>. Harbor's
+            permissions stop at the project, in the token and in <code>v2auth</code> alike
+            (<code>src/server/middleware/v2auth/auth.go:68-77</code>) <span class="src">from the code</span>;
+            <a href="../trust/#p4-what-may-you-do">Part 4</a> shows where that grain comes from.
+          </p>

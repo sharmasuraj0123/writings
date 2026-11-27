@@ -1,0 +1,289 @@
+          <h2 id="p2-gc"><span class="secnum">{{S}}</span>Delete, mark, sweep: how the bytes leave</h2>
+          <p>
+            Deleting <code>hello:1.0</code> touches no storage: the artifact manager "just deletes the artifact record",
+            and the data "will be removed during garbage collection" (<code>harbor/src/pkg/artifact/manager.go:40-42</code>). The controller runs <code>deleteDeeply</code> in one
+            transaction: hard accessories first, then children, then tags, so an immutable tag blocks the whole delete, then
+            labels and the row. It trims the project's <code>project_blob</code> links for blobs no other artifact in that
+            project still lists, and writes an <code>artifact_trash</code> row with the media types, the repository
+            name and the digest (<code>harbor/src/controller/artifact/controller.go:459-481</code>)
+            <span class="src">from the code</span>. Quota falls to zero now (§05). The 1,560 bytes stay.
+          </p>
+          <h3>The job</h3>
+          <p>
+            Garbage collection is a system-admin resource. Core injects two parameters the caller cannot set: the registry's
+            Redis URL, and the time window, two hours unless <code>GC_TIME_WINDOW_HOURS</code> is set on core. The caller
+            sets <code>dry_run</code>, <code>delete_untagged</code>, <code>delete_tag</code> and <code>workers</code>, a cap
+            of 1 to 10 goroutines; the job defaults both deletes on, but the API and the portal send them off unless ticked. A scheduled GC
+            replays the policy JSON saved with its schedule. At the pin that froze the Redis URL too
+            (<a href="../trust/#D113">D113</a>, class B, fixed in v2.16.0 by <code>f25e9daf</code>, <a href="https://github.com/goharbor/harbor/pull/24037">#24037</a>; not in
+            v2.15.5), and a schedule saved before v2.15.0 has no <code>deletetag</code> key, so every run passes false
+            (<a href="../trust/#D141">D141</a>, class E/D, still present). <a href="../jobs/#p3-schedules">Part 3</a> covers
+            the scheduler. The job runs as a singleton and is not retried when it fails: it marks and, unless it
+            is a dry run, sweeps <span class="src">from the code</span>.
+          </p>
+          <h3>Mark</h3>
+          <p>
+            Mark is four passes, the top half of Figure {{fig-p2-gc-funnel}}. With <code>delete_untagged</code> on, every
+            untagged artifact that is neither an index child nor an accessory is deleted through the normal controller,
+            with its own children and accessories, signatures and SBOMs among them
+            (<code>harbor/src/jobservice/job/impl/gc/garbage_collection.go:551-557</code>;
+            <code>harbor/src/pkg/artifact/dao/dao.go:334-356</code>, <code>:468-475</code>). The trash list is every
+            <code>artifact_trash</code> row whose repository and digest no longer exist in <code>artifact</code>, with no
+            time window. The orphan pass walks every live project and drops the <code>project_blob</code> link of any blob
+            older than the window that no artifact there references, which is how the layers of a push that died before its
+            manifest become candidates. Then comes the candidate query,
+            <code>harbor/src/pkg/blob/dao/dao.go:400</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	sql := fmt.Sprintf(`SELECT b.id, b.digest, b.content_type, b.status, b.version, b.size FROM blob AS b LEFT JOIN project_blob pb ON b.id = pb.blob_id WHERE pb.id IS NULL AND b.update_time &lt;= now() - interval '%d hours';`, timeWindowHours)</code></pre>
+          <p>
+            A blob qualifies with no <code>project_blob</code> row at all and an <code>update_time</code> older than the
+            window, whatever its status, so a layer shared by two projects survives until the last one lets go. Mark flips
+            each candidate to <code>delete</code>; for the example, run after the window, the candidates are its four
+            blobs. The window, though, guards a column that clients write. Every blob HEAD through core, and the probe on
+            every upload and manifest PUT, touches a <code>none</code> or <code>delete</code> row (§02), so a layer a client keeps probing never ages out. The GC documentation says the window protects "files that have a timestamp in the time window"; the
+            clock is a Postgres column, and trashed manifests have no window at all (<a href="../trust/#D116">D116</a>,
+            class C; the docs still said so on 20 November 2026) <span class="src">from the code</span>.
+          </p>
+          <h3>Four statuses, one version number</h3>
+          <p>
+            Since 2.1.0's non-blocking GC, the allowed moves are a table keyed by the target status, listing the statuses
+            it may come from, <code>harbor/src/pkg/blob/models/blob.go:62-67</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>var StatusMap = map[string][]string{
+	StatusNone:         {StatusNone, StatusDelete, StatusDeleteFailed},
+	StatusDelete:       {StatusNone, StatusDelete, StatusDeleteFailed},
+	StatusDeleting:     {StatusDelete},
+	StatusDeleteFailed: {StatusDeleting},
+}</code></pre>
+          <p>
+            Every move is one <code>UPDATE … RETURNING</code> that bumps <code>version</code> and restamps
+            <code>update_time</code>. A move to <code>none</code> needs <code>version &gt;=</code> the caller's copy, every
+            other move <code>version =</code> exactly (<code>harbor/src/pkg/blob/dao/dao.go:190-195</code>). So GC loses
+            every race against a client and never the reverse: a HEAD or PUT between mark and sweep bumps the version, the
+            sweep's own flip then matches no row, and the blob is skipped. That is the whole concurrency control between
+            garbage collection and pushes; there is no lock <span class="src">from the code</span>. Figure
+            {{fig-p2-blob-states}} draws the machine, and the edge it lacks.
+          </p>
+          <p>
+            A push meets the same rows. The upload PUT and the manifest PUT each probe the blob they carry before
+            the registry sees it: <code>none</code>, <code>delete</code> and <code>deletefailed</code> are touched back to
+            <code>none</code>, but a <code>deleting</code> row younger than the window refuses the request with a 404 that
+            reads "the asking blob is in GC" (<code>harbor/src/server/middleware/blob/util.go:29-64</code>), which core logs
+            only at debug level (<code>harbor/src/lib/http/error.go:53-67</code>) <span class="src">from the code</span>. A
+            push of that layer therefore fails until the sweep has removed the row; a retry then uploads it again <span class="recon">reconstruction</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-blob-states">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The blob row's GC status: who moves it, by which version rule, and the missing edge</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 420" style="min-width: 700px" role="img" aria-label="Five nodes: none, delete, deleting, deletefailed and row deleted. Thick black edges are moves the GC job makes, all under version equal: mark moves none and deletefailed to delete, the sweep flips delete to deleting, a successful sweep deletes storage and then the row, and a sweep failure moves deleting to deletefailed. Dashed purple edges are moves a client's HEAD or PUT causes: a touch moves delete and deletefailed back to none under version greater or equal, and a probe older than the window moves deleting to deletefailed. A dashed red edge from deleting back to delete does not exist, so a GC that dies after its flip strands the row.">
+                <defs>
+                  <marker id="fig-p2-blob-states-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-blob-states-u" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">BLOB.STATUS · TABLE KEYED BY TARGET · COMPARE-AND-SET ON VERSION</text>
+
+                <rect x="60" y="150" width="130" height="46" rx="23" fill="#dfede5" stroke="#367f59" stroke-width="1.6"/>
+                <text x="125" y="178" class="svg-step" text-anchor="middle">none</text>
+                <rect x="350" y="150" width="130" height="46" rx="23" fill="#f7e3c8" stroke="#d98226" stroke-width="1.6"/>
+                <text x="415" y="178" class="svg-step" text-anchor="middle">delete</text>
+                <rect x="640" y="150" width="130" height="46" rx="23" fill="#f7e3c8" stroke="#d98226" stroke-width="1.6"/>
+                <text x="705" y="178" class="svg-step" text-anchor="middle">deleting</text>
+                <rect x="900" y="150" width="150" height="46" rx="6" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.2" stroke-dasharray="4 3"/>
+                <text x="975" y="178" class="svg-step" text-anchor="middle">row deleted</text>
+                <rect x="470" y="292" width="170" height="46" rx="23" fill="#f7f7f5" stroke="#777772" stroke-width="1.6"/>
+                <text x="555" y="320" class="svg-step" text-anchor="middle">deletefailed</text>
+
+                <path d="M150,148 C200,96 330,96 382,146" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-blob-states-g)"/>
+                <text x="266" y="94" class="svg-sub" text-anchor="middle" style="fill:#252525">GC mark · version =</text>
+                <line x1="348" y1="186" x2="196" y2="186" stroke="#765b98" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#fig-p2-blob-states-u)"/>
+                <text x="271" y="206" class="svg-sub" text-anchor="middle" style="fill:#765b98">client HEAD/PUT touch</text>
+                <text x="271" y="222" class="svg-sub" text-anchor="middle" style="fill:#765b98">version &gt;=</text>
+
+                <line x1="482" y1="164" x2="636" y2="164" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-blob-states-g)"/>
+                <text x="559" y="140" class="svg-sub" text-anchor="middle" style="fill:#252525">GC sweep flip</text>
+                <text x="559" y="154" class="svg-sub" text-anchor="middle" style="fill:#252525">version =</text>
+
+                <path d="M690,148 C640,70 480,70 440,146" fill="none" stroke="#ad4b43" stroke-width="1.4" stroke-dasharray="5 4"/>
+                <line x1="556" y1="78" x2="572" y2="94" stroke="#ad4b43" stroke-width="2"/>
+                <line x1="572" y1="78" x2="556" y2="94" stroke="#ad4b43" stroke-width="2"/>
+                <text x="564" y="52" class="svg-sub" text-anchor="middle" style="fill:#ad4b43">missing: deleting → delete</text>
+                <text x="564" y="68" class="svg-sub" text-anchor="middle" style="fill:#ad4b43">a GC that dies here strands the row (D109)</text>
+
+                <line x1="772" y1="173" x2="896" y2="173" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-blob-states-g)"/>
+                <text x="834" y="163" class="svg-sub" text-anchor="middle" style="fill:#252525">storage, then row</text>
+
+                <path d="M672,198 C664,236 648,266 626,288" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-blob-states-g)"/>
+                <text x="640" y="236" class="svg-sub" text-anchor="end" style="fill:#252525">GC sweep failure</text>
+                <text x="640" y="252" class="svg-sub" text-anchor="end" style="fill:#252525">version =</text>
+                <path d="M716,198 C718,256 694,298 646,318" fill="none" stroke="#765b98" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#fig-p2-blob-states-u)"/>
+                <text x="728" y="262" class="svg-sub" style="fill:#765b98">client probe older than</text>
+                <text x="728" y="278" class="svg-sub" style="fill:#765b98">the window · version =</text>
+
+                <path d="M520,290 C500,256 470,226 440,200" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-blob-states-g)"/>
+                <text x="418" y="250" class="svg-sub" text-anchor="end" style="fill:#252525">GC mark · version =</text>
+                <path d="M468,322 C320,330 170,290 128,200" fill="none" stroke="#765b98" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#fig-p2-blob-states-u)"/>
+                <text x="170" y="324" class="svg-sub" style="fill:#765b98">touch · version &gt;=</text>
+
+                <text x="20" y="368" class="svg-note">A HEAD on deleting or deletefailed answers 404; an upload or manifest PUT on deleting is refused with 404 until the window has passed.</text>
+                <line x1="20" y1="396" x2="50" y2="396" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-blob-states-g)"/>
+                <text x="58" y="400" class="svg-sub">the GC job moves it</text>
+                <line x1="230" y1="396" x2="260" y2="396" stroke="#765b98" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#fig-p2-blob-states-u)"/>
+                <text x="268" y="400" class="svg-sub">a client's HEAD or PUT moves it</text>
+                <line x1="500" y1="396" x2="530" y2="396" stroke="#ad4b43" stroke-width="1.4" stroke-dasharray="5 4"/>
+                <text x="538" y="400" class="svg-sub">an edge that does not exist</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From the code: the table is the map printed above; actors and version rules come from the DAO and the blob
+              middleware. A touch accepts any newer version, GC's moves only the exact one it read.
+            </p>
+          </figure>
+
+          <p>
+            Nothing leads from <code>deleting</code> back to <code>delete</code>, and nothing resets it on a timer. A GC
+            that dies between its flip and the storage delete leaves a row that later runs select and cannot re-mark, and
+            that refuses pushes of its layer until a probe finds it older than the window, two hours after the flip, and
+            moves it to <code>deletefailed</code> (<a href="../trust/#D109">D109</a>, class A/D, still present)
+            <span class="src">from the code</span>.
+          </p>
+          <h3>Sweep</h3>
+          <p>
+            Per blob, the sweep first makes its flip to
+            <code>deleting</code> (<code>garbage_collection.go:326-336</code>). A manifest on the trash list is then removed
+            per repository: with <code>delete_tag</code> on, through the registry's own manifest DELETE, which untags it;
+            then registryctl deletes the revision directory; then its <code>artifact_blob</code> rows and trash row go. If either call fails, the blob becomes
+            <code>deletefailed</code> and its data stays, so a revision link never outlives its data. Next every candidate
+            except foreign layers is deleted from storage through registryctl, and only after that does the
+            <code>blob</code> row go. After a clean sweep the job deletes every <code>blobs::*</code> and
+            <code>repository::*</code> key in the registry's Redis database. A sweep that fails with an ordinary error
+            returns before that flush, so the descriptor cache can vouch for deleted data until the next successful GC
+            (<a href="../trust/#D133">D133</a>, class D, still present). To flush, the job parses the Redis URL core gave
+            it; at the pin a parse error logs that URL whole, password included (<code>garbage_collection.go:507-512</code>;
+            <a href="../trust/#D111">D111</a>, class B, fixed in v2.16.0 by <code>3fc70d01</code>, <a href="https://github.com/goharbor/harbor/pull/23657">#23657</a>; not in
+            v2.15.5) <span class="src">from the code</span>.
+          </p>
+          <p>
+            registryctl is a separate process with three routes, a health check and two DELETEs, and it accepts only the
+            jobservice secret
+            (<code>harbor/src/registryctl/handlers/router.go:28-37</code>). It never talks to the registry: it builds the
+            same storage driver from the registry's own <code>config.yml</code> and deletes in the shared storage with
+            distribution's <code>Vacuum</code>, whose header warns that its functions "will only reliably work on strongly
+            consistent storage systems". At the pin it also accepted an empty <code>JOBSERVICE_SECRET</code>
+            (<a href="../trust/#D114">D114</a>, class B, fixed in v2.16.0 by <code>96387e30</code>, <a href="https://github.com/goharbor/harbor/pull/23946">#23946</a>; not in
+            v2.15.5; <a href="../trust/#p4-secrets">Part 4</a> has the mechanism) <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-gc-funnel">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Mark, then sweep: what each stage reads and writes, and what it leaves behind</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 640" style="min-width: 700px" role="img" aria-label="Ten stages. Mark: the untagged pass deletes untagged top-level artifacts that are not accessories, with their accessories, through the controller; the trash list reads artifact_trash rows whose artifact is gone, with no window; the orphan pass drops project_blob links older than the window in live projects only; the candidate query selects blob rows with no project_blob and an old update_time; mark sets status delete. Sweep: flip to deleting; for trashed manifests, an optional registry manifest DELETE, a registryctl revision delete and the artifact_blob and trash rows; registryctl blob deletes; the blob row delete; the registry Redis flush. Side boxes list what is left behind: soft-deleted projects' project_blob links and the _layers link files never leave; rows stranded in deleting stay until a client probe after the window; pre-2.15 tag directories stay until a GC with delete_tag on sweeps their manifest; descriptor cache entries stay until the next successful GC.">
+                <defs>
+                  <marker id="fig-p2-gc-funnel-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-gc-funnel-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">MARK · ALWAYS</text>
+                <rect x="20" y="34" width="660" height="40" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="50" class="svg-num">1</text><text x="44" y="50" class="svg-step">untagged pass, if delete_untagged (API default off)</text>
+                <text x="44" y="66" class="svg-sub">untagged, top-level, non-accessory rows · deleted with their accessories · artifact_trash</text>
+                <rect x="20" y="82" width="660" height="40" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="98" class="svg-num">2</text><text x="44" y="98" class="svg-step">trash list</text>
+                <text x="44" y="114" class="svg-sub">artifact_trash rows whose (repository, digest) left artifact · no time window</text>
+                <rect x="20" y="130" width="660" height="40" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="146" class="svg-num">3</text><text x="44" y="146" class="svg-step">orphan pass, live projects only</text>
+                <text x="44" y="162" class="svg-sub">50 projects, 1,000 blobs a page · drops unreferenced project_blob links older than 2 h</text>
+                <rect x="20" y="178" width="660" height="40" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="28" y="194" class="svg-num">4</text><text x="44" y="194" class="svg-step">candidate query · example: its 4 blobs</text>
+                <text x="44" y="210" class="svg-sub">blob with no project_blob row and update_time &lt;= now − 2 h, any status</text>
+                <rect x="20" y="226" width="660" height="40" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="28" y="242" class="svg-num">5</text><text x="44" y="242" class="svg-step">mark</text>
+                <text x="44" y="258" class="svg-sub">status → delete under version = · a row changed since the query is skipped</text>
+
+                <text x="20" y="296" class="svg-lane">SWEEP · NOT IN A DRY RUN</text>
+                <rect x="20" y="306" width="660" height="40" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="322" class="svg-num">6</text><text x="44" y="322" class="svg-step">flip delete → deleting, per blob</text>
+                <text x="44" y="338" class="svg-sub">0 rows means a client touched it: skip · there is no lock</text>
+                <rect x="20" y="354" width="660" height="56" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="370" class="svg-num">7</text><text x="44" y="370" class="svg-step">manifest on the trash list · example: 1 revision link, 71 B</text>
+                <text x="44" y="386" class="svg-sub">if delete_tag: registry DELETE /v2/&lt;repo&gt;/manifests/&lt;d&gt; · registryctl revision delete</text>
+                <text x="44" y="402" class="svg-sub">DELETE artifact_blob, artifact_trash rows · a storage call fails: deletefailed, data kept</text>
+                <rect x="20" y="418" width="660" height="40" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="28" y="434" class="svg-num">8</text><text x="44" y="434" class="svg-step">registryctl DELETE blob · example: 4 directories, 1,276 B</text>
+                <text x="44" y="450" class="svg-sub">Vacuum.RemoveBlob on the shared storage · foreign layers skipped · 404 not counted</text>
+                <rect x="20" y="466" width="660" height="40" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="482" class="svg-num">9</text><text x="44" y="482" class="svg-step">DELETE the blob row</text>
+                <text x="44" y="498" class="svg-sub">only after storage · a DB failure marks deletefailed and stops that worker</text>
+                <rect x="20" y="514" width="660" height="40" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="24" y="530" class="svg-num">10</text><text x="44" y="530" class="svg-step">flush the registry's Redis</text>
+                <text x="44" y="546" class="svg-sub">SCAN and DEL blobs::*, repository::* · skipped when the sweep errored</text>
+                <text x="20" y="584" class="svg-sub" style="fill:#252525">Example after the window: 5 files and 1,347 B removed; 3 files and 213 B left behind.</text>
+                <text x="20" y="604" class="svg-note">Stages read from garbage_collection.go and the blob DAO; example numbers from push_ledger.py applied to the ported paths.</text>
+
+                <text x="740" y="24" class="svg-lane">LEFT BEHIND</text>
+                <rect x="740" y="130" width="320" height="40" rx="3" fill="#fff" stroke="#ad4b43"/>
+                <text x="750" y="146" class="svg-sub" style="fill:#252525">project_blob of soft-deleted projects</text>
+                <text x="750" y="162" class="svg-sub">never: the orphan pass skips them (D107)</text>
+                <rect x="740" y="306" width="320" height="40" rx="3" fill="#fff" stroke="#ad4b43"/>
+                <text x="750" y="322" class="svg-sub" style="fill:#252525">rows stranded in deleting</text>
+                <text x="750" y="338" class="svg-sub">until a client probe 2 h after the flip (D109)</text>
+                <rect x="740" y="362" width="320" height="40" rx="3" fill="#fff" stroke="#ad4b43"/>
+                <text x="750" y="378" class="svg-sub" style="fill:#252525">pre-2.15 tag directories</text>
+                <text x="750" y="394" class="svg-sub">until delete_tag GC sweeps the manifest (D136)</text>
+                <rect x="740" y="418" width="320" height="40" rx="3" fill="#fff" stroke="#ad4b43"/>
+                <text x="750" y="434" class="svg-sub" style="fill:#252525">_layers/…/link files</text>
+                <text x="750" y="450" class="svg-sub">never: no route; 3 × 71 B here (D131)</text>
+                <rect x="740" y="514" width="320" height="40" rx="3" fill="#fff" stroke="#ad4b43"/>
+                <text x="750" y="530" class="svg-sub" style="fill:#252525">descriptor cache entries</text>
+                <text x="750" y="546" class="svg-sub">until the next successful GC (D133)</text>
+                <line x1="682" y1="150" x2="736" y2="150" stroke="#765b98" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#fig-p2-gc-funnel-s)"/>
+                <line x1="682" y1="326" x2="736" y2="326" stroke="#765b98" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#fig-p2-gc-funnel-s)"/>
+                <line x1="682" y1="382" x2="736" y2="382" stroke="#765b98" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#fig-p2-gc-funnel-s)"/>
+                <line x1="682" y1="438" x2="736" y2="438" stroke="#765b98" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#fig-p2-gc-funnel-s)"/>
+                <line x1="682" y1="534" x2="736" y2="534" stroke="#765b98" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#fig-p2-gc-funnel-s)"/>
+                <line x1="350" y1="266" x2="350" y2="302" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-gc-funnel-c)"/>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Stages are read from the code: they work on rows and ask registryctl to delete files. Dashed purple edges mark
+              what stays, and how long; the example's counts are reconstructed, since no GC ran.
+            </p>
+          </figure>
+
+          <h3>What never leaves</h3>
+          <p>
+            For the example, a GC after the window removes five files, 1,347 bytes: four blob directories through
+            <code>RemoveBlob</code> and the revision directory through <code>RemoveManifest</code>. It leaves the three
+            <code>_layers</code> links, 213 bytes, plus emptied directories on the filesystem driver
+            <span class="recon">reconstruction</span>. <code>Vacuum</code> has no method that deletes a single layer link and
+            registryctl no route for one (<a href="../trust/#D131">D131</a>, class D, still present). Upstream added
+            <code>Vacuum.RemoveLayer</code> in v3.0.0-beta.1 (<code>d9050bb9</code>, 2024-05-08), after Harbor's 2.8 copy. A leftover link does not bring a blob back by itself: once GC's flush has run, a mount
+            through it falls back to an ordinary upload <span class="src">from the code</span>.
+          </p>
+          <p>
+            Three more things stay. Project deletion is soft and touches no <code>project_blob</code> row, and the orphan
+            pass lists only live projects, so the layers of a never-manifested push into a project deleted later are never
+            collected (<a href="../trust/#D107">D107</a>, class A, still present). Upgraded registries keep the tag
+            directories written before v2.15.0 until a GC with <code>delete_tag</code> on sweeps the manifest each one
+            names, which the API's default never does (<a href="../trust/#D136">D136</a>, class D, still present). And a
+            cross-repository mount links a blob without touching its row, so a mount that lands mid-sweep could link a blob
+            whose data is being deleted (<a href="../trust/#D127">D127</a>, class D, narrowed, still present)
+            <span class="src">from the code</span>. Each client library read for this research HEADs the target before
+            mounting, which touches the row, and Harbor's own copy mounts only project-linked sources. All three were traced,
+            not run <span class="recon">reconstruction</span>.
+          </p>
+          <div class="callout">
+            <span class="k">On your install</span>
+            <p>
+              Upgraded from before v2.15.0? Save each GC schedule again with <code>delete_tag</code> ticked, or every
+              scheduled run keeps the old tag directories (<a href="../trust/#D141">D141</a>, <a href="../trust/#D136">D136</a>). On 2.15.x, v2.15.5 included, save it again after moving the
+              registry's Redis (<a href="../trust/#D113">D113</a>), and search past GC job logs for its URL (<a href="../trust/#D111">D111</a>). Rows that stay in
+              <code>deleting</code> across runs are stranded (<a href="../trust/#D109">D109</a>); the status count in Sources finds them
+              <span class="recon">reconstruction</span>.
+            </p>
+          </div>

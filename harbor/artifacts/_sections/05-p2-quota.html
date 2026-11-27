@@ -1,0 +1,181 @@
+          <h2 id="p2-quota"><span class="secnum">{{S}}</span>Quota is ownership, not disk</h2>
+          <p>
+            Quota has one resource, <code>storage</code> in bytes, with -1 for unlimited and a ceiling of 1024 TB; the
+            per-artifact <code>count</code> of release 1.9 was stripped by the 2.0.0 migration. Limits live in
+            <code>quota.hard</code> and usage in <code>quota_usage.used</code>, two JSONB tables keyed by reference and ID,
+            each with a <code>version</code> column since v2.4.0 for updates without locks. Only projects have a quota
+            driver, and one global switch, <code>quota_per_project_enable</code>, default true, turns it on or off. A
+            project's usage is defined as the sum of <code>blob.size</code> over its <code>project_blob</code> rows,
+            foreign layers (Docker's non-distributable layer type, whose descriptors carry <code>urls</code>) excluded
+            (<code>harbor/src/controller/quota/driver/project/project.go:109-121</code>,
+            <code>harbor/src/pkg/blob/dao/dao.go:276-299</code>) <span class="src">from the code</span>. A layer therefore counts once
+            per project however many artifacts share it, and once more in every other project that links it.
+          </p>
+          <p>
+            The counting happens on the request path. Three <code>/v2/</code> routes reserve before the registry sees the
+            request. The upload POST asks for zero bytes, or for a mounted blob's size. The upload PUT asks for the blob's
+            size unless the project already links it. The manifest PUT asks for the manifest's size plus every referenced
+            blob the project lacks. The manifest DELETE refreshes afterwards. Every reservation goes through one function,
+            <code>harbor/src/controller/quota/controller.go:387-408</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>func (c *controller) Request(ctx context.Context, reference, referenceID string, resources types.ResourceList, f func() error) error {
+	if len(resources) == 0 {
+		return f()
+	}
+
+	provider := updateQuotaProviderType(config.GetQuotaUpdateProvider())
+	if err := c.updateUsageWithRetry(ctx, reference, referenceID, reserveResources(resources), provider); err != nil {
+		log.G(ctx).Errorf("reserve resources %s for %s %s failed, error: %v", resources.String(), reference, referenceID, err)
+		return err
+	}
+
+	err := f()
+
+	if err != nil {
+		if er := c.updateUsageWithRetry(ctx, reference, referenceID, rollbackResources(resources), provider); er != nil {
+			// ignore this error, the quota usage will be correct when users do operations which will call refresh quota
+			log.G(ctx).Warningf("rollback resources %s for %s %s failed, error: %v", resources.String(), reference, referenceID, er)
+		}
+	}
+
+	return err
+}</code></pre>
+          <p>
+            Reserve, run, and subtract again only if the request failed. A success keeps the reservation as the new usage,
+            with no recount. The interface comment above it promises a refresh and a release on success, and the code does
+            neither (<a href="../trust/#D115">D115</a>, class C; present at v2.15.5 and on main, cited code unchanged at
+            v2.16.0). Each update is a compare-and-set on <code>quota_usage.version</code>; when it matches no row the
+            update is retried. At the pin there are two retry loops, one that updates usage and one that updates hard
+            limits, which the Redis flusher also uses. Both retry for up to five minutes with backoff off: a tight
+            re-read and re-write loop when many pushes hit one project (<a href="../trust/#D31">D31</a>, class B, fixed
+            in v2.16.0 and on main by <code>a13ba003</code>, <a href="https://github.com/goharbor/harbor/pull/23789">#23789</a>, which turns backoff on; not in v2.15.5). Tag
+            retention already refreshed quota with 5 to 10 second pauses, "to reduce the db CPU resource usage"
+            (<code>harbor/src/pkg/retention/job.go:314-319</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            For the example, the three upload PUTs reserve 123, 129 and 294 bytes and the manifest PUT reserves 730, so
+            usage rises by exactly the artifact's logical size <span class="recon">reconstruction</span>. Figure {{fig-p2-three-numbers}} follows three numbers through
+            the artifact's life.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-three-numbers">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Three numbers for library/hello:1.0: the artifact's size, the project's quota usage, and bytes on disk</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 360" style="min-width: 700px" role="img" aria-label="Left, bars in bytes at three moments. After the push: artifact size 1,276, quota usage 1,276, bytes on disk 1,560. After the delete: the artifact row is gone, quota usage 0, bytes on disk still 1,560. After garbage collection: still no artifact row, quota 0, bytes on disk 213, the three _layers link files GC never deletes. Right, the same image pushed into a second project: quota summed over both projects is 2,552 bytes, two times 1,276, while disk holds the 1,276 bytes of data once plus 284 bytes of links per repository, 1,844 bytes.">
+                <text x="20" y="24" class="svg-lane">LIBRARY/HELLO:1.0 · BYTES</text>
+                <line x1="20" y1="260" x2="640" y2="260" stroke="#b8b8b1" stroke-width="1.2"/>
+
+                <rect x="40" y="113" width="44" height="147" fill="#dfede5" stroke="#367f59"/>
+                <text x="62" y="105" class="svg-sub" text-anchor="middle">1,276</text>
+                <rect x="92" y="113" width="44" height="147" fill="#ece6f3" stroke="#765b98"/>
+                <text x="114" y="105" class="svg-sub" text-anchor="middle">1,276</text>
+                <rect x="144" y="80" width="44" height="180" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="166" y="72" class="svg-sub" text-anchor="middle">1,560</text>
+                <text x="114" y="282" class="svg-step" text-anchor="middle">after the push</text>
+                <text x="114" y="300" class="svg-sub" text-anchor="middle">links not counted</text>
+
+                <text x="270" y="244" class="svg-sub" text-anchor="middle" style="fill:#367f59">row</text>
+                <text x="270" y="256" class="svg-sub" text-anchor="middle" style="fill:#367f59">gone</text>
+                <line x1="300" y1="259" x2="344" y2="259" stroke="#765b98" stroke-width="2"/>
+                <text x="322" y="250" class="svg-sub" text-anchor="middle">0</text>
+                <rect x="352" y="80" width="44" height="180" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="374" y="72" class="svg-sub" text-anchor="middle">1,560</text>
+                <text x="322" y="282" class="svg-step" text-anchor="middle">after the delete</text>
+                <text x="322" y="300" class="svg-sub" text-anchor="middle">row gone, bytes stay</text>
+
+                <text x="478" y="244" class="svg-sub" text-anchor="middle" style="fill:#367f59">row</text>
+                <text x="478" y="256" class="svg-sub" text-anchor="middle" style="fill:#367f59">gone</text>
+                <line x1="508" y1="259" x2="552" y2="259" stroke="#765b98" stroke-width="2"/>
+                <text x="530" y="250" class="svg-sub" text-anchor="middle">0</text>
+                <rect x="560" y="235" width="44" height="25" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="582" y="227" class="svg-sub" text-anchor="middle">213</text>
+                <text x="530" y="282" class="svg-step" text-anchor="middle">after GC</text>
+                <text x="530" y="300" class="svg-sub" text-anchor="middle">three _layers links</text>
+
+                <rect x="20" y="328" width="14" height="12" fill="#dfede5" stroke="#367f59"/>
+                <text x="40" y="338" class="svg-sub">artifact.size</text>
+                <rect x="160" y="328" width="14" height="12" fill="#ece6f3" stroke="#765b98"/>
+                <text x="180" y="338" class="svg-sub">quota usage</text>
+                <rect x="290" y="328" width="14" height="12" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="310" y="338" class="svg-sub">bytes on disk</text>
+                <rect x="430" y="328" width="14" height="12" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="450" y="338" class="svg-sub">link files only</text>
+
+                <line x1="672" y1="40" x2="672" y2="340" stroke="#deded9" stroke-width="1"/>
+                <text x="696" y="24" class="svg-lane">THE SAME IMAGE IN A SECOND PROJECT</text>
+                <text x="696" y="62" class="svg-step">quota, summed over both projects</text>
+                <rect x="696" y="72" width="170" height="28" fill="#ece6f3" stroke="#765b98"/>
+                <text x="781" y="90" class="svg-sub" text-anchor="middle">library 1,276</text>
+                <rect x="866" y="72" width="170" height="28" fill="#ece6f3" stroke="#765b98"/>
+                <text x="951" y="90" class="svg-sub" text-anchor="middle">second 1,276</text>
+                <text x="1060" y="118" class="svg-sub" text-anchor="end" style="fill:#252525">2,552</text>
+
+                <text x="696" y="150" class="svg-step">bytes on disk</text>
+                <rect x="696" y="160" width="170" height="28" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="781" y="178" class="svg-sub" text-anchor="middle">data 1,276, once</text>
+                <rect x="866" y="160" width="38" height="28" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="904" y="160" width="38" height="28" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="1060" y="206" class="svg-sub" text-anchor="end" style="fill:#252525">1,844</text>
+                <text x="866" y="206" class="svg-sub">2 × 284 B of links</text>
+
+                <text x="696" y="246" class="svg-note">A layer counts in every project that links it,</text>
+                <text x="696" y="264" class="svg-note">and once on disk: the global store deduplicates</text>
+                <text x="696" y="282" class="svg-note">at commit, project_blob does not.</text>
+                <text x="696" y="314" class="svg-sub">bar lengths to one scale per panel</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Byte counts are measured here by <code>push_ledger.py</code>; which files exist at each moment, and the
+              second-project arithmetic, are a reconstruction from the registry, quota and GC code. Quota falls to zero when the row goes, long before any byte leaves,
+              and Harbor's GC can never bring this repository's footprint to zero.
+            </p>
+          </figure>
+
+          <p>
+            A delete unlinks the project's blobs at once, and its refresh drops usage to whatever remains, zero for the
+            example, while every byte stays on disk until a garbage collection. Refreshes on the delete routes ignore the
+            limit, so a project above its limit can always delete. Usage can also drift upward. Two parallel uploads of one
+            layer into one project both reserve it while only one <code>project_blob</code> row results, and a refused
+            cross-repository mount, answered 202, keeps its reservation while the upload that follows reserves again
+            (<a href="../trust/#D126">D126</a>, class D, still present; traced, not run). Only a refresh heals it: a
+            delete, a successful GC, which recounts every project, or <code>POST /api/internal/syncquota</code>, an
+            internal endpoint for system admins that puts the whole system into read-only mode while it recounts
+            (<code>harbor/src/server/route.go:49</code>). An admin can also set a limit below current usage, because
+            nothing compares the two <span class="src">from the code</span>; from then on even the zero-byte POST is
+            refused while deletes still pass <span class="recon">reconstruction</span>. The disk-capacity figure Harbor
+            reports is no help either: the volumes API returns <code>statfs</code> of core's own <code>/data</code> mount,
+            which with S3, Azure or GCS storage is the host's disk (<a href="../trust/#D129">D129</a>, class D, still
+            present) <span class="src">from the code</span>.
+          </p>
+          <h3>The Redis provider</h3>
+          <p>
+            An optional provider, <code>core.quota_update_provider: redis</code> in <code>harbor.yml</code> (default
+            <code>db</code>, <code>harbor/make/harbor.yml.tmpl:334-342</code>), keeps usage in Redis
+            under <code>cache:quota:&lt;reference&gt;:&lt;id&gt;</code> for five idle minutes, and every core flushes it to
+            Postgres every 30 seconds. The template recommends it only for database connection spikes from many concurrent
+            pushes into one project. Harbor's msgpack codec encodes the quota model's <code>json:"-"</code> fields, so the
+            Redis copy carries the hard limits as well, and the flusher copies both limits and usage onto the row whenever
+            they differ, while the DAO refuses an update that changes both <span class="src">from the code</span>. An
+            admin who changes a hard limit while the key
+            is alive sees pushes keep the old limit, and each tick either writes the old limit back or fails, until the key
+            expires five minutes after the last push (<a href="../trust/#D23">D23</a>, class A for this provider only,
+            still present). Deleting a project leaves its key, and each core's flusher fails on it until it expires, at
+            the pin inside the zero-sleep loop (<a href="../trust/#D87">D87</a>, class D; present at v2.15.5 and on main,
+            cited code unchanged at v2.16.0). Both are reconstructions from the code; no Redis or Postgres ran here
+            <span class="recon">reconstruction</span>.
+          </p>
+          <div class="callout">
+            <span class="k">On your install</span>
+            <p>
+              Quota will not match the bucket, by design. Two checks show where it drifts further. If
+              <code>harbor.yml</code> sets <code>quota_update_provider: redis</code>, read a changed hard limit back once
+              five minutes have passed since the last push into that project; it may not have stuck
+              (<a href="../trust/#D23">D23</a>). If replication
+              policies that write into this Harbor tick <code>copy_by_chunk</code>, layers over 10 MiB are recorded smaller
+              than they are, and no recount repairs them (<a href="#p2-sizes-from-headers">§03</a>). And <code>syncquota</code> keeps the whole system read-only
+              until its recount ends <span class="recon">reconstruction</span>.
+            </p>
+          </div>

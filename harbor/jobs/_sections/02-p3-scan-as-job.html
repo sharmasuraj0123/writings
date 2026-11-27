@@ -1,0 +1,123 @@
+          <h2 id="p3-scan-as-job"><span class="secnum">{{S}}</span>The push becomes a job: submit, run, report</h2>
+          <p>
+            In the running example, <code>library</code> has scan-on-push on. The push event runs it in a background
+            goroutine (<code>harbor/src/controller/event/handler/internal/artifact.go:288-305</code>), which creates one
+            <code>IMAGE_SCAN</code> execution for <code>hello:1.0</code> and one task per scanned artifact; only
+            <code>IMAGE</code>-typed artifacts are ever offered to a scanner (<code>harbor/src/controller/scan/checker.go:123-134</code>). Each task
+            mints a project robot for the scanner to pull with, which never expires and is deleted only when the scan's
+            final hook arrives; a failed delete is just logged (<code>harbor/src/controller/scan/base_controller.go:851-893</code>,
+            <code>:966-993</code>, <code>harbor/src/controller/scan/callback.go:86-103</code>; <a href="../trust/#D233">D233</a>, class D)
+            <span class="src">from the code</span>. What the scan does with that robot and its reports is
+            <a href="../trust/#p4-scanning">Part 4</a>'s. This section follows Harbor's job.
+          </p>
+          <h3>Submit</h3>
+          <p>
+            <code>task.Create</code> writes a <code>Pending</code> task row, submits the job, then writes the returned job ID
+            back; a failed submit deletes the row (<code>harbor/src/pkg/task/task.go:104-138</code>). The body names the job,
+            its parameters, the hook URL and a kind: <code>Generic</code> here, run once, where <code>Scheduled</code> runs
+            once later and <code>Periodic</code> on a cron (<code>harbor/src/jobservice/job/models.go:30-48</code>).
+            It goes to <code>POST /api/v1/jobs</code>, one of eight jobservice routes that all demand
+            <code>Authorization: Harbor-Secret &lt;CORE_SECRET&gt;</code>, compared in constant time, except
+            <code>/api/v1/stats</code> (<code>harbor/src/jobservice/api/router.go:73-105</code>,
+            <code>authenticator.go:28-75</code>) <span class="src">from the code</span>. Core's own comment at the submit names the race this starts
+            (<code>harbor/src/pkg/task/task.go:112-116</code>):
+          </p>
+<pre><code>	// submit job to jobservice
+	// As all database operations are in a transaction which is committed until API returns,
+	// when the job is submitted to the jobservice and running, the task record may not
+	// insert yet, this will cause the status hook handler returning 404, and the jobservice
+	// will re-send the status hook again</code></pre>
+          <p>
+            The 404 is deliberate: core's hook handler does not swallow the not-found error, so jobservice retries until the
+            row commits (<code>harbor/src/server/handler/job_status_hook.go:45-58</code>). Jobservice has a race of its own.
+            <code>LaunchJob</code> enqueues into gocraft first and saves the stats hash second
+            (<code>harbor/src/jobservice/core/controller.go:65-97</code>), so a fast worker can dequeue a job whose stats do
+            not exist yet. The runner absorbs that by looking the job up as many as seven times, waiting 500, 1,055, 1,388,
+            1,499, 1,388 and 1,055 ms between tries, a parabola, −111x² + 666x + 500 (<code>harbor/src/jobservice/runner/redis.go:264-274</code>),
+            6,885 ms in all (<code>:38-41</code>, <code>:84-115</code>; <code>jobservice/sched_math.py</code>)
+            <span class="recon">measured here</span>. If the stats never appear it sets the fail count to ten billion, so
+            gocraft never retries, and leaves what the code's comment calls a zombie, "pending forever"
+            (<code>redis.go:110-112</code>).
+          </p>
+          <h3>Run</h3>
+          <p>
+            Once found, the stored status decides. <code>Pending</code> or <code>Scheduled</code> runs; <code>Stopped</code>
+            and <code>Success</code> exit silently; <code>Running</code> or <code>Error</code> means a crash or a retry, so
+            the hash is reset to a new revision first (<code>redis.go:172-205</code>). Every run gets a new zero-valued job
+            struct made by reflection (<code>harbor/src/jobservice/runner/wrapper.go:24-34</code>) and a job context that
+            reloads core's full configuration over REST (<code>harbor/src/jobservice/job/impl/context.go:104-142</code>). A
+            panic inside <code>Run</code> becomes an ordinary error carrying up to 1 MiB of stack
+            (<code>redis.go:160-169</code>). The outcome is decided after <code>Run</code> returns: an error is
+            <code>Error</code>, and nil is <code>Success</code> unless someone set <code>Stopped</code> meanwhile
+            (<code>redis.go:117-158</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>Report: a hook that asks nobody</h3>
+          <p>
+            Each transition goes back to core as the hook of §01, with the whole stats record as <code>metadata</code>. On
+            core it lands in <code>HookHandler.Handle</code>, which finds the task by the job ID in the body, or by
+            <code>metadata.upstream_job_id</code> for a periodic execution, and not by the task ID in the URL
+            (<code>harbor/src/pkg/task/hook.go:61-83</code>). At the pin nothing in front of that asks who is calling. The
+            handler decodes and applies (<code>harbor/src/server/handler/job_status_hook.go:37-45</code>):
+          </p>
+<pre><code>func (j *jobStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+
+	sc := &amp;job.StatusChange{}
+	if err := json.NewDecoder(r.Body).Decode(sc); err != nil {
+		libhttp.SendError(w, err)
+		return
+	}
+	if err := j.handler.Handle(r.Context(), sc); err != nil {</code></pre>
+          <p>
+            That is <a href="../trust/#D27">D27</a>, class B: fixed in v2.16.0 and on main, not in v2.15.5. The missing
+            gate is the caller check in <code>ServeHTTP</code>; the route sits under <code>/service/</code>, which the CSRF
+            middleware skips for requests that carry no session (<code>harbor/src/server/middleware/csrf/csrf.go:94-102</code>)
+            <span class="src">from the code</span>. A caller who reaches it can rewrite one task's status and counts, since
+            the body's job ID picks the task. The precondition is network reach to core's <code>/service/</code>
+            path plus a job ID; IDs are 24 random hex characters, but project developers can read some
+            (<a href="../trust/#p4-every-door">Part&nbsp;4</a> has where). Only a v2.15.x install, v2.15.5 included, behind
+            the chart's ingress or Gateway API route is exposed; compose and the chart's own nginx answer 404 for
+            <code>/service/notifications</code> before core (<a href="../shape/#p1-no-road">Part&nbsp;1</a> has the
+            exposure and a stopgap). This is reasoned from the code, not run <span class="recon">reconstruction</span>. The
+            fix is v2.16.0: every hook route requires the solution user, the identity jobservice's own secret carries,
+            bodies without a job ID or metadata are refused, and <code>/tasks/:id</code> is bound to its task
+            (<code>7396332d</code>, <a href="https://github.com/goharbor/harbor/pull/24137">#24137</a>).
+          </p>
+          <h3>The parameters, and where copies sit</h3>
+          <p>
+            The scan job's parameters carry the robot's plaintext secret and the scanner registration with its access
+            credential decrypted (<code>base_controller.go:944-957</code>). Jobservice stores parameters as one JSON string in
+            the <code>job_stats</code> hash, which has no expiry until a final status
+            (<code>harbor/src/jobservice/job/tracker.go:334-338</code>) <span class="src">from the code</span>. Six of the
+            thirteen functional job kinds carry a credential this way (keys from <code>gap-secrets/job_params.py</code>
+            <span class="recon">measured here</span>, marked by hand <span class="recon">reconstruction</span>). The copies, for any of them:
+          </p>
+          <table>
+            <thead>
+              <tr><th>copy</th><th>lifetime</th><th>who can read it</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>parameters</code> in <code>job_stats</code></td><td>no expiry until final, then 1 or 7 days</td><td>jobservice; core via <code>GET /api/v1/jobs/{id}</code>; the exporter's connection; anything on the internal network</td></tr>
+              <tr><td>queue and retry entries</td><td>until dequeued or re-run</td><td>the same</td></tr>
+              <tr><td>a unique job's key name (preheat only)</td><td>24 h, or until a worker takes it</td><td>the same</td></tr>
+              <tr><td>jobservice's log at <code>log_level: debug</code></td><td>log retention</td><td>log readers</td></tr>
+            </tbody>
+          </table>
+          <p>
+            "Anything on the internal network" is literal: the bundled Valkey has no password in either installer.
+            <code>prepare</code> leaves it empty, the shipped Valkey config turns protected mode off and leaves
+            <code>requirepass</code> commented out, and Helm's helper returns an empty password for the internal one
+            (<code>configs.py:459-467</code>, <code>harbor/make/photon/valkey/redis.conf:88</code>, <code>:500</code>,
+            <code>harbor-helm/templates/_helpers.tpl:182-186</code>) <span class="src">from the code</span>. Together that is
+            <a href="../trust/#D179">D179</a>, class D, present at v2.15.5, v2.16.0 and on main. Compose publishes no Redis
+            port to the host and the chart ships no NetworkPolicy, so the exposure is to whatever shares the internal
+            network. On an install of your own, count the <code>job_stats</code> hashes, as Sources does, but never print
+            one: its parameters come back decrypted. <a href="../trust/#p4-secrets">Part 4</a> has the rest of Harbor's
+            secrets.
+          </p>
+          <p>
+            The scanner keeps a queue of its own. The Trivy adapter queues in Redis database 5, and with two or more adapter
+            replicas its per-job lock is taken at dequeue, lasts 5 minutes and is never released, so a backlog can scan one
+            job twice (<code>harbor-scanner-trivy/pkg/queue/worker.go:42-95</code>; <a href="../trust/#D24">D24</a>, class
+            A or D; the code is confirmed, the outcome plausible and not run).
+          </p>

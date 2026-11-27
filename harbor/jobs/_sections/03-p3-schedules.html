@@ -1,0 +1,195 @@
+          <h2 id="p3-schedules"><span class="secnum">{{S}}</span>Schedules: a zset, a two-minute enqueuer, and a GC that is two jobs</h2>
+          <p>
+            Harbor does not use gocraft's periodic enqueuer or its manual-retry call (<code>RetryJob</code> returns "not
+            implemented"); periodic work goes through Harbor's own <code>period</code> package
+            (<code>harbor/src/jobservice/worker/cworker/c_worker.go:256-265</code>, <code>:374-376</code>). A cron has six
+            fields, seconds first, parsed by robfig/cron v3.0.1 (<code>harbor/src/common/utils/utils.go:328-330</code>). A
+            periodic policy is a JSON blob stored as a member of the zset <code>{ns}:period:policies</code>, and its score
+            doubles as the policy's numeric ID (<code>harbor/src/jobservice/period/basic_scheduler.go:91-98</code>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>	pid := time.Now().Unix() + rand.Int63n(10)
+
+	// Save to redis db
+	if _, err := conn.Do("ZADD", rds.KeyPeriodicPolicy(bs.namespace), pid, rawJSON); err != nil {
+		return -1, err
+	}
+
+	return pid, nil</code></pre>
+          <p>
+            <code>Schedule</code> runs the first enqueue round for the new policy before that <code>ZADD</code>
+            (<code>basic_scheduler.go:82-88</code>). After that one node enqueues per round: it must win
+            <code>SET {ns}:period:lock &lt;nodeID&gt; NX EX 30</code> and find the last round more than 2 minutes old, and it
+            releases the lock with a <code>GET</code> and then a <code>DEL</code>, not atomically
+            (<code>harbor/src/jobservice/period/enqueuer.go:259-287</code>,
+            <code>harbor/src/jobservice/common/rds/utils.go:113-139</code>; one of the small oddities in
+            <a href="../trust/#D164">D164</a>, class D, present at v2.15.5 and on main, code unchanged at v2.16.0). The loop sleeps about two minutes: 117–121 s
+            after a miss, 123–127 s after a hit. The comment promises a random <code>[0,8)</code> seconds; the code draws
+            <code>rand.Intn(5)</code> (<code>enqueuer.go:115-134</code>; <code>jobservice/sched_math.py</code>)
+            <span class="recon">measured here</span>.
+          </p>
+          <p>
+            Each round turns every fire time in the next 4 minutes into a gocraft job in the <code>{ns}:scheduled</code>
+            zset, scored by the fire epoch, each with a stats hash of its own named <code>&lt;policyID&gt;@&lt;epoch&gt;</code>
+            (<code>enqueuer.go:170-251</code>). At start the scheduler deletes scheduled jobs more than 4 minutes overdue, so
+            runs missed while jobservice was down are dropped, not caught up (<code>basic_scheduler.go:57-65</code>,
+            <code>:209-240</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Two controls reach further than they look. Pausing the <code>SCHEDULER</code> queue in the portal's Job Service
+            Dashboard pauses every schedule in Harbor at once, because the "schedules paused" flag is literally that queue's
+            status (<code>harbor/src/controller/jobservice/schedule.go:95-103</code>); a pause is a
+            <code>{ns}:jobs:&lt;type&gt;:paused</code> flag plus a <code>job_queue_status</code> row
+            (<code>harbor/src/controller/jobmonitor/monitor.go:306-325</code>). And at boot a sync worker on every
+            jobservice replica copies paused queues and schedules from Postgres back into Redis, re-creating any
+            <code>SCHEDULER</code> policy Redis has lost (<code>harbor/src/jobservice/sync/schedule.go:188-273</code>)
+            <span class="src">from the code</span>; §07 shows where that restore goes wrong.
+          </p>
+          <h3>Two ways to lose a schedule</h3>
+          <p>
+            Unscheduling removes by score, which is the ID (<code>harbor/src/jobservice/period/basic_scheduler.go:160-162</code>):
+          </p>
+<pre><code>	// REM from redis db
+	// Accurately remove the item with the specified score
+	removed, err := redis.Int64(conn.Do("ZREMRANGEBYSCORE", rds.KeyPeriodicPolicy(bs.namespace), numericID, numericID))</code></pre>
+          <p>
+            Any other policy that drew the same number goes with it. Policies created less than 10 s apart can share an ID:
+            two in the same second do with probability 0.10, five with 0.70 (<code>sched_math.py</code>)
+            <span class="recon">measured here</span>. That is <a href="../trust/#D143">D143</a>, class A, present at
+            v2.15.5, v2.16.0 and on main. Core's own pair is the case to watch: it creates two system schedules back to back
+            at start-up, system-artifact cleanup and then the execution sweep, and re-creates the sweep whenever its cron
+            string changes (<code>harbor/src/core/main.go:314-325</code>,
+            <code>harbor/src/controller/task/sweep.go:101-113</code>). If the two drew one ID, changing the sweep's cron
+            removes the cleanup schedule from Redis as well, until the sync worker restores it at the next jobservice
+            start <span class="recon">reconstruction</span>. Several cores booting at once add nothing here, because
+            <code>schedule</code> has been <code>UNIQUE (vendor_type, vendor_id)</code> since 2.2.0
+            (<code>0050_2.2.0_schema.up.sql:295-296</code>). How often the two collide was not measured; Sources has a
+            read-only check that finds a shared score.
+          </p>
+          <p>
+            A cron that can never fire is the other trap. <code>0 0 3 30 2 *</code>, 30 February, parses. robfig's
+            <code>Next</code> gives up after searching five years and returns the zero time, which is always before the
+            horizon (<code>harbor/src/jobservice/period/enqueuer.go:162-170</code>) <span class="src">from the code</span>:
+          </p>
+<pre><code>	horizon := nowTime.Add(enqueuerHorizon)
+	schedule, err := comUtils.CronParser().Parse(p.CronSpec)
+	if err != nil {
+		// The cron spec should be already checked at upper layers.
+		// Just in cases, if error occurred, ignore it
+		e.lastEnqueueErr = err
+		logger.Errorf("Invalid corn spec in periodic policy %s %s: %s", lib.TrimLineBreaks(p.JobName), p.ID, err)
+	} else {
+		for t := schedule.Next(nowTime); t.Before(horizon); t = schedule.Next(t) {</code></pre>
+          <p>
+            The loop never ends. Because <code>Schedule</code> runs that first round before its <code>ZADD</code>, the spin
+            is in the jobservice call that submits the schedule: it never returns, never stores the policy, and rewrites
+            one stats hash in Redis on every pass until jobservice restarts, a "CPU spin" in the fix's own title; what core
+            then sees was not traced. This is reasoned from the code, not run <span class="recon">reconstruction</span>. That is
+            <a href="../trust/#D150">D150</a>, class B: fixed in v2.16.0 and on main by <code>bcea998e</code>
+            (<a href="https://github.com/goharbor/harbor/pull/23925">#23925</a>), which stops at a zero time and rejects
+            unreachable crons at validation; not in v2.15.5.
+          </p>
+          <h3>Core's half: a row, a check-in and a callback</h3>
+          <p>
+            On core's side a schedule is a row plus a periodic job. <code>Schedule</code> writes the <code>schedule</code> row,
+            an execution of vendor <code>SCHEDULER</code> and a task carrying a <code>Periodic</code> job with the cron, in one
+            transaction, because "when checkin hook comes, the database record must exist"
+            (<code>harbor/src/pkg/scheduler/scheduler.go:137-169</code>). The <code>SCHEDULER</code> job does no work: its
+            <code>Run</code> is a single check-in (<code>periodic_job.go:50-53</code>), which reaches core as a hook. Core drops
+            duplicates by moving <code>schedule.revision</code> forward only for a newer check-in, then calls the callback the
+            row names (<code>harbor/src/pkg/scheduler/callback.go:71-99</code>). For GC that callback starts a new execution whose task submits the real
+            <code>GARBAGE_COLLECTION</code> job (<code>harbor/src/controller/gc/callback.go:46-53</code>)
+            <span class="src">from the code</span>. A scheduled GC is two jobs, Figure {{fig-p3-scheduled-gc}};
+            what the second one deletes is <a href="../artifacts/#p2-gc">Part 2</a>'s. Unscheduling runs the other way. Core
+            stops the <code>SCHEDULER</code> execution, waits at most 10 s, logs a timeout rather than reporting it ("will be
+            stopped eventually"), and deletes the row (<code>scheduler.go:197-227</code>); jobservice turns the stop of a
+            periodic job into <code>UnSchedule</code>.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-scheduled-gc">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">A scheduled GC: a periodic SCHEDULER job checks in, and core starts the real GC job</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 436" style="min-width: 700px" role="img" aria-label="Eight numbered steps across two lanes. Core: 1, Schedule writes a schedule row, a SCHEDULER execution and a task in one transaction and submits a Periodic job. Jobservice: 2, after a first enqueue round the policy becomes a member of the period policies zset scored now plus a random 0 to 9; 3, one node's enqueuer, every two minutes or so, materialises fire times up to four minutes ahead; 4, each fire time is a gocraft job in the scheduled zset; 5, the SCHEDULER job runs and only checks in. Core: 6, the check-in hook moves schedule.revision forward and drops duplicates; 7, the GC callback creates a new execution and task. Jobservice: 8, the GARBAGE_COLLECTION job, a singleton never retried. Two red notes: unschedule by score removes any policy sharing the score, and a cron that never fires makes the enqueuer loop forever.">
+                <defs>
+                  <marker id="fig-p3-scheduled-gc-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-scheduled-gc-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">CORE</text>
+                <rect x="20" y="40" width="300" height="84" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="32" y="62" class="svg-num">1</text>
+                <text x="48" y="62" class="svg-step">Schedule()</text>
+                <text x="32" y="86" class="svg-sub">schedule row, SCHEDULER execution</text>
+                <text x="32" y="106" class="svg-sub">and task: one transaction</text>
+                <rect x="620" y="40" width="226" height="84" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="632" y="62" class="svg-num">6</text>
+                <text x="648" y="62" class="svg-step">check-in hook</text>
+                <text x="632" y="86" class="svg-sub">revision moves forward</text>
+                <text x="632" y="106" class="svg-sub">only; duplicates dropped</text>
+                <rect x="876" y="40" width="184" height="84" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="888" y="62" class="svg-num">7</text>
+                <text x="904" y="62" class="svg-step">GC callback</text>
+                <text x="888" y="86" class="svg-sub">new GC execution</text>
+                <text x="888" y="106" class="svg-sub">and task</text>
+
+                <text x="130" y="232" class="svg-lane">JOBSERVICE AND ITS REDIS</text>
+                <text x="340" y="232" class="svg-sub">{ns} = {harbor_job_service_namespace}</text>
+                <rect x="20" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="266" class="svg-num">2</text>
+                <text x="48" y="266" class="svg-step">{ns}:period:policies</text>
+                <text x="32" y="290" class="svg-sub">member: policy JSON</text>
+                <text x="32" y="310" class="svg-sub">score: now+rand(0..9)</text>
+                <text x="32" y="330" class="svg-sub">ZADD after round one</text>
+                <rect x="234" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="246" y="266" class="svg-num">3</text>
+                <text x="262" y="266" class="svg-step">enqueuer</text>
+                <text x="246" y="290" class="svg-sub">one node, ~every 2 min</text>
+                <text x="246" y="310" class="svg-sub">fire times &lt; 4 min out</text>
+                <rect x="448" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="460" y="266" class="svg-num">4</text>
+                <text x="476" y="266" class="svg-step">{ns}:scheduled</text>
+                <text x="460" y="290" class="svg-sub">a job per fire time</text>
+                <text x="460" y="310" class="svg-sub">&lt;policyID&gt;@&lt;epoch&gt;</text>
+                <rect x="662" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="674" y="266" class="svg-num">5</text>
+                <text x="690" y="266" class="svg-step">SCHEDULER job</text>
+                <text x="674" y="290" class="svg-sub">Run() is a check-in</text>
+                <text x="674" y="310" class="svg-sub">no work of its own</text>
+                <rect x="876" y="244" width="184" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="888" y="266" class="svg-num">8</text>
+                <text x="904" y="266" class="svg-step">GC job</text>
+                <text x="888" y="290" class="svg-sub">singleton, no retry</text>
+                <text x="888" y="310" class="svg-sub">the sweep: Part 2</text>
+
+                <line x1="112" y1="124" x2="112" y2="242" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <text x="122" y="176" class="svg-sub">POST /api/v1/jobs,</text>
+                <text x="122" y="194" class="svg-sub">kind Periodic, the cron</text>
+                <line x1="204" y1="292" x2="232" y2="292" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-scheduled-gc-data)"/>
+                <line x1="418" y1="292" x2="446" y2="292" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-scheduled-gc-data)"/>
+                <line x1="632" y1="292" x2="660" y2="292" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <line x1="754" y1="244" x2="754" y2="126" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <text x="764" y="186" class="svg-sub">check-in hook</text>
+                <line x1="846" y1="82" x2="874" y2="82" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <line x1="968" y1="124" x2="968" y2="242" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-scheduled-gc-ctl)"/>
+                <text x="978" y="176" class="svg-sub">submit,</text>
+                <text x="978" y="194" class="svg-sub">Generic</text>
+
+                <rect x="20" y="362" width="290" height="48" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="32" y="382" class="svg-sub">UnSchedule: ZREMRANGEBYSCORE id id removes</text>
+                <text x="32" y="400" class="svg-sub">any policy sharing the score (D143)</text>
+                <line x1="112" y1="340" x2="112" y2="362" stroke="#ad4b43" stroke-width="1.4" stroke-dasharray="4 3"/>
+                <rect x="330" y="362" width="430" height="48" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="342" y="382" class="svg-sub">a cron that never fires: Next() is zero,</text>
+                <text x="342" y="400" class="svg-sub">the loop never ends (D150, fixed in v2.16.0)</text>
+                <line x1="360" y1="340" x2="360" y2="362" stroke="#ad4b43" stroke-width="1.4" stroke-dasharray="4 3"/>
+                <text x="20" y="428" class="svg-note">Thick black: calls and hooks. Thin blue: writes into Redis. Red: the two schedule findings. Names from the code; the sequence is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Two jobs and two records for one scheduled GC: the periodic <code>SCHEDULER</code> job only checks in, and the
+              check-in, de-duplicated by <code>schedule.revision</code>, makes core submit the real one
+              <span class="recon">reconstruction</span>.
+            </p>
+          </figure>

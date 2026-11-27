@@ -1,0 +1,1716 @@
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              <span class="src">from the code</span> marks a fact read in the pinned source or its in-tree docs, cited
+              as <code>path:lines</code>: Harbor v2.15.4 (<code>0a6bf30d</code>), with goharbor/distribution
+              v2.8.3-harbor.2 (the registry fork), harbor-helm v1.19.4 and harbor-scanner-trivy v0.39.1. Paths without
+              a repository name are under <code>harbor/</code>. <span class="src">from the tests</span> marks Harbor's
+              own test fixtures and expectations, with the test file. <span class="recon">measured here</span> marks a
+              count, parse or computation made on the research machine by a script or command named in the sentence
+              (scripts under <code>lab/results/</code>), over the pinned trees or over bytes fetched anonymously on 30
+              October 2026 (image manifests and layers from Docker Hub and GHCR, CI records from GitHub); or an
+              anonymous, read-only response from the public demo instance, demo.goharbor.io, and then the sentence
+              says so. The demo captures in this post date from 30 Oct 2026, when demo.goharbor.io ran the published
+              v2.15.4 portal image; its core version is not visible to anonymous callers (one of v2.13.6, v2.14.5,
+              v2.14.6, v2.15.3 or v2.15.4, most likely v2.15.4). By 13 Nov it had moved to a 2.16 portal, which it
+              still serves on 26 Nov. Facts from web pages (release notes, advisories, pull requests, documentation)
+              carry no badge: the sentence names the page, read on 30 October 2026 unless it gives another date.
+              Nothing else ran: that machine has no container runtime, so no Harbor component, Go code, Postgres,
+              Valkey or registry ran there. <span class="recon">reconstruction</span> marks a request flow traced
+              through the code, an example row or payload written from it, or a judgement. The running example's push
+              is one.
+            </p>
+            <p>
+              Findings link to the register in Part 4 by global id, with their class in the register's own words: A, a
+              latent bug; B, fixed upstream after the pin; C, doc or comment drift; D, a gotcha; E, a behaviour
+              change. Split labels such as A/D or B/E are kept as verification left them, and "A or D" marks a verdict
+              left open. The research ran on 30 October 2026; upstream status is as of 26 November 2026 against
+              v2.15.5 (released 12 November 2026, <code>8c17ef6e</code>), v2.16.0 (released 10 November 2026,
+              <code>e69b1bfa</code>) and main (<code>7ab87806</code>): the full re-check ran on 20 November and main
+              was re-confirmed on 26 November. Every finding still in class A is present at all three, and so is any
+              finding linked without a status; "code unchanged" means present at v2.15.5, with the cited code
+              unchanged at v2.16.0 and on main but not re-read there; any other status, a fix included, is spelled out
+              where the finding is.
+            </p>
+            <p>
+              This is Part 1 of 4 of <a href="../">Harbor, taken apart</a>. <a href="../artifacts/">Part 2</a> covers
+              the files and rows a push leaves, quota and garbage collection; <a href="../jobs/">Part 3</a> covers
+              jobservice, replication, the proxy cache and preheat; <a href="../trust/">Part 4</a> covers identity,
+              permissions, policy, scanning, secrets and the project, and ends with the findings register.
+            </p>
+          </div>
+
+          <h2 id="p1-not-one-server"><span class="secnum">01</span>Harbor is not one server</h2>
+          <p class="lede">
+            Harbor is an OCI registry wrapped by one Go service, core, that owns every request. No client request reaches the
+            registry's API except through core: nginx has no route to it, the registry has trusted exactly one htpasswd
+            user since v2.0.0, and core ends 7 of the 13 <code>/v2</code> routes in its own handlers, four of them without
+            asking the registry at all. Everything Harbor adds to a plain registry is bookkeeping that core writes around
+            the bytes it proxies, plus background work in a second process, jobservice. That wrapping is where an
+            operator's surprises come from. Every <code>install.sh</code> run tears the stack down and re-mints three
+            inter-service credentials. Since v2.15.0, Postgres is the only record of which tag points where. Helm installs
+            that keep the chart's defaults all share one encryption key. A core that crashes between a commit and its
+            webhook loses the event. The seams run between files and rows, Redis and Postgres, a request and a job, and a
+            policy that checks for a row rather than verifying a signature. This collection reads Harbor v2.15.4 along
+            them, in four parts; this first part is the shape: what ships, how it is installed, which hop answers what,
+            and where the state lives.
+          </p>
+          <p>
+            One image runs through the whole collection: <code>library/hello:1.0</code>, a synthetic two-layer image whose
+            bytes were computed on this machine, so every size and digest stays the same from part to part. Its layers are
+            123 and 129 bytes, its config 294, its Docker v2 manifest 730, with digest <code>sha256:efc61fff…38c8af</code>
+            (<code>lab/results/gap-registry-storage/push_ledger.py</code>) <span class="recon">measured here</span>. Alice, a developer in project <code>library</code>, pushes it; an
+            anonymous teammate pulls it; it is scanned, replicated to <code>dr.example.com</code>, deleted and
+            garbage-collected. Nothing was pushed anywhere. Each step is traced through the pinned code
+            <span class="recon">reconstruction</span>, and the only Harbor that answered anything is the public demo, read
+            anonymously.
+          </p>
+          <p>
+            The parts split the example by hop. This one follows the push and the pull through nginx, core and the
+            registry, the token that authorises them, and the state they leave behind.
+            <a href="../artifacts/#p2-rows">Part 2</a> picks the push up where core hands it to
+            <code>artifact.Ctl.Ensure</code>: the files and rows it leaves, quota, and what garbage collection deletes.
+            <a href="../jobs/#p3-one-process">Part 3</a> follows what happens with no client waiting: the scan job, the
+            replication to <code>dr.example.com</code>, a pull through a proxy-cache project, and how the GC job is
+            scheduled and run.
+            <a href="../trust/#p4-who-are-you">Part 4</a> asks who was allowed to do each of those things, what the policies
+            check and where the secrets live, and ends with the findings register.
+          </p>
+
+          <h3>Nine containers, one network</h3>
+          <p>
+            The compose template can emit eleven services. Rendered with default inputs it emits nine: log, registry,
+            registryctl, postgresql, core, portal, jobservice, redis and proxy. It emits eleven with <code>--with-trivy</code>
+            and <code>metric.enabled</code>, and seven with an external database and Redis. Those counts come from rendering
+            the real template with mock inputs (<code>lab/results/architecture-install/semantics.py</code>)
+            <span class="recon">measured here</span>. Every service joins one bridge network, <code>harbor</code>, and finds
+            the others by service name. That is why the cache is still reached as <code>redis</code> although the image has
+            been Valkey since patch release v2.15.2, 9.0.3 in v2.15.4 (<a href="../trust/#D95">D95</a>, class E). Only nginx, service
+            <code>proxy</code>, publishes public ports: the HTTP and HTTPS ports onto 8080 and 8443, and 9090 when metrics are on.
+            The only other published port is the log container's syslog listener, bound to host loopback
+            (<code>docker-compose.yml.jinja:21-22</code>, <code>:317-324</code>) <span class="src">from the code</span>.
+            Figure 1 draws the result.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-nine-boxes">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">The default compose install: nine containers on one network, public ports only on nginx, one road to the registry</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 600" style="min-width: 700px" role="img" aria-label="Topology of a default Harbor compose install. A client reaches nginx, the only container with public ports. nginx forwards to portal and to core and has no route to the registry. Core reaches the registry with basic auth as harbor_registry_user, reads and writes Postgres, and keeps sessions and cache in Valkey database 0; the registry uses database 1, jobservice 2 and Trivy 5. Jobservice calls core and asks registryctl to delete during garbage collection. Registry and registryctl share the registry directory of the data volume, postgresql mounts the database directory, and core mounts the whole volume. Trivy adapter and exporter are optional. The Docker daemon on the host ships the logs of the other eight containers, ten with Trivy and metrics, to the log container over host loopback.">
+                <defs>
+                  <marker id="fig-p1-nine-boxes-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-nine-boxes-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p1-nine-boxes-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p1-nine-boxes-log" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#777772"/></marker>
+                </defs>
+                <text x="20" y="60" class="svg-lane">OUTSIDE</text>
+                <rect x="176" y="40" width="892" height="550" rx="10" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="192" y="60" class="svg-lane">HOST</text>
+                <rect x="200" y="72" width="860" height="388" rx="8" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="5 4"/>
+                <text x="216" y="92" class="svg-lane">BRIDGE NETWORK: HARBOR</text>
+
+                <rect x="20" y="150" width="130" height="62" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="30" y="176" class="svg-step">docker, browser</text>
+                <text x="30" y="196" class="svg-sub">HTTPS or HTTP</text>
+                <text x="20" y="240" class="svg-sub">ports on the host:</text>
+                <text x="20" y="256" class="svg-sub">443→8443 · 80→8080</text>
+                <text x="20" y="272" class="svg-sub">9090 if metrics on</text>
+
+                <rect x="220" y="150" width="150" height="80" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="232" y="172" class="svg-step">nginx</text>
+                <text x="232" y="190" class="svg-sub">service: proxy</text>
+                <text x="232" y="206" class="svg-sub">upstreams: core,</text>
+                <text x="232" y="222" class="svg-sub">portal (no registry)</text>
+
+                <rect x="430" y="100" width="150" height="52" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="442" y="122" class="svg-step">portal</text>
+                <text x="442" y="140" class="svg-sub">Angular UI · :8080</text>
+
+                <rect x="430" y="170" width="150" height="92" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.6"/>
+                <text x="442" y="192" class="svg-step">core</text>
+                <text x="442" y="210" class="svg-sub">harbor-core · :8080</text>
+                <text x="442" y="227" class="svg-sub">7 of 13 /v2 routes</text>
+                <text x="442" y="243" class="svg-sub">end here</text>
+
+                <rect x="430" y="314" width="150" height="56" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="442" y="336" class="svg-step">jobservice</text>
+                <text x="442" y="354" class="svg-sub">jobs · :8080</text>
+
+                <rect x="220" y="380" width="150" height="56" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="232" y="402" class="svg-step">log</text>
+                <text x="232" y="420" class="svg-sub">rsyslog · :10514</text>
+
+                <rect x="730" y="150" width="150" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="742" y="172" class="svg-step">registry</text>
+                <text x="742" y="192" class="svg-sub">fork · :5000</text>
+
+                <rect x="730" y="282" width="150" height="56" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="742" y="304" class="svg-step">registryctl</text>
+                <text x="742" y="322" class="svg-sub">GC deletes · :8080</text>
+
+                <rect x="905" y="100" width="135" height="52" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="917" y="122" class="svg-step">postgresql</text>
+                <text x="917" y="140" class="svg-sub">harbor-db · :5432</text>
+
+                <rect x="905" y="170" width="135" height="128" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="917" y="192" class="svg-step">redis (Valkey)</text>
+                <text x="917" y="210" class="svg-sub">:6379 · four DBs</text>
+                <text x="917" y="232" class="svg-sub">0  core</text>
+                <text x="917" y="250" class="svg-sub">1  registry</text>
+                <text x="917" y="268" class="svg-sub">2  jobservice</text>
+                <text x="917" y="286" class="svg-sub">5  trivy</text>
+
+                <rect x="905" y="316" width="135" height="48" rx="4" fill="#ffffff" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="917" y="336" class="svg-step">trivy-adapter</text>
+                <text x="917" y="354" class="svg-sub">--with-trivy</text>
+
+                <rect x="905" y="382" width="135" height="48" rx="4" fill="#ffffff" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="917" y="402" class="svg-step">exporter</text>
+                <text x="917" y="420" class="svg-sub">metric.enabled</text>
+
+                <rect x="220" y="490" width="162" height="80" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="232" y="512" class="svg-step">Docker daemon</text>
+                <text x="232" y="528" class="svg-sub">syslog driver for the</text>
+                <text x="232" y="544" class="svg-sub">8 other services (10</text>
+                <text x="232" y="560" class="svg-sub">with Trivy, metrics)</text>
+
+                <text x="430" y="568" class="svg-lane">DATA VOLUME ON THE HOST, /data</text>
+                <rect x="430" y="500" width="280" height="44" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="442" y="519" class="svg-sub">secret/ · job_logs/ · ca_download/</text>
+                <text x="442" y="535" class="svg-sub">core mounts the whole volume</text>
+                <rect x="730" y="500" width="163" height="44" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="742" y="519" class="svg-sub">registry/</text>
+                <text x="742" y="535" class="svg-sub">blobs and links</text>
+                <rect x="905" y="500" width="135" height="44" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="917" y="519" class="svg-sub">database/</text>
+                <text x="917" y="535" class="svg-sub">0700 · uid 999</text>
+
+                <line x1="150" y1="190" x2="218" y2="190" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-nine-boxes-ctl)"/>
+                <path d="M370,170 L400,170 L400,126 L428,126" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-nine-boxes-ctl)"/>
+                <line x1="370" y1="205" x2="428" y2="205" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-nine-boxes-ctl)"/>
+                <line x1="580" y1="190" x2="728" y2="190" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-nine-boxes-ctl)"/>
+                <text x="590" y="182" class="svg-sub">Authorization: Basic</text>
+                <text x="590" y="206" class="svg-sub">harbor_registry_user</text>
+                <path d="M560,170 L560,161 L700,161 L700,126 L903,126" fill="none" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-nine-boxes-data)"/>
+                <text x="760" y="118" class="svg-sub">rows</text>
+                <line x1="580" y1="250" x2="903" y2="250" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-nine-boxes-data)"/>
+                <text x="600" y="244" class="svg-sub">sessions, cache: DB 0</text>
+                <line x1="880" y1="180" x2="903" y2="180" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-nine-boxes-data)"/>
+                <line x1="505" y1="313" x2="505" y2="265" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-nine-boxes-ctl)"/>
+                <text x="512" y="292" class="svg-sub">config pull, status hooks</text>
+                <line x1="580" y1="330" x2="728" y2="330" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-nine-boxes-ctl)"/>
+                <text x="590" y="322" class="svg-sub">GC deletes</text>
+                <path d="M880,196 L888,196 L888,470 L850,470 L850,497" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-nine-boxes-state)"/>
+                <path d="M1040,140 L1053,140 L1053,522 L1042,522" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-nine-boxes-state)"/>
+                <line x1="805" y1="338" x2="805" y2="497" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-nine-boxes-state)"/>
+                <path d="M430,240 L410,240 L410,522 L427,522" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-nine-boxes-state)"/>
+                <line x1="505" y1="370" x2="505" y2="497" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-nine-boxes-state)"/>
+                <line x1="295" y1="489" x2="295" y2="439" stroke="#777772" stroke-width="1.4" stroke-dasharray="2 3" marker-end="url(#fig-p1-nine-boxes-log)"/>
+                <text x="302" y="474" class="svg-sub">127.0.0.1</text>
+                <text x="302" y="488" class="svg-sub">:1514</text>
+
+                <text x="20" y="312" class="svg-lane">KEY</text>
+                <rect x="20" y="322" width="16" height="12" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="42" y="332" class="svg-sub">request path</text>
+                <rect x="20" y="342" width="16" height="12" rx="2" fill="#dfede5" stroke="#367f59"/>
+                <text x="42" y="352" class="svg-sub">state</text>
+                <rect x="20" y="362" width="16" height="12" rx="2" fill="#ece6f3" stroke="#765b98"/>
+                <text x="42" y="372" class="svg-sub">background</text>
+                <rect x="20" y="382" width="16" height="12" rx="2" fill="#ffffff" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="42" y="392" class="svg-sub">optional</text>
+                <line x1="20" y1="410" x2="36" y2="410" stroke="#252525" stroke-width="2"/>
+                <text x="42" y="414" class="svg-sub">control</text>
+                <line x1="20" y1="428" x2="36" y2="428" stroke="#3c6f97" stroke-width="1.2"/>
+                <text x="42" y="432" class="svg-sub">data</text>
+                <line x1="20" y1="446" x2="36" y2="446" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <text x="42" y="450" class="svg-sub">mount</text>
+                <line x1="20" y1="464" x2="36" y2="464" stroke="#777772" stroke-width="1.4" stroke-dasharray="2 3"/>
+                <text x="42" y="468" class="svg-sub">log stream</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Clients reach the registry's API by one arrow, and it starts in core; its storage is shared with registryctl, and
+              core mounts the whole volume. Read from the pinned compose template; lines from jobservice, the exporter and
+              the Trivy adapter to Postgres and Redis are left out to keep the drawing readable
+              <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <h3>What a user actually downloads</h3>
+          <p>
+            What a user downloads is twelve images, not one. Docker Hub's <code>v2.15.4</code> tags are twelve
+            single-platform Docker schema2 manifests, every config <code>linux/amd64</code>, with no image index. Pulled one
+            by one they total 1,154.4 MB compressed. Layers are shared, so the distinct bytes are 74 layers and 766.1 MB, and
+            only two layers are common to all twelve: the Photon rootfs and a base layer that upgrades every package from
+            Photon's snapshot repository (<code>lab/results/gap-shipped-harbor/hub/analyze_images.py</code>, fetched
+            30 October 2026) <span class="recon">measured here</span>. v2.15.5 is still amd64-only; v2.16.0's release
+            workflow publishes amd64 and arm64 manifest lists (<a href="../trust/#D100">D100</a>, class E).
+          </p>
+          <p>
+            Nothing a Helm or online-installer user pulls can be verified. Both pull from Docker Hub, where no image
+            carries an <code>org.opencontainers.image.*</code> label (<code>analyze_images.py</code>)
+            <span class="recon">measured here</span>, and none is signed: the release workflow runs <code>cosign sign-blob</code> on the two
+            installer tarballs and never <code>cosign sign</code> on an image
+            (<code>.github/workflows/publish_release.yml:55-67</code>) <span class="src">from the code</span>
+            (<a href="../trust/#D77">D77</a>, <a href="../trust/#D78">D78</a>, class D). The images also name a commit that
+            is not the tag. Eleven of the
+            twelve were created between 08:48 and 08:53 UTC on 8 October, inside
+            <a href="https://github.com/goharbor/harbor/actions/runs/37751750496">CI run 3831</a>, which built the tag's
+            parent, <code>d8841742</code>; nginx, which adds no layer of its own, keeps its base's earlier time. The tagged
+            commit <code>0a6bf30d</code> followed at 02:15 UTC on 9 October and changes two version strings in the Makefile
+            and nothing else, so the binaries match the pinned source and only their labels differ. The core binary's build
+            info carries <code>GitCommit=d8841742</code> and <code>go1.26.7</code>, never the tag's sha
+            (<code>hub/strings_grep.py</code>) <span class="recon">measured here</span>, so a stock core reports its version as <code>v2.15.4-d8841742</code>
+            <span class="recon">reconstruction</span> (<a href="../trust/#D76">D76</a>, class D; code unchanged at
+            v2.15.5).
+          </p>
+          <p>
+            Those images carry four of the source tree's six Go <code>main</code> packages (core, jobservice, registryctl,
+            the exporter) and one registry binary, built from the goharbor/distribution fork at
+            <code>v2.8.3-harbor.2</code> <span class="src">from the code</span>. Core's health API checks seven
+            components, eight with Trivy, and never the log container or the exporter
+            (<code>src/controller/health/checker.go:178-189</code>). Core also bind-mounts the whole data volume at
+            <code>/data</code>, which it uses to report disk capacity; that lets it read every registry blob and every job
+            log, though not the database directory, which is mode <code>0700</code> and owned by uid 999
+            (<code>docker-compose.yml.jinja:152</code>; <a href="../trust/#D45">D45</a>, class D).
+          </p>
+
+          <h2 id="p1-one-file-in"><span class="secnum">02</span>One file in, a dozen out: prepare, compose and Helm</h2>
+          <p>
+            An operator edits one file, <code>harbor.yml</code>, and runs <code>install.sh</code>. The script is thin. It
+            accepts <code>--help</code> and <code>--with-trivy</code> and exits on anything else, loads
+            <code>harbor*.tar.gz</code> if an offline bundle is present, runs <code>./prepare</code>, stops the stack and
+            starts it again with <code>docker compose up -d</code>. The stop is unconditional.
+            <code>make/install.sh:70-74</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>if [ -n "$DOCKER_COMPOSE ps -q"  ]
+    then
+        note "stopping existing Harbor instance ..." 
+        $DOCKER_COMPOSE down -v
+fi</code></pre>
+          <p>
+            The guard tests a literal string, which is never empty, so every run tears the stack down with
+            <code>down -v</code>. Run verbatim under bash, the test takes the true branch every time
+            (<code>lab/results/architecture-install/semantics.py</code>) <span class="recon">measured here</span>
+            (<a href="../trust/#D3">D3</a>, class A). The <code>-v</code> costs no data: the compose file declares no
+            volumes of its own and bind-mounts every data path from the host, so it removes only the anonymous volumes
+            Docker creates for the images' own <code>VOLUME</code> paths, such as nginx's cache
+            (<code>make/photon/nginx/Dockerfile:5</code>) <span class="src">from the code</span>. The cost is that every run stops and recreates every container, even
+            when nothing changed. The two pre-flight checks in <code>make/common.sh</code> drift as well: the Docker check
+            says 20.10.10 or newer but enforces 17.6, and the Compose check runs a command literally named
+            <code>[!</code>, so its error branch never fires (<a href="../trust/#D35">D35</a>, class C;
+            <a href="../trust/#D4">D4</a>, class A).
+          </p>
+
+          <h3>prepare is the installer</h3>
+          <p>
+            <code>./prepare</code> is a shell wrapper, and the real installer is the container it starts.
+            <code>make/prepare:61-67</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>docker run --rm -v $input_dir:/input \
+                    -v $data_path:/data \
+                    -v $harbor_prepare_path:/compose_location \
+                    -v $config_dir:/config \
+                    -v ${prepare_base_dir}:/hostfs${prepare_base_dir} \
+                    --privileged \
+                    goharbor/prepare:dev-legacy prepare $@</code></pre>
+          <p>
+            It runs privileged with the host's <code>/</code> mounted at <code>/hostfs</code> (<code>$HOME</code> on macOS),
+            because <code>harbor.yml</code> names certificate paths on the host and prepare must chown files under the data
+            volume to uid 10000 and 999. The image tag in the tree is a placeholder that packaging rewrites
+            (<code>Makefile:414-416</code>). Inside, prepare deletes every file under <code>common/config</code>, parses
+            and validates the file, then makes 16 calls in a fixed order: one per component, plus TLS, the trust CA, the
+            secret key, the registry CA and the compose file (<code>make/photon/prepare/commands/prepare.py:32-68</code>).
+            They render from 16 Jinja templates in 11 directories into <code>common/config/&lt;component&gt;/</code> and
+            <code>docker-compose.yml</code> (<code>lab/results/architecture-install/measure.py</code>)
+            <span class="recon">measured here</span>. A hand edit to a generated file lasts until the next run. So does a
+            custom nginx location. nginx includes extra <code>conf.d/harbor.https.*.conf</code> files, but prepare's code
+            for copying them in from <code>templates/nginx/ext</code> wraps the copy in a bare <code>map()</code>, which
+            Python 3 never evaluates, and files dropped into <code>common/config/nginx/conf.d/</code> are wiped by the next
+            run, so they last only if added after prepare (<a href="../trust/#D1">D1</a>, class A). Validation is thin
+            too. The placeholder hostname and <code>127.0.0.1</code> are refused, but the template's default admin and
+            database passwords pass as they are, and the HTTPS check compares the key path with the certificate's
+            placeholder, so a forgotten key passes and fails later, at the copy
+            (<code>make/photon/prepare/utils/configs.py:14-15</code>, <code>:32</code>) <span class="src">from the code</span> (<a href="../trust/#D6">D6</a>, class A).
+          </p>
+          <p>
+            Every run also re-mints secrets. <code>make/photon/prepare/utils/configs.py:307-314</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>    # auto generated secret string for core
+    config_dict['core_secret'] = generate_random_string(16)
+
+    # UAA configs
+    config_dict['uaa'] = configs.get('uaa') or {}
+
+    config_dict['registry_username'] = REGISTRY_USER_NAME
+    config_dict['registry_password'] = generate_random_string(32)</code></pre>
+          <p>
+            With <code>jobservice_secret</code> (16 characters, <code>:253</code>), a 32-character CSRF key and an
+            8-character prefix for the throwaway robot accounts each scan creates (<code>utils/core.py:25-26</code>), five
+            values are drawn fresh from <code>secrets.choice</code> on every run, and the registry's bcrypt htpasswd entry
+            is rewritten to match. Re-running prepare rotates the three inter-service credentials, core's secret,
+            jobservice's secret and the registry password, at once, so the containers must be recreated together
+            (<a href="../trust/#D44">D44</a>, class D). Scan robots minted before a re-run no longer match the new
+            prefix, so core stops recognising them as scanners (<a href="../trust/#D215">D215</a>, class D; v2.16.0 drops
+            the CSRF key from the rotation, <code>08cbdd0c</code>
+            (<a href="https://github.com/goharbor/harbor/pull/24311">PR #24311</a>), but not the prefix). Two things persist.
+            <code>/data/secret/keys/secretkey</code> is created once, 16 characters, and becomes core's AES key for the
+            secrets it stores in Postgres. An RSA-4096 key and a self-signed certificate with an empty subject and a
+            3650-day life are created once, at <code>/data/secret/core/private_key.pem</code> and
+            <code>/data/secret/registry/root.crt</code>; core signs registry tokens with that key
+            (<code>utils/cert.py:18-40</code>, <code>:48-53</code>, <code>:88-104</code>). Figure 2 sorts the outputs by
+            how long they live.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-one-file-in">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">One file in, a dozen out: what one prepare run rewrites, re-mints and keeps</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 476" style="min-width: 700px" role="img" aria-label="Pipeline. harbor.yml and install.sh feed the privileged prepare container, which deletes common/config, parses and validates the file, and makes sixteen calls in a fixed order. Its outputs are sorted by lifetime: config files and docker-compose.yml rewritten on every run; core secret, jobservice secret, registry password, CSRF key and scan-robot prefix re-minted on every run; the AES secret key and the RSA token key pair created once and kept.">
+                <defs>
+                  <marker id="fig-p1-one-file-in-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-one-file-in-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">INPUT</text>
+                <rect x="20" y="60" width="180" height="78" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="84" class="svg-step">harbor.yml</text>
+                <text x="32" y="102" class="svg-sub">the one file an</text>
+                <text x="32" y="118" class="svg-sub">operator edits; 27 keys</text>
+                <rect x="20" y="180" width="180" height="110" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="204" class="svg-step">install.sh</text>
+                <text x="32" y="224" class="svg-sub">--help | --with-trivy</text>
+                <text x="32" y="244" class="svg-sub">1  ./prepare</text>
+                <text x="32" y="262" class="svg-sub">2  compose down -v</text>
+                <text x="32" y="280" class="svg-sub">3  compose up -d</text>
+                <line x1="200" y1="99" x2="248" y2="99" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-one-file-in-data)"/>
+                <line x1="200" y1="244" x2="248" y2="244" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-one-file-in-ctl)"/>
+
+                <text x="250" y="28" class="svg-lane">ONE CONTAINER, ONE RUN</text>
+                <rect x="250" y="40" width="310" height="400" rx="6" fill="#f7f7f5" stroke="#252525" stroke-width="1.4"/>
+                <text x="264" y="62" class="svg-step">goharbor/prepare</text>
+                <text x="264" y="84" class="svg-sub">--privileged · host / at /hostfs</text>
+                <rect x="266" y="100" width="278" height="40" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="278" y="125" class="svg-step">1  delete every file in common/config</text>
+                <rect x="266" y="152" width="278" height="40" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="278" y="177" class="svg-step">2  parse and validate harbor.yml</text>
+                <rect x="266" y="204" width="278" height="220" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="278" y="228" class="svg-step">3  16 calls, in this order</text>
+                <text x="286" y="252" class="svg-sub">portal</text>
+                <text x="286" y="268" class="svg-sub">log</text>
+                <text x="286" y="284" class="svg-sub">nginx</text>
+                <text x="286" y="300" class="svg-sub">core</text>
+                <text x="286" y="316" class="svg-sub">registry</text>
+                <text x="286" y="332" class="svg-sub">registryctl</text>
+                <text x="286" y="348" class="svg-sub">db</text>
+                <text x="286" y="364" class="svg-sub">jobservice</text>
+                <text x="420" y="252" class="svg-sub">redis</text>
+                <text x="420" y="268" class="svg-sub">internal TLS</text>
+                <text x="420" y="284" class="svg-sub">trust CA</text>
+                <text x="420" y="300" class="svg-sub">secret key</text>
+                <text x="420" y="316" class="svg-sub">registry CA</text>
+                <text x="420" y="332" class="svg-sub">exporter *</text>
+                <text x="420" y="348" class="svg-sub">trivy-adapter *</text>
+                <text x="420" y="364" class="svg-sub">compose file</text>
+                <text x="286" y="392" class="svg-note">* only with metric.enabled or</text>
+                <text x="286" y="408" class="svg-note">  --with-trivy</text>
+
+                <line x1="560" y1="115" x2="608" y2="115" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-one-file-in-data)"/>
+                <line x1="560" y1="261" x2="608" y2="261" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-one-file-in-data)"/>
+                <line x1="560" y1="386" x2="608" y2="386" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-one-file-in-data)"/>
+
+                <text x="610" y="28" class="svg-lane">OUTPUT, BY LIFETIME</text>
+                <rect x="610" y="40" width="450" height="152" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="624" y="62" class="svg-lane">REWRITTEN ON EVERY RUN</text>
+                <text x="624" y="84" class="svg-sub">common/config/&lt;component&gt;/: 16 templates, 11 dirs</text>
+                <text x="624" y="102" class="svg-sub">core/env, core/app.conf, registry/config.yml,</text>
+                <text x="624" y="118" class="svg-sub">jobservice/config.yml, registryctl/config.yml,</text>
+                <text x="624" y="134" class="svg-sub">nginx/nginx.conf, log/rsyslog_docker.conf, db/env, …</text>
+                <text x="624" y="156" class="svg-sub">docker-compose.yml, in the install directory</text>
+                <text x="624" y="178" class="svg-note">hand edits last until the next run</text>
+
+                <rect x="610" y="206" width="450" height="112" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="624" y="228" class="svg-lane">RE-MINTED ON EVERY RUN</text>
+                <text x="624" y="248" class="svg-sub">core_secret 16 · jobservice_secret 16</text>
+                <text x="624" y="268" class="svg-sub">registry password 32 → htpasswd (bcrypt)</text>
+                <text x="624" y="286" class="svg-sub">CSRF key 32 · scan-robot name prefix 8</text>
+                <text x="624" y="306" class="svg-note">every container must be recreated together</text>
+
+                <rect x="610" y="332" width="450" height="108" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="624" y="354" class="svg-lane">CREATED ONCE, THEN KEPT</text>
+                <text x="624" y="376" class="svg-sub">/data/secret/keys/secretkey · 16 chars, AES key</text>
+                <text x="624" y="394" class="svg-sub">/data/secret/core/private_key.pem · RSA-4096</text>
+                <text x="624" y="412" class="svg-sub">/data/secret/registry/root.crt · 3650 days</text>
+                <text x="624" y="430" class="svg-note">the token-signing pair; Helm makes a new one per render</text>
+
+                <text x="20" y="466" class="svg-note">After prepare, install.sh runs docker compose down -v on every run (its guard tests a literal string), then up -d.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Only three files under <code>/data/secret</code> survive the next prepare run: the encryption key and the
+              token-signing pair. Every other output is rewritten, and five values are re-minted, among them the three
+              inter-service credentials: core's secret, jobservice's secret and the registry password. Orange is rewritten,
+              red re-minted, green kept. Lifetimes are read from prepare's code; the 27 keys and 16 templates are counted
+              with <code>measure.py</code> <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <h3>Helm assembles the same binaries differently</h3>
+          <p>
+            On Kubernetes the chart replaces prepare. Chart v1.19.4 ships appVersion 2.15.4 and ten images, all tagged
+            <code>v2.15.4</code>: no prepare and no log container. Its default exposure is a Kubernetes Ingress, and
+            Harbor's own nginx is deployed only for the Service-based exposures; <a href="#p1-no-road">§03</a> shows what
+            that removes <span class="src">from the code</span>. Four choices differ from compose. The encryption key
+            (<code>secretKey</code>) and the registry password default to fixed strings published in the chart
+            (<code>harbor-helm/values.yaml:378-379</code>, <code>:895-896</code>), where compose randomises both, so every install
+            that keeps the defaults shares them (<a href="../trust/#D47">D47</a>, class D, present in chart v1.19.4, the
+            untagged 2.16 chart branch and chart main). Set <code>secretKey</code> and
+            <code>registry.credentials.password</code> before the first install: Harbor has no rotation path for the key,
+            no key id and nothing that re-encrypts, so changing it later leaves the secrets already stored encrypted under
+            the old one <span class="recon">reconstruction</span>; <a href="../trust/#p4-secrets">Part 4</a> covers them.
+            The core secret and CSRF key survive upgrades through <code>lookup</code>, but the token-signing pair does not:
+            <code>genCA "harbor-token-ca" 365</code> runs on every render
+            (<code>harbor-helm/templates/core/core-secret.yaml:17-21</code>), and the <code>checksum/secret</code> annotation then rolls
+            the core pods on every <code>helm upgrade</code>. Core verifies its own tokens
+            (<a href="#p1-the-token">§04</a>), so while the rollout lasts a token signed by one key fails verification on a
+            pod holding the other: core logs "failed to decode bearer token", treats the request as anonymous, and a push
+            gets a 401 <span class="recon">reconstruction</span> (<a href="../trust/#D48">D48</a>, class D). Redis
+            numbering is swapped: jobservice 1 and registry 2, against compose's registry 1 and jobservice 2, so a script
+            or dashboard that reads Redis by database number reads the wrong one under the other installer
+            (<a href="../trust/#D49">D49</a>, class D). Trivy and IPv6 are on by default in Helm and off in compose. The
+            chart's migration hook, a <code>pre-upgrade</code> Job running <code>harbor_core -mode=migrate</code>, is off by
+            default, so core pods migrate the schema when they start, as in compose.
+          </p>
+
+          <h3>A platform swap in a patch release</h3>
+          <p>
+            Patch release v2.15.2 changed both stateful backends. Redis became Valkey, cherry-picked from main, where it
+            landed on 2026-04-28; neither commit message gives a reason. PostgreSQL went from 15 to 18 with an automatic
+            <code>pg_upgrade</code> on first start, inside <a href="https://github.com/goharbor/harbor/pull/23360">PR #23360</a>, titled "build: use dev-legacy tags to decouple 2.15
+            builds from main", whose description never mentions PostgreSQL (<a href="../trust/#D94">D94</a>,
+            <a href="../trust/#D95">D95</a>, class E). The published v2.15.4 db image carries PostgreSQL 18.6 and a 15.19
+            tree used only by <code>pg_upgrade</code> (<code>gap-shipped-harbor/hub/read_layers.py</code>,
+            <code>strings_grep.py</code>, fetched 30 Oct 2026) <span class="recon">measured here</span>. Its entrypoint upgrades <code>$PGDATA/pg15</code> into
+            <code>$PGDATA/pg18</code> (<code>make/photon/db/docker-entrypoint.sh:35-81</code>)
+            <span class="src">from the code</span>. Data still in
+            <code>$PGDATA/pg14</code>, from an install last upgraded on v2.10.x or earlier, matches no upgrade branch: the
+            entrypoint starts a fresh, empty PostgreSQL 18 cluster beside it <span class="recon">reconstruction</span>
+            (<a href="../trust/#D56">D56</a>, class D, code unchanged). On compose that directory is
+            <code>/data/database/</code> on the host: before taking v2.15.2 or later, check that it holds
+            <code>pg15</code>, not <code>pg14</code> (<code>docker-compose.yml.jinja:125</code>).
+            <a href="../trust/#p4-project">Part 4</a> puts these swaps in the project's history.
+          </p>
+
+          <h2 id="p1-no-road"><span class="secnum">03</span>There is no road to the registry</h2>
+          <p>
+            A plain registry is a server you talk to. In Harbor you never do. nginx, the only container reachable from outside the host, has
+            two upstreams, <code>core</code> and <code>portal</code>, and none for the registry
+            (<code>make/photon/prepare/templates/nginx/nginx.https.conf.jinja:22-36</code>). It sends <code>/</code> to the
+            portal and <code>/c/</code>, <code>/api/</code>, <code>/v2/</code> and <code>/service/</code> to core, and it
+            answers two prefixes with <code>return 404</code> itself: the legacy Docker v1 API, <code>/v1/</code>, and
+            core's job-status hooks, <code>/service/notifications</code> (<code>:161-163</code>, <code>:212-214</code>)
+            <span class="src">from the code</span>. The <code>/v2/</code> location, <code>:165-186</code>, is built for image
+            bytes:
+          </p>
+<pre><code>    location /v2/ {
+{% if internal_tls.enabled %}
+      proxy_pass https://core/v2/;
+
+      proxy_ssl_certificate         /etc/harbor/tls/proxy.crt;
+      proxy_ssl_certificate_key     /etc/harbor/tls/proxy.key;
+      proxy_ssl_trusted_certificate /harbor_cust_cert/harbor_internal_ca.crt;
+      proxy_ssl_verify_depth 2;
+      proxy_ssl_verify        on;
+      proxy_ssl_session_reuse on;
+{% else %}
+      proxy_pass http://core/v2/;
+{% endif %}
+      proxy_set_header Host $http_host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $x_forwarded_proto;
+      proxy_buffering off;
+      proxy_request_buffering off;
+      proxy_send_timeout 900;
+      proxy_read_timeout 900;
+    }</code></pre>
+          <p>
+            Both directions stream, <code>proxy_send_timeout</code> and <code>proxy_read_timeout</code> are 900 seconds,
+            and the server sets no body-size limit
+            (<code>client_max_body_size 0</code>, <code>:76</code>). <code>Host $http_host</code> keeps the port the
+            client used, which matters because core copies that header into the token realm (<a href="#p1-the-token">§04</a>).
+            With internal TLS on, nginx presents its own client certificate and verifies core against Harbor's internal CA.
+            Whichever branch renders, the only <code>proxy_pass</code> target is core.
+          </p>
+
+          <h3>One user, one password, one gate</h3>
+          <p>
+            The registry, for its part, does not check Docker's bearer tokens. Its whole authentication configuration is
+            <code>make/photon/prepare/templates/registry/config.yml.jinja:69-74</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>auth:
+  htpasswd:
+    realm: harbor-registry-basic-realm
+    path: /etc/registry/passwd
+validation:
+  disabled: true</code></pre>
+          <p>
+            The htpasswd file holds one user, <code>harbor_registry_user</code>, with the 32-character password prepare
+            mints on every run. Only core and jobservice receive it in plain text, as environment variables
+            (<code>templates/core/env.jinja:38-39</code>, <code>templates/jobservice/env.jinja:25-26</code>). The
+            <code>validation</code> block switches off only the check on foreign-layer URLs. Core's reverse proxy to the
+            registry is the standard library's single-host proxy with its Director wrapped, in
+            <code>src/server/registry/proxy.go:40-52</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	proxy.Director = basicAuthDirector(proxy.Director)
+	return proxy
+}
+
+func basicAuthDirector(d func(*http.Request)) func(*http.Request) {
+	return func(r *http.Request) {
+		d(r)
+		if r != nil {
+			u, p := config.RegistryCredential()
+			r.SetBasicAuth(u, p)
+		}
+	}
+}</code></pre>
+          <p>
+            Every request core forwards leaves with that credential, overwriting whatever <code>Authorization</code> the
+            client sent. The registry sees one caller for every user, robot and job, and anything that reaches
+            <code>registry:5000</code> on the Harbor network with the credential has full access to every repository
+            <span class="src">from the code</span>. Core is the only gate (<a href="../trust/#D43">D43</a>, class D; v2.16.0 gives the proxy its own transport and keeps
+            the credential).
+          </p>
+          <p>
+            That is a design choice with a date. Until v2.0.0 the registry did check tokens: its template had a
+            <code>token:</code> section naming the issuer <code>harbor-token-issuer</code> and a root certificate bundle,
+            and commit <code>2064a1cd6</code> replaced it with htpasswd on 2020-01-28. The compose file still mounts
+            <code>root.crt</code> into the registry container, but no configuration and no Go code reads it there; the Helm
+            chart has already dropped the mount (<code>docker-compose.yml.jinja:38-40</code>)
+            <span class="src">from the code</span>. The other fixed settings complete the picture: no
+            <code>notifications:</code> section, so the registry emits no events of its own; storage delete enabled, for
+            Harbor's GC; schema1 compatibility on; and an upload-signing secret that is a constant shipped in the
+            template (<code>templates/registry/config.yml.jinja:59</code>). By the register's reading, forging upload state with it
+            buys nothing a replayed upload URL does not, though a holder of the upload's ID can cancel it; reasoned from
+            the code, not run <span class="recon">reconstruction</span>.
+            <a href="../artifacts/#p2-bytes-on-disk">Part 2</a> examines it (<a href="../trust/#D46">D46</a>, class D).
+          </p>
+          <p>
+            The registry is not the only door that nginx leaves closed. Outside the 203 operations of the REST API there
+            are 49 more entry points, parsed from the route files themselves: core's own 19 routes and its 13
+            <code>/v2</code> routes, registryctl's 3, jobservice's 8 and the Trivy adapter's 6
+            (<code>lab/results/gap-entrypoints-authz/entrypoints.py</code>) <span class="recon">measured here</span>. Only
+            core's are routed from outside. jobservice and registryctl demand an inter-service
+            <code>Harbor-Secret</code> credential on everything but their health route, and the Trivy adapter checks no
+            credential at all, mutual TLS being its only option
+            (<code>harbor-scanner-trivy/pkg/http/api/server.go:53-67</code>; <a href="../trust/#D235">D235</a>, class D);
+            all three rely on being reachable only on the Harbor
+            network. Under the chart that network is the whole cluster: jobservice, the Trivy adapter and the registry
+            each sit behind a Service, registryctl on a port of the registry's
+            (<code>harbor-helm/templates/registry/registry-svc.yaml:15-20</code>), and chart v1.19.4 ships no
+            NetworkPolicy, so any pod can reach them unless the cluster's own policy says otherwise
+            <span class="src">from the code</span>. <a href="../trust/#p4-every-door">Part&nbsp;4</a> walks every one of those
+            doors. Figure 3 puts the pieces together.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-no-road">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">No road to the registry: one door, one key, and the two 404s that only Harbor's nginx provides</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 470" style="min-width: 700px" role="img" aria-label="Top panel, compose: the client reaches nginx, whose upstreams are only core and portal and which answers /v1/ and /service/notifications with 404. Core, beside Postgres and Valkey, is a client's only path to the registry and replaces the caller's credential on every forwarded request with basic auth as harbor_registry_user. The registry authenticates with htpasswd only; root.crt is still mounted but unused since v2.0.0. A grey dashed arc with a red cross marks the missing route from nginx to the registry. Bottom panel, Helm ingress or route: an ingress controller sends /api/, /service/, /v2/ and /c/ to the core Service and has no 404 rules, so the job-status hook path reaches core from outside; at v2.15.x the hook checks no caller, fixed in v2.16.0.">
+                <defs>
+                  <marker id="fig-p1-no-road-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                                  </defs>
+                <text x="20" y="26" class="svg-lane">COMPOSE, AND HELM'S SERVICE EXPOSURES</text>
+                <rect x="20" y="110" width="120" height="56" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="134" class="svg-step">client</text>
+                <text x="32" y="152" class="svg-sub">docker, browser</text>
+
+                <rect x="190" y="70" width="190" height="150" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="204" y="94" class="svg-step">nginx</text>
+                <text x="204" y="114" class="svg-sub">upstreams:</text>
+                <text x="204" y="130" class="svg-sub">core, portal</text>
+                <text x="204" y="152" class="svg-sub">return 404:</text>
+                <text x="204" y="168" class="svg-sub">/v1/</text>
+                <text x="204" y="184" class="svg-sub">/service/notifications</text>
+                <text x="204" y="208" class="svg-sub">/v2/: unbuffered, 900 s</text>
+
+                <rect x="450" y="50" width="168" height="46" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="462" y="78" class="svg-step">portal</text>
+                <rect x="450" y="118" width="168" height="84" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.6"/>
+                <text x="462" y="140" class="svg-step">core</text>
+                <text x="462" y="158" class="svg-sub">16 middlewares (§05)</text>
+                <text x="462" y="174" class="svg-sub">+ v2auth: the only gate</text>
+                <rect x="450" y="220" width="80" height="34" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="458" y="242" class="svg-sub">Postgres</text>
+                <rect x="538" y="220" width="80" height="34" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="546" y="242" class="svg-sub">Valkey</text>
+                <line x1="490" y1="202" x2="490" y2="220" stroke="#3c6f97" stroke-width="1.2"/>
+                <line x1="578" y1="202" x2="578" y2="220" stroke="#3c6f97" stroke-width="1.2"/>
+
+                <rect x="800" y="110" width="170" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="820" y="134" class="svg-step">registry</text>
+                <text x="820" y="152" class="svg-sub">auth: htpasswd,</text>
+                <text x="820" y="168" class="svg-sub">one user</text>
+                <text x="820" y="186" class="svg-sub">:5000</text>
+                <rect x="982" y="110" width="90" height="62" rx="4" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="990" y="130" class="svg-sub">root.crt</text>
+                <text x="990" y="146" class="svg-sub">unused</text>
+                <text x="990" y="162" class="svg-sub">since v2.0</text>
+                <line x1="971" y1="141" x2="981" y2="141" stroke="#b8b8b1" stroke-width="1.2" stroke-dasharray="3 2"/>
+
+                <line x1="140" y1="138" x2="188" y2="138" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <path d="M380,90 L415,90 L415,73 L448,73" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <line x1="380" y1="150" x2="448" y2="150" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <line x1="618" y1="150" x2="798" y2="150" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <text x="628" y="140" class="svg-sub">Basic auth, every request</text>
+                <text x="628" y="168" class="svg-sub">user harbor_registry_user</text>
+                <path d="M330,70 C330,24 880,24 880,108" fill="none" stroke="#b8b8b1" stroke-width="1.5" stroke-dasharray="5 4"/>
+                <text x="596" y="44" class="svg-step" text-anchor="middle" style="fill: #ad4b43">✕</text>
+                <text x="612" y="26" class="svg-sub">no upstream for the registry</text>
+
+                <line x1="20" y1="268" x2="1060" y2="268" stroke="#deded9" stroke-width="1"/>
+                <text x="20" y="292" class="svg-lane">HELM, EXPOSE.TYPE INGRESS (THE DEFAULT) OR ROUTE</text>
+                <rect x="20" y="340" width="120" height="56" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="364" class="svg-step">client</text>
+                <text x="32" y="382" class="svg-sub">docker, browser</text>
+                <rect x="190" y="306" width="190" height="150" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="204" y="330" class="svg-step">ingress controller</text>
+                <text x="204" y="352" class="svg-sub">/api/ /service/ /v2/ /c/</text>
+                <text x="204" y="368" class="svg-sub">→ core Service</text>
+                <text x="204" y="388" class="svg-sub">/ → portal Service</text>
+                <text x="204" y="412" class="svg-sub">no 404 rules</text>
+                <text x="204" y="440" class="svg-note">not Harbor's nginx</text>
+                <rect x="450" y="336" width="150" height="64" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.6"/>
+                <text x="462" y="360" class="svg-step">core</text>
+                <text x="462" y="378" class="svg-sub">Service</text>
+                <line x1="140" y1="368" x2="188" y2="368" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <line x1="380" y1="368" x2="448" y2="368" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <path d="M380,428 L640,428" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <rect x="650" y="306" width="410" height="150" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="664" y="330" class="svg-lane">REACHES CORE FROM OUTSIDE</text>
+                <text x="664" y="352" class="svg-sub">/service/notifications/…, the job-status hooks</text>
+                <text x="664" y="370" class="svg-sub">at v2.15.x the handler checks no caller</text>
+                <text x="664" y="388" class="svg-sub">D27, class B: fixed in v2.16.0 and on main</text>
+                <text x="664" y="406" class="svg-sub">(7396332d, #24137); not in v2.15.5, and</text>
+                <text x="664" y="424" class="svg-sub">the chart's ingress template is unchanged</text>
+                <text x="664" y="446" class="svg-note">compose, and the chart's own nginx, answer 404 here</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The crossed-out arc is the road that does not exist: every client request for the registry passes through core, which
+              swaps the caller's credential for its own. Under Helm's default exposure the hook prefix reaches core from
+              outside, where Harbor's nginx would answer 404. Read from the nginx and registry templates, core's proxy and
+              the chart's ingress and route templates <span class="src">from the code</span>; the hook's exposure is
+              reasoned from the code, not exercised.
+            </p>
+          </figure>
+
+          <h3>Helm's ingress removes the two 404s</h3>
+          <p>
+            On Kubernetes, under the default Ingress exposure or a Gateway API route, the cluster's controller does
+            nginx's routing job: <code>/api/</code>, <code>/service/</code>, <code>/v2/</code> and <code>/c/</code> to the
+            core Service, <code>/</code> to the portal (<code>harbor-helm/templates/ingress/ingress.yaml:18-24</code>,
+            <code>harbor-helm/templates/gateway-apis/route.yaml:29-44</code>) <span class="src">from the code</span>. The two
+            <code>return 404</code> rules have no equivalent there. The chart's own nginx keeps them, but it is deployed
+            only for the clusterIP, nodePort and loadBalancer exposures. Without the rules, everything under
+            <code>/service/notifications/</code> reaches core from outside the cluster.
+          </p>
+          <p>
+            That prefix carries jobservice's task-status hooks, and at the pin they authenticate nobody: the handler,
+            <code>src/server/handler/job_status_hook.go:37-60</code>, applies whatever status change it is sent without
+            checking the caller. On a v2.15.x Helm install exposed through an ingress or a route, the precondition is
+            reaching that ingress and knowing a retention task's job ID, which the project's developers, maintainers and
+            admins can list; the effect is a rewritten status for that task. This is reasoned from the code, not run
+            <span class="recon">reconstruction</span> (<a href="../trust/#D27">D27</a>, class B: fixed in v2.16.0 and on
+            main). v2.16.0 closes it: commit
+            <code>7396332d</code> (<a href="https://github.com/goharbor/harbor/pull/24137">PR #24137</a>) makes every hook
+            route require the solution user, the identity core gives a request carrying jobservice's inter-service secret,
+            and binds <code>/tasks/:id</code> to its task. v2.15.5 does not carry it, and the chart's ingress template is
+            unchanged. Short of upgrading, a 2.15 Helm install can do what compose's nginx does and refuse
+            <code>/service/notifications/</code> at the ingress controller or route: jobservice posts its hooks to the core
+            Service directly, never through the ingress (<code>src/pkg/task/task.go:169</code>, with <code>CORE_URL</code>
+            from <code>harbor-helm/templates/_helpers.tpl:482-484</code>) <span class="recon">reconstruction</span>.
+            <a href="../jobs/#p3-scan-as-job">Part 3</a> explains the hook protocol and
+            <a href="../trust/#p4-every-door">Part 4</a> the job-ID route.
+          </p>
+
+          <h2 id="p1-the-token"><span class="secnum">04</span><code>docker login</code>, the push token, and what core checks</h2>
+          <p>
+            Before Alice's push sends a byte, Docker asks where to authenticate. Its first request, <code>GET /v2/</code>,
+            carries no credentials, and core's <code>v2auth</code> middleware answers 401 with a challenge that names the
+            token service (<code>src/server/middleware/v2auth/auth.go:92-116</code>) <span class="src">from the code</span>.
+            The public demo answered the same way on 30 October:
+          </p>
+<pre><code>&gt; GET /v2/
+&lt; 401 Unauthorized
+&lt; Docker-Distribution-Api-Version: registry/2.0
+&lt; Set-Cookie: sid=…; Path=/; HttpOnly
+&lt; Www-Authenticate: Bearer realm="https://demo.goharbor.io/service/token",service="harbor-registry"</code></pre>
+          <p>
+            These are lines of real output, measured here against the public demo instance (v2.15.4 portal, core most
+            likely v2.15.4, 30 Oct 2026), with the session value elided
+            <span class="recon">measured here</span>. The realm is built from the request's own <code>Host</code>
+            header with the scheme of the configured external URL, unless the host is core's internal address; Harbor's own
+            test then expects <code>https://harbor.core:8443/service/token</code>
+            (<code>auth_test.go:307-317</code>) <span class="src">from the tests</span>. Two rules shape the challenge. A
+            repository <code>GET</code> or <code>HEAD</code> without an <code>Authorization</code> header is always
+            challenged, even on a public project, so anonymous pulls fetch a token first. And any
+            <code>Authorization</code> header at all, an expired bearer token included, turns the answer into
+            <code>Basic realm="harbor"</code>, which does not send the client back to the token service
+            <span class="src">from the code</span> (<a href="../trust/#D61">D61</a>, class D).
+          </p>
+
+          <h3>The token service authenticates nothing itself</h3>
+          <p>
+            <code>/service/token</code> is still a beego controller with no authentication logic of its own. By the time it
+            runs, the global chain has tried up to nine credential generators and installed a security context;
+            <a href="../trust/#p4-who-are-you">Part 4</a> explains them. For Alice it is her basic auth, checked against a
+            PBKDF2-SHA256 hash. A caller with no credentials and no scope gets a bare 401, which is what
+            <code>docker login</code> probes (<code>src/core/service/token/creator.go:198-213</code>)
+            <span class="src">from the code</span>. A wrong password does not fail a scoped request: the basic-auth
+            generator returns nothing, the request falls through to the anonymous context, and the service issues an
+            anonymous token, so a mistyped password still pulls public images; traced in the code, not run
+            <span class="recon">reconstruction</span> (<a href="../trust/#D60">D60</a>, class D, code unchanged).
+          </p>
+          <p>
+            Docker asks for <code>scope=repository:library/hello:pull,push</code>. Harbor does not intersect that with what
+            Alice may do: it throws the requested actions away and writes every action she holds on the project.
+            <code>src/core/service/token/creator.go:166-185</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	resource := rbac_project.NewNamespace(project.ProjectID).Resource(rbac.ResourceRepository)
+	scopeList := make([]string, 0)
+	for s := range resourceScopes(ctx, resource) {
+		scopeList = append(scopeList, s)
+	}
+	a.Actions = scopeList
+	return nil
+}
+
+func resourceScopes(ctx context.Context, rc rbac.Resource) map[string]struct{} {
+	sCtx, _ := security.FromContext(ctx)
+	res := map[string]struct{}{}
+	for a, s := range actionScopeMap {
+		if sCtx.Can(ctx, a, rc) {
+			res[s] = struct{}{}
+		}
+	}
+
+	return res
+}</code></pre>
+          <p>
+            <code>resourceScopes</code> asks her context <code>Can</code> for each of pull, push, delete and scanner-pull on
+            the project's repository resource and keeps whatever passes. Harbor's own test feeds it projects with
+            different grants and no request at all, and expects the full grant back each time
+            (<code>src/core/service/token/token_test.go:300-350</code>) <span class="src">from the tests</span>. A
+            developer's token therefore says <code>[push, pull]</code> whatever was asked, and a maintainer's carries
+            <code>delete</code> as well. A project that does not exist yields the entry with an empty action list and a 200.
+            Against the public demo instance (v2.15.4 portal, core most likely v2.15.4, 30 Oct 2026), an anonymous request for
+            <code>pull,push,delete</code> came back as <code>["pull"]</code> <span class="recon">measured here</span>, which fits
+            but cannot show the over-grant, since that needs a login (<a href="../trust/#D59">D59</a>, class D). <a href="../trust/#p4-what-may-you-do">Part 4</a> says why a token carries project actions.
+          </p>
+
+          <h3>What is in the token, and what core checks</h3>
+          <p>
+            The token is an RS256 JWT signed with <code>/etc/core/private_key.pem</code>, unless
+            <code>TOKEN_PRIVATE_KEY_PATH</code> says otherwise. Core reads and parses that PEM again for every token it signs
+            and for every bearer-authenticated <code>/v2/</code> request (<code>src/pkg/token/options.go:42-103</code>)
+            <span class="src">from the code</span>, at a cost not measured here (<a href="../trust/#D65">D65</a>, class D, code unchanged). Figure 4
+            decodes the demo's anonymous token. It names <code>library/openldap</code>, a public repository on the demo,
+            because nothing was pushed there; Alice's token would name <code>library/hello</code>.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-token">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">Anatomy of a Harbor token: the demo's anonymous pull token, field by field</p>
+            </div>
+            <div class="figure-body">
+              <table style="font-size: 13px; min-width: 640px">
+                <thead><tr><th>Field</th><th>On the demo's token</th><th>What core does with it</th></tr></thead>
+                <tbody>
+                  <tr><td><code>alg</code></td><td>RS256</td><td>signs with its RSA key, re-reading the PEM each time (D65)</td></tr>
+                  <tr><td><code>kid</code></td><td><code>6BRD:JQFS:…</code>, 12 groups</td><td>a libtrust key ID, set "for compatibility with docker distribution's code"; the registry has not read tokens since v2.0.0, and core's own parser ignores it</td></tr>
+                  <tr><td><code>iss</code></td><td><code>harbor-token-issuer</code></td><td style="background: var(--red-soft)">never checked on the way back (D8)</td></tr>
+                  <tr><td><code>aud</code></td><td><code>harbor-registry</code>, a string</td><td>checked; a package <code>init</code> stops golang-jwt writing an array</td></tr>
+                  <tr><td><code>sub</code></td><td>absent</td><td>anonymous, so <code>GET /v2/</code> refuses it; Alice's token says <code>alice</code></td></tr>
+                  <tr><td><code>iat</code>, <code>nbf</code></td><td>equal</td><td><code>iat</code> must not predate the project (v2.15.0); no <code>iat</code>, refused (v2.15.2)</td></tr>
+                  <tr><td><code>exp</code></td><td><code>iat</code> + 1800 s</td><td><code>token_expiration</code>, 30 minutes by default, editable at runtime; checked with 60 s leeway</td></tr>
+                  <tr><td><code>jti</code></td><td>16 random characters, elided</td><td>not tracked</td></tr>
+                  <tr><td><code>access</code></td><td><code>repository</code>, <code>library/openldap</code>, <code>["pull"]</code></td><td style="background: var(--orange-soft)">substituted, not intersected (D59); read back by project name</td></tr>
+                  <tr><td>body</td><td><code>access_token: ""</code>, <code>expires_in: 1800</code></td><td><code>access_token</code> is always sent, empty: the shared model has no <code>omitempty</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Core checks the audience, signature, expiry and project age, never the issuer; the access list is the caller's
+              whole project grant, not the request. Header and claims of an anonymous token for
+              <code>library/openldap:pull</code>, measured here against the public demo instance (v2.15.4 portal,
+              core most likely v2.15.4, 30 Oct 2026); signature and <code>jti</code> withheld <span class="recon">measured here</span>. The right-hand
+              column is read from core's code (<code>authutils.go:113-157</code>, <code>pkg/token/token.go:63-78</code>,
+              <code>v2_token.go:44-118</code>, <code>claims/v2/claims.go:24-47</code>, <code>common/models/token.go:18-23</code>)
+              <span class="src">from the code</span>. Red: a check that never runs. Orange: the substitution of D59; this
+              anonymous token, which asked for pull and holds only pull, shows no over-grant.
+            </p>
+          </figure>
+
+          <p>
+            On every later <code>/v2/</code> request the <code>v2Token</code> generator verifies core's own token. It builds
+            its validator with <code>jwt.WithLeeway(common.JwtLeeway), jwt.WithAudience(svc_token.Registry)</code>
+            (<code>src/server/middleware/security/v2_token.go:65</code>), checks the signature with the public half of
+            core's key and the expiry with 60 seconds of leeway, and, since v2.15.0, refuses a token issued before the
+            project it is used against was created. The issuer is never checked. The only issuer check in the tree is
+            <code>src/pkg/token/claims/v2/claims.go:39-47</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>// Valid checks if the issuer is harbor
+func (c *Claims) Valid() error {
+	var v = jwt.NewValidator(jwt.WithLeeway(common.JwtLeeway), jwt.WithIssuer(Issuer))
+
+	if err := v.Validate(c.RegisteredClaims); err != nil {
+		return err
+	}
+	return nil
+}</code></pre>
+          <p>
+            golang-jwt v5 calls a claims type's <code>Validate()</code>, never <code>Valid()</code>, so this method is dead
+            code. Only core holds the signing key, so the impact is low (<a href="../trust/#D8">D8</a>, class A, low
+            impact). The resulting <code>v2token</code> context keys its access list by project name, the first path
+            segment, never by repository (<code>src/common/security/v2token/context.go:89-94</code>, <code>:106-128</code>).
+            Alice's token for <code>library/hello</code> works on every repository in <code>library</code>. Harbor's
+            permissions stop at the project, in the token and in <code>v2auth</code> alike
+            (<code>src/server/middleware/v2auth/auth.go:68-77</code>) <span class="src">from the code</span>;
+            <a href="../trust/#p4-what-may-you-do">Part 4</a> shows where that grain comes from.
+          </p>
+
+          <h2 id="p1-a-push"><span class="secnum">05</span>A push and a pull, request by request</h2>
+          <p>
+            Token in hand, every request of Alice's push crosses two layers of code in core. The first is the
+            global chain: core is still a beego application, and
+            <code>main</code> hands beego 16 middlewares that wrap every request, portal API calls, <code>/v2/</code> and
+            <code>/service/token</code> alike (<code>src/core/middlewares/middlewares.go:87-105</code>)
+            <span class="src">from the code</span>. <code>url</code> refuses a query string Go's parser rejects;
+            <code>regpath</code> refuses a <code>.</code> or <code>..</code> segment in a <code>/v2/</code> path, the fix
+            for <a href="https://github.com/goharbor/harbor/security/advisories/GHSA-qj39-pjf2-wmrc">GHSA-qj39-pjf2-wmrc</a>
+            (<code>a82c5528</code>); <code>security</code> fails closed when it cannot load the auth mode
+            (<code>bfd319a9</code>, <a href="https://github.com/goharbor/harbor/security/advisories/GHSA-3x7c-wf86-mjx6">GHSA-3x7c-wf86-mjx6</a>).
+            Both arrived in v2.15.3 and were
+            cherry-picked to v2.14.5 and v2.13.6 (<a href="../trust/#D99">D99</a>, class E, code unchanged). The pin's
+            <code>url</code> check still lets NUL bytes and invalid UTF-8 through: v2.16.0 rejects them
+            (<code>3195f04f</code>, <a href="https://github.com/goharbor/harbor/pull/22612">PR #22612</a>), v2.15.5 does not
+            (<a href="../trust/#D28">D28</a>, class B).
+          </p>
+          <p>
+            Two placements decide what a write means. <code>transaction</code> runs the rest of the request inside one
+            Postgres transaction and buffers the whole response, rolling back on any status outside 2xx and 3xx; reads and
+            the long blob uploads skip it <span class="src">from the code</span>. <code>notification</code> sits outside it:
+            queued events go out after the commit, or despite a failure if one was queued with <code>notify</code>, as quota
+            and audit events are (<code>src/server/middleware/notification/notification.go:32</code>). Against the public demo instance (v2.15.4 portal,
+            core most likely v2.15.4, 30 Oct 2026) the order shows: a path with a dot segment came back 400 with <code>regpath</code>'s own error message and no
+            <code>X-Request-Id</code>, because the request-ID middleware, sixth, never ran; a one-segment repository name, refused by
+            <code>artifactinfo</code>, twelfth, came back with one (<code>lab/results/request-path/demo_trace.py</code>)
+            <span class="recon">measured here</span>.
+          </p>
+          <p>
+            The second layer is the <code>/v2</code> route tree. All 13 OCI routes hang off one parent that carries
+            <code>v2auth</code>, which turns the method into pull, push or delete and asks the security context about it
+            on the project (<code>src/server/middleware/v2auth/access.go:65-113</code>). Each route then adds its own
+            middlewares. Figure 5 draws both layers for the manifest PUT.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-onion">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">The middleware onion: sixteen global layers, then v2auth, then seven route middlewares around putManifest</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 560" style="min-width: 700px" role="img" aria-label="Left: sixteen nested bars for core's global middlewares, outermost first: url, mergeslash, regpath, trace, metric, requestid, session, csrf, orm, notification, transaction, artifactinfo, security, log, the unauthorized fallback and readonly. Bars eleven to sixteen are shaded as inside the transaction. A callout notes that on the demo a regpath rejection carries no request ID while an artifactinfo rejection carries one. Right: the /v2 parent route with v2auth, then the manifest PUT route stack: metric operation ID, proxy-cache guard, immutability and quota before the registry sees the bytes; cosign, subject and blob after a 2xx; then putManifest, which ensures the repository, rewrites the tag to a digest, proxies the PUT and calls artifact.Ctl.Ensure.">
+                <defs>
+                  <marker id="fig-p1-onion-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">16 GLOBAL MIDDLEWARES, OUTERMOST FIRST</text>
+                <rect x="20" y="40" width="540" height="22" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="28" y="55" class="svg-num" style="font-size: 10.5px">1</text><text x="50" y="55" class="svg-step">url</text><text x="138" y="55" class="svg-sub">400 on a bad query string</text>
+                <rect x="28" y="66" width="524" height="22" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="36" y="81" class="svg-num" style="font-size: 10.5px">2</text><text x="58" y="81" class="svg-step">mergeslash</text><text x="146" y="81" class="svg-sub">collapses //</text>
+                <rect x="36" y="92" width="508" height="22" rx="3" fill="#ffffff" stroke="#252525" stroke-width="1.4"/>
+                <text x="44" y="107" class="svg-num" style="font-size: 10.5px">3</text><text x="66" y="107" class="svg-step">regpath</text><text x="154" y="107" class="svg-sub">400 on . and .. (v2.15.3)</text>
+                <text x="532" y="107" class="svg-sub" text-anchor="end" style="fill: #252525">DEMO</text>
+                <rect x="44" y="118" width="492" height="22" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="52" y="133" class="svg-num" style="font-size: 10.5px">4</text><text x="74" y="133" class="svg-step">trace</text><text x="162" y="133" class="svg-sub">no-op unless enabled</text>
+                <rect x="52" y="144" width="476" height="22" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="60" y="159" class="svg-num" style="font-size: 10.5px">5</text><text x="82" y="159" class="svg-step">metric</text><text x="170" y="159" class="svg-sub">counts even refused calls</text>
+                <rect x="60" y="170" width="460" height="22" rx="3" fill="#ffffff" stroke="#252525" stroke-width="1.4"/>
+                <text x="68" y="185" class="svg-num" style="font-size: 10.5px">6</text><text x="90" y="185" class="svg-step">requestid</text><text x="178" y="185" class="svg-sub">mints X-Request-Id</text>
+                <text x="508" y="185" class="svg-sub" text-anchor="end" style="fill: #252525">DEMO</text>
+                <rect x="68" y="196" width="444" height="22" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="76" y="211" class="svg-num" style="font-size: 10.5px">7</text><text x="98" y="211" class="svg-step">session</text><text x="186" y="211" class="svg-sub">no-renewal header</text>
+                <rect x="76" y="222" width="428" height="22" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="84" y="237" class="svg-num" style="font-size: 10.5px">8</text><text x="106" y="237" class="svg-step">csrf</text><text x="194" y="237" class="svg-sub">skipped with no cookie</text>
+                <rect x="84" y="248" width="412" height="22" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="92" y="263" class="svg-num" style="font-size: 10.5px">9</text><text x="114" y="263" class="svg-step">orm</text><text x="202" y="263" class="svg-sub">Postgres handle</text>
+                <rect x="92" y="274" width="396" height="22" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="100" y="289" class="svg-num" style="font-size: 10.5px">10</text><text x="122" y="289" class="svg-step">notification</text><text x="210" y="289" class="svg-sub">publishes on success or if notify set</text>
+                <rect x="100" y="300" width="380" height="22" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="108" y="315" class="svg-num" style="font-size: 10.5px">11</text><text x="130" y="315" class="svg-step">transaction</text><text x="218" y="315" class="svg-sub">one tx, reply buffered</text>
+                <rect x="108" y="326" width="364" height="22" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="116" y="341" class="svg-num" style="font-size: 10.5px">12</text><text x="138" y="341" class="svg-step">artifactinfo</text><text x="226" y="341" class="svg-sub">repo, tag, digest</text>
+                <rect x="116" y="352" width="348" height="22" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="124" y="367" class="svg-num" style="font-size: 10.5px">13</text><text x="146" y="367" class="svg-step">security</text><text x="234" y="367" class="svg-sub">first match of 9 generators</text>
+                <rect x="124" y="378" width="332" height="22" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="132" y="393" class="svg-num" style="font-size: 10.5px">14</text><text x="154" y="393" class="svg-step">log</text><text x="242" y="393" class="svg-sub">audit pre-check</text>
+                <rect x="132" y="404" width="316" height="22" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="140" y="419" class="svg-num" style="font-size: 10.5px">15</text><text x="162" y="419" class="svg-step">unauthorized</text><text x="250" y="419" class="svg-sub">anonymous fallback</text>
+                <rect x="140" y="430" width="300" height="22" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="148" y="445" class="svg-num" style="font-size: 10.5px">16</text><text x="170" y="445" class="svg-step">readonly</text><text x="258" y="445" class="svg-sub">403 on writes</text>
+                <text x="20" y="474" class="svg-note">Purple: inside the transaction. GET, HEAD, OPTIONS, blob PATCH and final PUT,</text>
+                <text x="20" y="490" class="svg-note">and POST /service/token skip it. DEMO, dark outline: regpath runs before requestid.</text>
+                <rect x="20" y="502" width="540" height="48" rx="4" fill="#ffffff" stroke="#252525" stroke-width="1.4"/>
+                <text x="32" y="520" class="svg-sub">demo: a regpath (3) refusal has no X-Request-Id;</text>
+                <text x="32" y="536" class="svg-sub">an artifactinfo (12) refusal has one</text>
+
+                <path d="M440,441 L580,441 L580,70 L598,70" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-onion-ctl)"/>
+                <text x="600" y="26" class="svg-lane">THEN THE /v2 TREE, FOR PUT …/manifests/:ref</text>
+                <rect x="600" y="40" width="460" height="60" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="614" y="64" class="svg-step">/v2 parent route: v2auth</text>
+                <text x="614" y="84" class="svg-sub">method → pull | push | delete, checked on the project</text>
+                <line x1="830" y1="100" x2="830" y2="118" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-onion-ctl)"/>
+                <rect x="640" y="120" width="420" height="30" rx="3" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="652" y="140" class="svg-sub">metric op ID: v2_manifest</text>
+                <rect x="640" y="156" width="420" height="30" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="652" y="176" class="svg-sub">repoproxy: 403 into a proxy-cache project</text>
+                <text x="1048" y="176" class="svg-num" style="font-size: 10.5px" text-anchor="end">BEFORE</text>
+                <rect x="640" y="192" width="420" height="30" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="652" y="212" class="svg-sub">immutable: 412 if the tag is immutable</text>
+                <text x="1048" y="212" class="svg-num" style="font-size: 10.5px" text-anchor="end">BEFORE</text>
+                <rect x="640" y="228" width="420" height="30" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="652" y="248" class="svg-sub">quota: reserve the push's size</text>
+                <text x="1048" y="248" class="svg-num" style="font-size: 10.5px" text-anchor="end">BEFORE</text>
+                <rect x="640" y="264" width="420" height="30" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="652" y="284" class="svg-sub">cosign: link a signature</text>
+                <text x="1048" y="284" class="svg-num" style="font-size: 10.5px" text-anchor="end">AFTER</text>
+                <rect x="640" y="300" width="420" height="30" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="652" y="320" class="svg-sub">subject: link an OCI subject</text>
+                <text x="1048" y="320" class="svg-num" style="font-size: 10.5px" text-anchor="end">AFTER</text>
+                <rect x="640" y="336" width="420" height="30" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="652" y="356" class="svg-sub">blob: blob, project_blob, artifact_blob rows</text>
+                <text x="1048" y="356" class="svg-num" style="font-size: 10.5px" text-anchor="end">AFTER</text>
+                <line x1="830" y1="366" x2="830" y2="382" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-onion-ctl)"/>
+                <rect x="600" y="384" width="460" height="110" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.6"/>
+                <text x="614" y="406" class="svg-step">putManifest</text>
+                <text x="614" y="427" class="svg-sub">1  ensure the repository row</text>
+                <text x="614" y="445" class="svg-sub">2  tag → digest, body capped at 4 MiB</text>
+                <text x="614" y="463" class="svg-sub">3  PUT by digest → registry; reply buffered</text>
+                <text x="614" y="481" class="svg-sub">4  artifact.Ctl.Ensure: rows (Part 2)</text>
+                <text x="600" y="520" class="svg-note">Orange acts before the registry sees a byte, green after a 2xx. The reply reaches</text>
+                <text x="600" y="536" class="svg-note">Docker only after Ensure succeeds and the transaction commits.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              A request meets the sixteen global layers outermost first and returns from the layer that
+              refuses it; a <code>/v2</code> request then meets <code>v2auth</code> and its route's own list. Read from <code>middlewares.go:87-105</code> and
+              <code>route.go:34-84</code> <span class="src">from the code</span>; the demo note is
+              <span class="recon">measured here</span> against the public demo instance (v2.15.4 portal, core most likely
+              v2.15.4, 30 Oct 2026).
+            </p>
+          </figure>
+
+          <h3>Seven routes end in core, six are proxied</h3>
+          <p>
+            Of the 13 routes, 7 end in a core handler and 6 in the reverse proxy of <a href="#p1-no-road">§03</a>
+            (<code>lab/results/request-path/v2_route_table.py</code> over <code>src/server/registry/route.go</code>)
+            <span class="recon">measured here</span>. The catalogue, tag lists, referrers and manifest DELETE are answered
+            from Postgres alone. Manifest GET, HEAD and PUT go to the registry by digest, never by tag.
+            Figure 6 lists them.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-route-split">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">The 13 /v2 routes: what ends in core, what is proxied, and what each consults</p>
+            </div>
+            <div class="figure-body">
+              <table style="font-size: 13px; min-width: 640px">
+                <thead><tr><th>Method</th><th>Path under /v2</th><th>Ends in</th><th style="white-space: normal">Route middlewares besides metric op&nbsp;ID</th><th>Consults</th></tr></thead>
+                <tbody>
+                  <tr><td>GET</td><td><code>/_catalog</code></td><td>core</td><td>—</td><td>Postgres</td></tr>
+                  <tr><td>GET</td><td><code>/*/tags/list</code></td><td>core</td><td>proxy-cache tags</td><td>Postgres</td></tr>
+                  <tr><td>GET, HEAD</td><td><code>/*/manifests/:ref</code></td><td>core, then registry by digest</td><td>proxy cache, content trust, vulnerability</td><td>Postgres, Redis cache, registry</td></tr>
+                  <tr><td>PUT</td><td><code>/*/manifests/:ref</code></td><td>core, then registry by digest</td><td>six hooks (Figure 5)</td><td>Postgres, registry</td></tr>
+                  <tr><td>DELETE</td><td><code>/*/manifests/:ref</code></td><td>core; needs a digest</td><td>quota refresh</td><td>Postgres; bytes left for GC</td></tr>
+                  <tr><td>GET</td><td><code>/*/referrers/:ref</code></td><td>core</td><td>—</td><td>Postgres accessory rows</td></tr>
+                  <tr><td>HEAD</td><td><code>/*/blobs/:digest</code></td><td>proxy</td><td>blob gate</td><td>Postgres, then registry</td></tr>
+                  <tr><td>GET</td><td><code>/*/blobs/:digest</code></td><td>proxy</td><td>proxy-cache blob</td><td>registry; 307 on S3</td></tr>
+                  <tr><td>POST</td><td><code>/*/blobs/uploads</code></td><td>proxy</td><td>proxy-cache guard, quota, blob</td><td>Postgres, registry</td></tr>
+                  <tr><td>PATCH</td><td><code>/*/blobs/uploads/:id</code></td><td>proxy</td><td>blob</td><td>registry; size into Redis</td></tr>
+                  <tr><td>PUT</td><td><code>/*/blobs/uploads/:id</code></td><td>proxy</td><td>quota, blob</td><td>Postgres, registry</td></tr>
+                  <tr><td style="background: var(--red-soft)">any</td><td style="background: var(--red-soft)"><code>/*</code></td><td style="background: var(--red-soft)">proxy</td><td style="background: var(--red-soft)">—</td><td style="background: var(--red-soft)">registry: ping, upload status and cancel, blob DELETE</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Tags and the catalogue never reach the registry; it sees manifests only by digest, plus blob traffic and an
+              unnamed catch-all (red). GET and HEAD on a manifest are two routes, so twelve rows make thirteen. Read from
+              <code>route.go:34-128</code> <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <h3>A layer, then the manifest</h3>
+          <p>
+            For each layer Docker first sends <code>HEAD …/blobs/&lt;digest&gt;</code>, and core's blob gate, finding no
+            <code>blob</code> row for a new layer, answers 404 itself
+            (<code>src/server/middleware/blob/head_blob.go:44-79</code>). <code>POST …/blobs/uploads/</code> runs in the
+            request's transaction, past a zero-byte quota request, a cheap test of whether the project is full. The
+            <code>PATCH</code> chunks stream outside it while core notes each accepted size in Redis; after the closing
+            <code>PUT ?digest=</code>, core writes the <code>blob</code> row in a small transaction of its own.
+            <a href="../artifacts/#p2-bytes-on-disk">Part 2</a> follows the bytes and the sizes.
+          </p>
+          <p>
+            The manifest is where Harbor takes over. <code>PUT /v2/library/hello/manifests/1.0</code> runs in one
+            transaction through seven route middlewares, <code>src/server/registry/route.go:74-84</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>	root.NewRoute().
+		Method(http.MethodPut).
+		Path("/*/manifests/:reference").
+		Middleware(metric.InjectOpIDMiddleware(metric.ManifestOperationID)).
+		Middleware(repoproxy.DisableBlobAndManifestUploadMiddleware()).
+		Middleware(immutable.Middleware()).
+		Middleware(quota.PutManifestMiddleware()).
+		Middleware(cosign.SignatureMiddleware()).
+		Middleware(subject.Middleware()).
+		Middleware(blob.PutManifestMiddleware()).
+		HandlerFunc(putManifest)</code></pre>
+          <p>
+            The first names the operation for metrics; the next three can refuse the push before the registry sees a
+            byte, and the last three record what a 2xx made (Figure 5). In between, <code>putManifest</code> ensures the repository row, so a manifest, not a blob, is what creates a
+            repository, and then rewrites the tag. <code>src/server/registry/manifest.go:189-207</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>	// If reference is a tag (not a digest), replace it with the computed digest
+	// before proxying to the backend. This prevents tags from being stored in the
+	// backend registry storage, while Harbor maintains the tag-to-digest mapping in the database.
+	if _, err := digest.Parse(reference); err != nil {
+		// reference is a tag, not a digest; bound the buffered body so an
+		// over-limit manifest is rejected with 413 instead of buffered whole
+		data, err := lib.ReadRequestBody(req, common.MaxManifestBodySize)
+		if err != nil {
+			lib_http.SendError(w, err)
+			return
+		}
+
+		dgst := digest.FromBytes(data)
+		req = req.Clone(req.Context())
+		req.URL.Path = strings.TrimSuffix(req.URL.Path, reference) + dgst.String()
+		req.URL.RawPath = req.URL.EscapedPath()
+		req.Body = io.NopCloser(bytes.NewReader(data))
+		req.ContentLength = int64(len(data))
+	}</code></pre>
+          <p>
+            A tag never reaches registry storage. Core buffers at most 4 MiB of the body, answering 413 beyond it, and
+            forwards the PUT by its digest, so registry-side tools see only untagged manifests and Harbor's
+            database is the only tag store <span class="src">from the code</span>. That changed in v2.15.0 (<code>95003aa41</code>); the cap came in v2.15.3
+            (<a href="../trust/#D98">D98</a>, class E, code unchanged). After the registry's 201, core takes the digest from
+            <code>Docker-Content-Digest</code> and calls <code>artifact.Ctl.Ensure</code> with the tag, inside the same
+            transaction, before it flushes the buffered reply to Docker. That call is where
+            <a href="../artifacts/#p2-rows">Part 2</a> picks up. If a later hook fails, every row rolls back while the bytes
+            stay stored. After the commit, <code>notification</code> publishes <code>PUSH_ARTIFACT</code>, which
+            <a href="#p1-running-it">§07</a> follows. Figure 7 lays out the whole exchange.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-push-in-time">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">The push of library/hello:1.0 traced through the code, then a public pull as the demo answered it</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 1066" style="min-width: 700px" role="img" aria-label="Sequence diagram with lanes client, nginx, core, registry, Postgres, Redis and S3. Push, reconstructed: GET /v2/ gets a 401 bearer challenge; the token request returns a JWT with push and pull. Per layer: HEAD blob answered 404 by core from the blob table; POST upload in a transaction, 202 with a Location; PATCH chunks with no transaction, core storing the accepted size in Redis; PUT with the digest, quota and blob gate in Postgres, 201, then core's own transaction for the blob rows. Manifest: one transaction, tag rewritten to the digest, registry stores by digest and answers 201, artifact.Ctl.Ensure writes rows, the reply is flushed, the transaction commits and PUSH_ARTIFACT is published. Pull, sent by the research script to the public demo: HEAD challenged with a scope, an anonymous pull token, HEAD resolved to the digest in Postgres and proxied to the registry by digest, 200 with the digest, GET by digest answered 304 by core, blob HEAD answered 307 to a presigned S3 URL; the script stopped there, and a client would fetch the bytes from S3 directly, past nginx and core. A dot on a lifeline marks a hop that forwards the request.">
+                <style>.pt-halo{paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}</style>
+                <defs>
+                  <marker id="fig-p1-push-in-time-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-push-in-time-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p1-push-in-time-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="70" y="28" class="svg-lane" text-anchor="middle">CLIENT</text>
+                <text x="200" y="28" class="svg-lane" text-anchor="middle">NGINX</text>
+                <text x="360" y="28" class="svg-lane" text-anchor="middle">CORE</text>
+                <text x="560" y="28" class="svg-lane" text-anchor="middle">REGISTRY</text>
+                <text x="730" y="28" class="svg-lane" text-anchor="middle">POSTGRES</text>
+                <text x="880" y="28" class="svg-lane" text-anchor="middle">REDIS</text>
+                <text x="1010" y="28" class="svg-lane" text-anchor="middle">S3 (DEMO)</text>
+                <line x1="70" y1="38" x2="70" y2="1054" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="200" y1="38" x2="200" y2="1054" stroke="#b8b8b1" stroke-width="1.2" stroke-dasharray="3 3"/>
+                <line x1="360" y1="38" x2="360" y2="1054" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="560" y1="38" x2="560" y2="1054" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="730" y1="38" x2="730" y2="1054" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="880" y1="38" x2="880" y2="1054" stroke="#b8b8b1" stroke-width="1.2"/>
+                <line x1="1010" y1="38" x2="1010" y2="1054" stroke="#b8b8b1" stroke-width="1.2"/>
+
+                <text x="20" y="60" class="svg-lane pt-halo">PUSH, TRACED THROUGH THE PINNED CODE</text>
+                <text x="80" y="82" class="svg-sub pt-halo">GET /v2/</text>
+                <line x1="72" y1="88" x2="356" y2="88" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="88" r="3.5" fill="#252525"/>
+                <line x1="358" y1="100" x2="74" y2="100" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="114" class="svg-sub pt-halo">401 · Bearer realm=…/service/token</text>
+
+                <text x="80" y="140" class="svg-sub pt-halo">GET /service/token  scope …hello:pull,push</text>
+                <line x1="72" y1="146" x2="356" y2="146" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="146" r="3.5" fill="#252525"/>
+                <line x1="362" y1="152" x2="726" y2="152" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="580" y="146" class="svg-sub pt-halo">project, Alice's role</text>
+                <line x1="358" y1="160" x2="74" y2="160" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="174" class="svg-sub pt-halo">200 · JWT, access [push, pull]</text>
+
+                <text x="20" y="202" class="svg-lane pt-halo">EACH LAYER (TWO HERE)</text>
+                <text x="80" y="222" class="svg-sub pt-halo">HEAD …/blobs/&lt;digest&gt;</text>
+                <line x1="72" y1="228" x2="356" y2="228" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="228" r="3.5" fill="#252525"/>
+                <line x1="362" y1="234" x2="726" y2="234" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="580" y="228" class="svg-sub pt-halo">blob row? none</text>
+                <line x1="358" y1="242" x2="74" y2="242" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="256" class="svg-sub pt-halo">404 from core; registry not asked</text>
+
+                <text x="80" y="282" class="svg-sub pt-halo">POST …/blobs/uploads/ (in a tx)</text>
+                <line x1="72" y1="288" x2="556" y2="288" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="288" r="3.5" fill="#252525"/>
+                <circle cx="360" cy="288" r="3.5" fill="#252525"/>
+                <line x1="558" y1="300" x2="74" y2="300" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="314" class="svg-sub pt-halo">202 · Location carries _state, the signed upload state</text>
+
+                <text x="80" y="340" class="svg-sub pt-halo">PATCH × n (no tx)</text>
+                <line x1="72" y1="346" x2="556" y2="346" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="346" r="3.5" fill="#252525"/>
+                <circle cx="360" cy="346" r="3.5" fill="#252525"/>
+                <line x1="558" y1="358" x2="74" y2="358" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="372" class="svg-sub pt-halo">202 · Range</text>
+                <path d="M362,364 L876,364" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-push-in-time-state)"/>
+                <text x="580" y="380" class="svg-sub pt-halo">upload:&lt;session&gt;:size, 24 h</text>
+
+                <text x="80" y="404" class="svg-sub pt-halo">PUT ?digest= (no request tx)</text>
+                <line x1="72" y1="410" x2="356" y2="410" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="410" r="3.5" fill="#252525"/>
+                <line x1="362" y1="416" x2="726" y2="416" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="580" y="410" class="svg-sub pt-halo">blob gate; quota reserves the size</text>
+                <line x1="362" y1="428" x2="556" y2="428" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <line x1="558" y1="440" x2="364" y2="440" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="452" y="452" class="svg-sub pt-halo">201</text>
+                <line x1="362" y1="458" x2="726" y2="458" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="580" y="472" class="svg-sub pt-halo">own tx: blob, project_blob</text>
+                <line x1="358" y1="466" x2="74" y2="466" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="480" class="svg-sub pt-halo">201</text>
+
+                <text x="20" y="508" class="svg-lane pt-halo">THE MANIFEST</text>
+                <rect x="346" y="520" width="28" height="104" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="80" y="528" class="svg-sub pt-halo">PUT …/manifests/1.0</text>
+                <line x1="72" y1="534" x2="344" y2="534" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="534" r="3.5" fill="#252525"/>
+                <text x="384" y="548" class="svg-sub pt-halo">hooks; tag → digest</text>
+                <line x1="376" y1="560" x2="556" y2="560" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <text x="384" y="574" class="svg-sub pt-halo">PUT …/sha256:efc61fff…</text>
+                <line x1="558" y1="584" x2="378" y2="584" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="452" y="598" class="svg-sub pt-halo">201</text>
+                <line x1="376" y1="604" x2="726" y2="604" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="580" y="598" class="svg-sub pt-halo">artifact.Ctl.Ensure</text>
+                <line x1="344" y1="616" x2="74" y2="616" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="630" class="svg-sub pt-halo">201, flushed at commit</text>
+                <text x="384" y="640" class="svg-note pt-halo">purple bar: one transaction</text>
+                <path d="M362,652 L476,652" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-push-in-time-state)"/>
+                <text x="484" y="656" class="svg-sub pt-halo">PUSH_ARTIFACT, published after the commit</text>
+
+                <text x="20" y="690" class="svg-lane pt-halo">PULL, SENT BY THE RESEARCH SCRIPT TO THE PUBLIC DEMO: LIBRARY/OPENLDAP:1.5.0, 30 OCT 2026</text>
+                <text x="80" y="712" class="svg-sub pt-halo">HEAD …/manifests/1.5.0</text>
+                <line x1="72" y1="718" x2="356" y2="718" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="718" r="3.5" fill="#252525"/>
+                <line x1="358" y1="730" x2="74" y2="730" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="744" class="svg-sub pt-halo">401 · scope …openldap:pull</text>
+                <text x="80" y="768" class="svg-sub pt-halo">GET /service/token</text>
+                <line x1="72" y1="774" x2="356" y2="774" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="774" r="3.5" fill="#252525"/>
+                <line x1="358" y1="786" x2="74" y2="786" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="800" class="svg-sub pt-halo">200 · anonymous, ["pull"], 1800 s</text>
+                <text x="80" y="824" class="svg-sub pt-halo">HEAD …/manifests/1.5.0</text>
+                <line x1="72" y1="830" x2="356" y2="830" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="830" r="3.5" fill="#252525"/>
+                <line x1="362" y1="836" x2="726" y2="836" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="580" y="830" class="svg-sub pt-halo">tag → digest</text>
+                <line x1="362" y1="848" x2="556" y2="848" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <line x1="558" y1="860" x2="74" y2="860" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="874" class="svg-sub pt-halo">200 · Docker-Content-Digest</text>
+                <text x="80" y="898" class="svg-sub pt-halo">GET by digest, If-None-Match</text>
+                <line x1="72" y1="904" x2="356" y2="904" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="904" r="3.5" fill="#252525"/>
+                <line x1="358" y1="916" x2="74" y2="916" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="930" class="svg-sub pt-halo">304 from core</text>
+                <text x="80" y="954" class="svg-sub pt-halo">HEAD …/blobs/sha256:2da3…</text>
+                <line x1="72" y1="960" x2="556" y2="960" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <circle cx="200" cy="960" r="3.5" fill="#252525"/>
+                <circle cx="360" cy="960" r="3.5" fill="#252525"/>
+                <line x1="558" y1="972" x2="74" y2="972" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="80" y="986" class="svg-sub pt-halo">307 · Location: S3, presigned, 1200 s</text>
+                <text x="80" y="1006" class="svg-sub pt-halo">GET the presigned URL: a client's next step; the script stopped at the 307</text>
+                <path d="M72,1018 L192,1018 A8,8 0 0,1 208,1018 L352,1018 A8,8 0 0,1 368,1018 L552,1018 A8,8 0 0,1 568,1018 L722,1018 A8,8 0 0,1 738,1018 L872,1018 A8,8 0 0,1 888,1018 L1006,1018" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-push-in-time-ctl)"/>
+                <path d="M1008,1032 L888,1032 A8,8 0 0,0 872,1032 L738,1032 A8,8 0 0,0 722,1032 L568,1032 A8,8 0 0,0 552,1032 L368,1032 A8,8 0 0,0 352,1032 L208,1032 A8,8 0 0,0 192,1032 L74,1032" fill="none" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-push-in-time-data)"/>
+                <text x="580" y="1046" class="svg-sub pt-halo">layer bytes, straight from S3: no hop at nginx or core</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Every push request crosses nginx and core; only the S3 redirect lets pull bytes bypass both. The push half is
+              traced through the pinned code with the synthetic image; nothing was pushed
+              <span class="recon">reconstruction</span>. The pull half was sent by the research script
+              against the public demo instance (v2.15.4 portal, core most likely v2.15.4, 30 Oct 2026) <span class="recon">measured here</span>; the
+              S3 fetch and the hops behind core are reconstructed. Thick black: requests; thin blue: data, replies leftward and core's Postgres
+              queries rightward; dashed purple: state; a dot: a hop that forwards.
+            </p>
+          </figure>
+
+          <h3>The pull, and the route nobody wrote</h3>
+          <p>
+            The anonymous teammate's <code>HEAD</code> on the tag is challenged, the token carries
+            <code>["pull"]</code>, core resolves the tag to a digest in Postgres, and a <code>GET</code> by digest with a
+            matching <code>If-None-Match</code> gets a 304 from core without touching the registry. Manifest GET and HEAD
+            also pass content trust and the vulnerability gate, which <a href="../trust/#p4-policies">Part&nbsp;4</a> covers.
+            Layers go to the registry, and on S3 storage it answers 307 with a presigned URL valid for 1,200 seconds, so the
+            bytes bypass core and nginx; the filesystem driver streams every byte back through both. Against the public demo
+            instance (v2.15.4 portal, core most likely v2.15.4, 30 Oct 2026), the research script's HEAD on the config blob of
+            <code>library/openldap:1.5.0</code>, nine layers behind a 2,201-byte manifest, got that 307, to S3 in
+            <code>eu-central-1</code>; the script did not follow it <span class="recon">measured here</span>.
+          </p>
+          <p>
+            Anything no route names falls into the catch-all and is proxied verbatim, with core's credential: the
+            <code>GET /v2/</code> ping after auth, an upload's status and cancellation, and <code>DELETE</code> on a blob.
+            No route registers a blob delete, so <code>v2auth</code> asks only for the project's delete action, and the
+            registry unlinks the layer from that repository in storage while Harbor's blob and artifact rows stay as they
+            were (<code>route.go:127-128</code>, <code>distribution-harbor/registry/handlers/blob.go:35-42</code>). Harbor
+            still lists the artifact; what a pull of that layer returns was not traced. Reasoned
+            from the code, not run <span class="recon">reconstruction</span>; the precondition is a token with delete on the project, which maintainers and project
+            admins hold and a project robot can be granted (<code>src/common/rbac/const.go:251</code>)
+            (<a href="../trust/#D58">D58</a>, class D).
+          </p>
+
+          <h2 id="p1-state"><span class="secnum">06</span>Where the state lives, and what N replicas share</h2>
+          <p>
+            One Valkey server holds four logical databases with different owners: core 0, the registry 1, jobservice 2 and the Trivy adapter 5, with 1 and 2 swapped in the Helm
+            chart (<a href="#p1-one-file-in">§02</a>; <code>make/photon/prepare/utils/configs.py:459-486</code>,
+            <code>harbor-helm/values.yaml:1176-1185</code>) <span class="src">from the code</span>. Core's sessions, its
+            business cache (prefix <code>cache:</code>) and the optional cache layer all default to database 0. Postgres
+            holds 48 tables, counted by parsing the migration files, not read from a running database
+            (<code>lab/results/gap-state-replicas/live_tables_recount.py</code>) <span class="recon">measured here</span>;
+            a live database would hold 49, because golang-migrate adds <code>schema_migrations</code>
+            <span class="recon">reconstruction</span>. Figure 8 is the map.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-state-map">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">The state map: four Redis databases, 48 tables, and what each process shares with its replicas</p>
+            </div>
+            <div class="figure-body">
+              <table style="font-size: 13px; min-width: 640px">
+                <thead><tr><th>Compose</th><th>Helm</th><th>Keys</th><th>Written → read</th><th>TTL</th></tr></thead>
+                <tbody>
+                  <tr><td>0</td><td>0</td><td><code>&lt;sid&gt;</code>, 32 hex, no prefix</td><td>core → core</td><td style="background: var(--red-soft)">60 min; none with the no-renewal header</td></tr>
+                  <tr><td>0</td><td>0</td><td><code>cache:cfgs</code></td><td>core → every core</td><td>1 min</td></tr>
+                  <tr><td>0</td><td>0</td><td><code>cache:execution:…</code> status markers</td><td>core hook → every core, 30 s</td><td>none; deleted on refresh</td></tr>
+                  <tr><td>0</td><td>0</td><td><code>cache:quota:…</code>, Redis provider only</td><td>core → every core's flusher</td><td>5 min</td></tr>
+                  <tr><td>0</td><td>0</td><td><code>cache:artifact:…</code> and kin, cache layer only</td><td>core, jobservice</td><td>24 h</td></tr>
+                  <tr><td style="background: var(--orange-soft)">1</td><td style="background: var(--orange-soft)">2</td><td>blob descriptors (<code>blobs::…</code>)</td><td>registry → registry, GC</td><td>none</td></tr>
+                  <tr><td style="background: var(--orange-soft)">1</td><td style="background: var(--orange-soft)">2</td><td><code>upload:&lt;session&gt;:size</code></td><td>core PATCH → core PUT</td><td>24 h</td></tr>
+                  <tr><td style="background: var(--orange-soft)">2</td><td style="background: var(--orange-soft)">1</td><td>jobservice's namespace: queues, job stats</td><td>jobservice, core → jobservice, exporter</td><td>per family</td></tr>
+                  <tr><td>5</td><td>5</td><td>scan jobs, a Pub/Sub channel, locks</td><td>Trivy adapter</td><td>1 h; none; 5 min</td></tr>
+                </tbody>
+              </table>
+              <svg viewBox="0 0 960 118" role="img" aria-label="Strip of the 48 Postgres tables by the release that created them: initial 13, 1.7 and 1.8 3, 1.9 10, 1.10 3, 2.0 5, 2.1 5, 2.2 4, 2.5 to 2.13 5. Of the Go models for these tables, core links 45, jobservice 41, the exporter 27, registryctl 3 and the standalone migrator 4, an upper bound on what each binary can touch." style="margin-top: 18px; min-width: 640px">
+                <text x="0" y="14" class="svg-lane">POSTGRES: 48 TABLES FROM THE MIGRATION FILES, BY THE RELEASE THAT CREATED THEM</text>
+                <rect x="0" y="26" width="254" height="44" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="10" y="44" class="svg-step">initial</text><text x="10" y="62" class="svg-sub">13 tables</text>
+                <rect x="257" y="26" width="58" height="44" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="265" y="44" class="svg-step">1.7–1.8</text><text x="265" y="62" class="svg-sub">3</text>
+                <rect x="318" y="26" width="196" height="44" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="328" y="44" class="svg-step">1.9: artifacts, blobs, quota</text><text x="328" y="62" class="svg-sub">10 tables</text>
+                <rect x="517" y="26" width="58" height="44" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="525" y="44" class="svg-step">1.10</text><text x="525" y="62" class="svg-sub">3</text>
+                <rect x="578" y="26" width="97" height="44" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="586" y="44" class="svg-step">2.0: tags</text><text x="586" y="62" class="svg-sub">5</text>
+                <rect x="678" y="26" width="97" height="44" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="686" y="44" class="svg-step">2.1: tasks</text><text x="686" y="62" class="svg-sub">5</text>
+                <rect x="778" y="26" width="78" height="44" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="786" y="44" class="svg-step">2.2</text><text x="786" y="62" class="svg-sub">4</text>
+                <rect x="859" y="26" width="97" height="44" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text x="867" y="44" class="svg-step">2.5–2.13</text><text x="867" y="62" class="svg-sub">5</text>
+                <text x="0" y="90" class="svg-sub">Go models each binary links, an upper bound on the tables it can touch: core 45 · jobservice 41 · exporter 27 · registryctl 3 · migrator 4</text>
+                <text x="0" y="108" class="svg-sub">no table has a TTL; a live database adds schema_migrations (49)</text>
+              </svg>
+              <table style="font-size: 13px; margin-top: 18px; min-width: 640px">
+                <thead><tr><th>Process</th><th style="white-space: normal">Shared through Postgres and&nbsp;Redis</th><th style="white-space: normal">Done again by every&nbsp;replica</th><th>Differs per replica</th></tr></thead>
+                <tbody>
+                  <tr><td>core</td><td>sessions, config snapshot, quota reservations, upload sizes</td><td>30 s status refresh; migration at boot; Trivy registration</td><td style="background: var(--red-soft)">lockout table, OIDC and scanner caches, config store and read-only flag</td></tr>
+                  <tr><td>jobservice</td><td>its Redis namespace</td><td>hourly reaper pass</td><td>retries of a failed status hook, lost if that replica dies</td></tr>
+                  <tr><td>registry</td><td>storage, which must be shared; upload state</td><td>upload purger</td><td>—</td></tr>
+                  <tr><td>Trivy adapter</td><td>job store, Pub/Sub</td><td style="background: var(--red-soft)">a lock taken at dequeue and never released: double scans possible</td><td>—</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Postgres and four Redis databases are shared; the lockout table, the OIDC and scanner caches and the
+              configuration store, read-only flag included, live in each core. Orange: the databases compose and
+              Helm number differently. Red: where keys or replicas misbehave. Tables from
+              <code>live_tables_recount.py</code> and <code>tables.py</code> <span class="recon">measured here</span>; keys
+              (checked by <code>redis_keys.py</code>) and the replica grid are read from the code
+              <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h3>A session for every request</h3>
+          <p>
+            Core turns beego sessions on for every route. A request without a <code>sid</code>
+            cookie gets a fresh 32-hex session ID, and after the response Harbor's provider writes it with a plain
+            <code>SET … EX</code> of the session timeout, 60 minutes, whether or not anything was stored
+            (<code>src/core/session/session.go:116</code>) <span class="src">from the code</span>. Registry clients rarely
+            return cookies, so pulls, pushes and token requests each add an unprefixed key to database 0. At 100 requests a
+            second that is about 360,000 live keys: the keyspace scales with request rate, not users
+            <span class="recon">reconstruction</span> (<a href="../trust/#D86">D86</a>, class D). Against the public demo
+            instance (v2.15.4 portal, core most likely v2.15.4, 30 Oct 2026), a cookieless <code>/v2/</code>, a manifest HEAD and eight token
+            responses each set a new <code>sid=…</code> <span class="recon">measured here</span>.
+          </p>
+          <p>
+            Since v2.15.1 the portal marks its background polling with a no-renewal header, and the release then keeps the
+            key's TTL instead of renewing it.
+            <code>src/core/session/session.go:101-107</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	// When skipSessionRenewal is true, save the session data but preserve
+	// the existing TTL in Redis (KeepTTL). This prevents background polling
+	// requests from keeping the session alive indefinitely.
+	exp := time.Duration(systemSessionTimeout(ctx, rs.maxlifetime))
+	if lib.GetSkipSessionRenewal(ctx) {
+		exp = goredis.KeepTTL
+	}</code></pre>
+          <p>
+            The write that follows is a plain <code>Set</code> (<code>:116</code>), and nothing checks first that the key
+            exists. A global middleware reads the header for every request
+            (<code>src/server/middleware/session/session.go:43-45</code>), and a cookieless request has no key yet, so the
+            release creates one in database 0 that never expires. The precondition is none: any anonymous client can cause
+            it, and the portal does after its session expires. Reconstructed from <code>SET</code> semantics, not run
+            <span class="recon">reconstruction</span> (<a href="../trust/#D22">D22</a>, class A). Both
+            branches then log <code>err</code>, the earlier encoding error, instead of <code>cmd.Err()</code>, so a failed
+            write reads <code>release session error: &lt;nil&gt;</code> (<a href="../trust/#D25">D25</a>, class A).
+          </p>
+
+          <h3>What replicas share, repeat, or disagree on</h3>
+          <p>
+            Run two cores and most state is shared, but not all: each keeps the per-replica column of the grid, so a failed
+            login on one replica does not slow the next attempt on another <span class="recon">reconstruction</span>.
+            Read-only mode is checked against that in-memory store, so another core enforces it only after its next reload
+            (<a href="../trust/#D91">D91</a>, class D, code unchanged), in practice its next request
+            (<a href="#p1-running-it">§07</a>). The rest depends on what you run. The cache layer is
+            <code>harbor.yml</code>'s <code>cache.enabled</code> and the Redis quota provider
+            <code>core.quota_update_provider</code>, both off by default (<code>make/harbor.yml.tmpl:326-342</code>)
+            <span class="src">from the code</span>:
+          </p>
+          <table style="font-size: 13px">
+            <thead><tr><th>If you run</th><th>What goes wrong</th><th>Findings</th></tr></thead>
+            <tbody>
+              <tr><td>two or more cores</td><td>each runs the 30-second status refresh (and the quota flusher, if enabled) unlocked; its own comment says every instance "will still need to repeat the same work" (<code>execution.go:502-504</code>); their scans walk all of database 0, session keys included</td><td><a href="../trust/#D32">D32</a>, class B/E; <a href="../trust/#D92">D92</a>, class D: v2.16.0 and main, not v2.15.5, drain one set with <code>SPOP</code> and drop one walk (<code>9373ef9f</code>, <a href="https://github.com/goharbor/harbor/pull/23183">#23183</a>)</td></tr>
+              <tr><td>the Redis quota provider</td><td>every core's flusher copies <code>cache:quota:…</code> to Postgres, so a new hard limit is reverted or refused each tick until five minutes after the project's last push; failed flushes retry with zero sleep; a deleted project's key trips every flusher</td><td><a href="../trust/#D23">D23</a>, class A; <a href="../trust/#D31">D31</a>, class B, fixed in v2.16.0 and main, not v2.15.5 (<code>a13ba003</code>, <a href="https://github.com/goharbor/harbor/pull/23789">#23789</a>); <a href="../trust/#D87">D87</a>, class D, code unchanged at v2.16.0</td></tr>
+              <tr><td>the cache layer</td><td>eviction runs before the commit, so a racing read can re-cache the old row for 24 hours; with only <code>harbor_db_index</code> (under <code>redis</code>) set, GC's deletes never evict core's copies</td><td><a href="../trust/#D88">D88</a>, class D, partly fixed in v2.16.0 and main, not v2.15.5 (project metadata, <code>8414559c</code>); <a href="../trust/#D26">D26</a>, class A</td></tr>
+              <tr><td>two or more Trivy adapters</td><td>every replica receives every job but locks it, for five minutes, only at dequeue; a replica whose backlog outlasts the lock scans the job again and resets it to Pending</td><td><a href="../trust/#D24">D24</a>, class A or D: code confirmed, double scan plausible</td></tr>
+              <tr><td>several registries</td><td>they accept each other's upload state only through one shared secret, and resume uploads only on shared storage</td><td><a href="../trust/#D46">D46</a>, class D</td></tr>
+              <tr><td>Redis Cluster or TLS</td><td>no client in Harbor, the registry or the adapter speaks Cluster; TLS is supported (both installers render <code>rediss://</code>), though goharbor.io's HA guide says not</td><td><a href="../trust/#D41">D41</a>, class C; guide read 20 Nov 2026</td></tr>
+            </tbody>
+          </table>
+
+          <h2 id="p1-running-it"><span class="secnum">07</span>Running it: metrics, logs, events, config, health, upgrades</h2>
+          <p>
+            Metrics are off by default. Turned on, core, jobservice and the registry each open a Prometheus
+            listener, and a separate exporter computes 21 more from Postgres, core's HTTP API and jobservice's Redis:
+            30 metric names in all (<code>lab/results/ops-observability/enum_metrics.py</code>)
+            <span class="recon">measured here</span>. nginx serves all four on one port, 9090, routing by query string:
+            <code>?comp=core</code>, <code>jobservice</code> or <code>registry</code> to that component, anything else to
+            the exporter. That server block (<code>nginx.https.conf.jinja:238-246</code>) has no TLS and no authentication, and compose publishes it on the host as
+            <code>metric.port</code> (<code>docker-compose.yml.jinja:322-323</code>), so every component's
+            metrics are plain HTTP to whoever reaches that port, even when Harbor is HTTPS-only; keeping the port
+            firewalled is the only control <span class="recon">reconstruction</span>. <code>PPROF_ENABLED=true</code>, which
+            no template sets, opens Go's profiler with no authentication on <code>:6060</code> in core, jobservice, registryctl and the exporter; compose
+            publishes no port for it, so it is open to the Harbor network, not the host
+            (<code>src/lib/pprof.go:29-45</code>) <span class="src">from the code</span>
+            (<a href="../trust/#D66">D66</a>, class D). A custom <code>metric.path</code> breaks scraping through nginx in
+            both templates (<a href="../trust/#D2">D2</a>, class A).
+          </p>
+          <p>
+            Tracing covers core, jobservice and registryctl but not the registry, and a job's span starts from a fresh
+            context, so a trace that begins with an API call stops at the jobservice enqueue
+            (<a href="../trust/#D68">D68</a>, class D). Logs take the path of Figure 1: every service
+            but the log container, eight by default, uses Docker's syslog driver, and the
+            log container writes one file per service under <code>/var/log/harbor</code>, rotated hourly by size. Setting
+            <code>log.external_endpoint</code> replaces those files with a forward instead of adding one
+            <span class="src">from the code</span> (<a href="../trust/#D67">D67</a>, class D, code unchanged).
+          </p>
+
+          <h3>Events ride an in-memory bus</h3>
+          <p>
+            Everything that follows a push, from webhooks, audit rows and the scan on push to event-based replication and
+            preheat, rides one in-memory bus: 19 topics and 32 subscriptions, five of them on <code>PUSH_ARTIFACT</code>
+            (<code>enum_events.py</code>) <span class="recon">measured here</span>. Handlers queue events during the request;
+            the notification middleware publishes them after the handler returned and the transaction committed (or, on a
+            failure, if a quota or audit event set <code>notify</code>, <a href="#p1-a-push">§05</a>); and
+            <code>Notify</code> starts one goroutine per subscriber and only logs a handler's error
+            (<code>src/pkg/notifier/notifier.go:178-226</code>) <span class="src">from the code</span>. Nothing is persisted
+            between "response sent" and "handler ran", so a core that dies in that window loses the webhook, the audit row
+            and the replication trigger alike (<a href="../trust/#D69">D69</a>, class D, code unchanged), and the scan on
+            push with them <span class="recon">reconstruction</span>.
+            Figure 9 follows the example's event.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-after-the-push">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">The operating surface: metrics, events, configuration and health</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 500" style="min-width: 700px" role="img" aria-label="Three panels. Metrics: Prometheus scrapes nginx on port 9090, plain HTTP with no authentication, which routes ?comp=core, jobservice and registry to each component's listener and anything else to the exporter, which reads Postgres, core's health and systeminfo, and jobservice's Redis. Events: the manifest PUT commits, the notification middleware publishes PUSH_ARTIFACT, a red band marks the window where a crash loses it, and an in-memory bus starts a goroutine for each of five subscribers: webhook, audit log, replication, preheat and internal bookkeeping. Config and health: 51 system items from the environment and 61 user items from the properties table, cached for one minute in Redis and reloaded on each request but the ping; health probes every ten seconds, cached, returned to anonymous callers with errors verbatim.">
+                <defs>
+                  <marker id="fig-p1-after-the-push-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-after-the-push-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p1-after-the-push-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">METRICS, IF metric.enabled</text>
+                <rect x="20" y="44" width="300" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="67" class="svg-step">Prometheus</text>
+                <line x1="170" y1="80" x2="170" y2="104" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-after-the-push-ctl)"/>
+                <rect x="20" y="106" width="300" height="62" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="32" y="128" class="svg-step">nginx :9090</text>
+                <text x="32" y="146" class="svg-sub">plain HTTP, no auth on the host</text>
+                <text x="32" y="162" class="svg-sub">routes by ?comp=</text>
+                <rect x="20" y="188" width="300" height="30" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="208" class="svg-sub">?comp=core → core, 3</text>
+                <rect x="20" y="224" width="300" height="30" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="244" class="svg-sub">?comp=jobservice → jobservice, 3</text>
+                <rect x="20" y="260" width="300" height="30" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="280" class="svg-sub">?comp=registry → registry, 3</text>
+                <rect x="20" y="296" width="300" height="30" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="316" class="svg-sub">anything else → exporter, 21</text>
+                <line x1="170" y1="168" x2="170" y2="186" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-after-the-push-ctl)"/>
+                <rect x="20" y="346" width="300" height="86" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="32" y="368" class="svg-sub">the exporter reads:</text>
+                <text x="32" y="386" class="svg-sub">Postgres, through its own pool</text>
+                <text x="32" y="402" class="svg-sub">core's /health and /systeminfo</text>
+                <text x="32" y="418" class="svg-sub">jobservice's Redis queues</text>
+                <line x1="170" y1="326" x2="170" y2="344" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-after-the-push-data)"/>
+                <text x="20" y="458" class="svg-note">30 metric names in all; the 9090 block</text>
+                <text x="20" y="474" class="svg-note">exists only when metrics are on</text>
+
+                <text x="360" y="28" class="svg-lane">EVENTS, AFTER THE COMMIT</text>
+                <rect x="360" y="44" width="380" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="372" y="67" class="svg-step">manifest PUT for library/hello:1.0 commits</text>
+                <line x1="550" y1="80" x2="550" y2="98" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-after-the-push-ctl)"/>
+                <rect x="360" y="100" width="380" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="372" y="123" class="svg-step">notification middleware: PUSH_ARTIFACT</text>
+                <rect x="360" y="146" width="380" height="30" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="372" y="166" class="svg-sub">a crash here loses it: nothing is persisted</text>
+                <rect x="360" y="186" width="380" height="36" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="372" y="209" class="svg-step">in-memory bus: a goroutine per subscriber</text>
+                <line x1="376" y1="222" x2="376" y2="417" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <path d="M376,257 L390,257" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <path d="M376,297 L390,297" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <path d="M376,337 L390,337" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <path d="M376,377 L390,377" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <path d="M376,417 L390,417" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <rect x="392" y="242" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="262" class="svg-sub">webhook → execution, task, WEBHOOK job</text>
+                <rect x="392" y="282" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="302" class="svg-sub">audit → audit_log_ext row (+ syslog dial)</text>
+                <rect x="392" y="322" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="342" class="svg-sub">replication → event-based rules (Part 3)</text>
+                <rect x="392" y="362" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="382" class="svg-sub">P2P preheat → policies (Part 3)</text>
+                <rect x="392" y="402" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="422" class="svg-sub">internal → scan and SBOM on push</text>
+                <text x="360" y="458" class="svg-note">Handler errors are only logged; webhook deliveries become jobs.</text>
+
+                <text x="780" y="28" class="svg-lane">CONFIGURATION AND HEALTH</text>
+                <rect x="780" y="44" width="280" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="792" y="67" class="svg-sub">51 system items: env, per process</text>
+                <rect x="780" y="88" width="280" height="36" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="792" y="111" class="svg-sub">61 user items: properties table</text>
+                <line x1="920" y1="124" x2="920" y2="142" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-after-the-push-data)"/>
+                <rect x="780" y="144" width="280" height="36" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="792" y="167" class="svg-sub">cache:cfgs in Redis, 1 minute</text>
+                <line x1="920" y1="180" x2="920" y2="198" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-after-the-push-data)"/>
+                <rect x="780" y="200" width="280" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="792" y="223" class="svg-sub">reloaded on each request but /ping</text>
+                <rect x="780" y="279" width="280" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="792" y="302" class="svg-sub">probes every 10 s, in each core</text>
+                <line x1="920" y1="315" x2="920" y2="330" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-after-the-push-data)"/>
+                <rect x="780" y="332" width="280" height="54" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="792" y="354" class="svg-sub">GET /api/v2.0/health: no auth,</text>
+                <text x="792" y="372" class="svg-sub">last results, errors verbatim</text>
+                <text x="780" y="414" class="svg-note">Orchestrators probe /ping and /stats</text>
+                <text x="780" y="430" class="svg-note">instead, never /health.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The gaps sit in three places: metrics on a port with no authentication, an event that lives only in memory
+              between the commit and its handlers, and a health answer any anonymous caller can read; red marks them. Read
+              from the code; the metric and event counts come from <code>enum_metrics.py</code> and
+              <code>enum_events.py</code> <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <p>
+            Webhook deliveries become jobs, one per policy and target, with retries listed in
+            <a href="../jobs/#p3-one-process">Part 3's catalogue</a>.
+            Webhook credentials are the one stored credential type Harbor never encrypts
+            (<code>src/pkg/notification/policy/model/model.go:51-58</code>), and the API returns them verbatim to
+            project admins, maintainers and permitted robots (<a href="../trust/#D70">D70</a>, class D;
+            <a href="../trust/#p4-secrets">Part&nbsp;4</a>). Tag audits are written but can never be purged; main fixed that on
+            24 November (<code>e864be67</code>, <a href="https://github.com/goharbor/harbor/pull/24478">PR #24478</a>), in
+            no release yet (<a href="../trust/#D14">D14</a>, now class B). With audit forwarding on, each audit event opens
+            a new syslog connection and leaks the previous one: the forwarder never stores its endpoint
+            (<code>src/pkg/audit/forward.go:32-63</code>; <a href="../trust/#D10">D10</a>, class A, tracked by the open
+            <a href="https://github.com/goharbor/harbor/pull/23928">PR #23928</a>). Smaller slips in the exporter,
+            audit trail and configuration catalogue are in the register (<a href="../trust/#D11">D11</a> and
+            <a href="../trust/#D13">D13</a>, class A; <a href="../trust/#D73">D73</a>, class D, code unchanged; <a href="../trust/#D38">D38</a>, class C; <a href="../trust/#D29">D29</a>, class B, fixed in
+            v2.16.0 and main, not v2.15.5).
+          </p>
+
+          <h3>Configuration, read-only and health</h3>
+          <p>
+            Every setting is one row of a 112-item catalogue: 51 system items read from environment variables, per process,
+            and 61 user items in Postgres's <code>properties</code> table (<code>enum_config.py</code>)
+            <span class="recon">measured here</span>. Core caches the table for one minute in <code>cache:cfgs</code>,
+            deletes that key on every save, and reloads its in-process store on every request but the ping, because the
+            security middleware reads the auth mode through <code>Load</code>
+            (<code>src/server/middleware/security/security.go:52</code>, <code>src/lib/config/userconfig.go:39-47</code>)
+            <span class="src">from the code</span>. So read-only mode, checked by the last global middleware against that
+            store, reaches another core with its next request, or a minute later if the delete failed
+            <span class="recon">reconstruction</span>; the lag was not measured. One user item is mistyped:
+            <code>uaa_client_secret</code> is declared a plain string at
+            <code>src/lib/config/metadata/metadatalist.go:126</code>, so it is stored unencrypted and returned by
+            <code>GET /configurations</code> to anyone allowed to read system configuration. It is empty unless UAA was
+            configured (<a href="../trust/#D19">D19</a>, class A/D). Read-only mode exempts the
+            legacy <code>/service/notifications/jobs/…</code> hooks but not the live <code>/tasks/&lt;id&gt;</code> route,
+            so core then refuses the status callbacks jobservice depends on (<a href="../trust/#D9">D9</a>,
+            class A; <a href="../jobs/#p3-failure">Part 3</a>).
+          </p>
+          <p>
+            Health is a cache. <code>GET /api/v2.0/health</code> needs no permission and returns each core's last results of
+            background probes run every 10 seconds, errors verbatim (<code>src/controller/health/controller.go:77-79</code>)
+            <span class="src">from the code</span>. Against the public demo instance (v2.15.4 portal,
+            core most likely v2.15.4, 30 Oct 2026), one snapshot reported jobservice unhealthy and named its Service URL and a cluster IP; two others
+            that day were healthy <span class="recon">measured here</span> (<a href="../trust/#D72">D72</a>, class D, code
+            unchanged). Orchestrators never ask it: compose's health checks and Helm's probes use
+            <code>/api/v2.0/ping</code> and jobservice's <code>/api/v1/stats</code>.
+          </p>
+          <p>
+            Upgrades go one way. Every core start runs the schema migration unless started with
+            <code>-mode=skip-migrate</code>. The pin ships 38 SQL migrations and no down migration, and patch releases carry
+            schema changes too (2.14.1, 2.15.3), so rolling back means restoring the database (<code>ls</code> of
+            <code>make/migrations/postgresql/</code>) <span class="recon">measured here</span>
+            (<a href="../trust/#D74">D74</a>, class D).
+          </p>
+          <p>
+            So back up Postgres and its key together <span class="recon">reconstruction</span>. Since v2.15.0 the database
+            is the only record of which tag points to which digest (<a href="#p1-a-push">§05</a>), and the secrets in it are
+            encrypted with <code>/data/secret/keys/secretkey</code>, or the chart's <code>secretKey</code>. If that file is
+            missing, prepare mints a new one without complaint
+            (<code>make/photon/prepare/utils/cert.py:18-33</code>), and every stored secret stays encrypted under the lost
+            key. The token-signing pair is re-created the same way, at the cost of tokens already issued.
+          </p>
+
+          <h3 id="p1-v216">Sidebar: what changes in v2.16.0</h3>
+          <p>
+            v2.16.0 was released on 10 November 2026 (<code>e69b1bfa</code>), two days before v2.15.5
+            (<code>8c17ef6e</code>). The lines diverged: v2.15.4 is not an ancestor of v2.16.0. The shape this part describes holds in v2.16.0; the upgrade is not neutral.
+            The v2.16.0 column is read at its tag, the image cell from the release workflow, not fetched images
+            <span class="src">from the code</span>.
+          </p>
+          <table style="font-size: 13px">
+            <thead><tr><th>What</th><th>v2.15.4, the pin</th><th>v2.16.0</th></tr></thead>
+            <tbody>
+              <tr><td>Middlewares, <code>/v2</code> routes</td><td>16; 13, 6 proxied</td><td>the same; CSRF now wraps Go's CrossOriginProtection</td></tr>
+              <tr><td>REST API</td><td>203 operations</td><td>208, with <code>/roles</code></td></tr>
+              <tr><td>Metric names</td><td>30</td><td>32: two proxy-cache counters (<a href="../jobs/#p3-v216">Part 3</a>)</td></tr>
+              <tr><td>Job-status hooks</td><td>no caller check (<a href="../trust/#D27">D27</a>)</td><td>solution user required</td></tr>
+              <tr><td>Status refresh, quota retries</td><td>every core; zero sleep</td><td>one set and <code>SPOP</code>; backoff</td></tr>
+              <tr><td>Images</td><td>12, amd64, unsigned</td><td>amd64 and arm64 lists, unsigned</td></tr>
+              <tr><td>Go</td><td>1.26.7</td><td>1.27.3; 12 modules downgraded (<a href="../trust/#D93">D93</a>)</td></tr>
+              <tr><td>Webhook egress</td><td>boolean, default allow</td><td>three levels; unset is <code>allow_all</code></td></tr>
+              <tr><td>Schema</td><td>38 migrations</td><td>adds <code>0190</code>; no down migration</td></tr>
+            </tbody>
+          </table>
+          <p>
+            Two changes are traps. <code>harbor.yml.tmpl</code> labels the egress level <code>block_restricted</code>
+            "(default)", but an unset policy means <code>allow_all</code>, by design (<a href="../trust/#D42">D42</a>,
+            class C, new in v2.16.0). The 2.15 boolean counts while the policy is unset, but the 2.16.0
+            <code>harbor.yml</code> migration drops the old <code>network:</code> block and writes no policy, so a migrated
+            <code>allow_private_network_access: false</code> becomes <code>allow_all</code>
+            (<a href="../trust/#D96">D96</a>, class E). The legacy-signer switch is lost on the same path, which
+            <a href="../trust/#p4-v216">Part 4</a> tells (<a href="../trust/#D101">D101</a>, class E, new in v2.16.0). The
+            second trap is the way back: a v2.15.4 or v2.15.5 core started on a database that v2.16.0 has migrated to
+            version 190 finds no migration file for it and exits at start <span class="recon">reconstruction</span>,
+            not run. If you run v2.15.5:
+          </p>
+          <ul>
+            <li>v2.16.0 adds the hook caller check (<a href="../trust/#D27">D27</a>), the stricter <code>url</code> check
+              (<a href="../trust/#D28">D28</a>, <a href="#p1-a-push">§05</a>), the exporter's fixed project query
+              (<a href="../trust/#D29">D29</a>), quota-retry backoff
+              (<a href="../trust/#D31">D31</a>), the <code>SPOP</code> refresh (<a href="../trust/#D32">D32</a>) and arm64
+              images (<a href="../trust/#D100">D100</a>), and fixes no class A defect;</li>
+            <li>it lacks 15 of v2.15.5's 18 commits, among them the fix that stores webhook target addresses normalised,
+              host lower-cased, userinfo dropped (<a href="../trust/#D17">D17</a>, class B, fixed in v2.15.5 only by <code>f4c74f6d</code>,
+              <a href="https://github.com/goharbor/harbor/pull/24098">PR #24098</a>), and ships older Trivy, adapter and
+              fork releases than v2.15.5;</li>
+            <li>from v2.15.5, 18 Go modules move backwards, the Kubernetes client libraries from 0.37.0 to 0.36.3 among them
+              (<a href="../trust/#D93">D93</a>);</li>
+            <li>before migrating, back up the database with its key, since there is no way back from version 190
+              (<a href="../trust/#D74">D74</a>); on compose, after migrating <code>harbor.yml</code>, set
+              <code>webhook_egress.policy</code> yourself, where a 2.15 <code>false</code> means <code>public_only</code>
+              (<a href="../trust/#D96">D96</a>); Helm was not checked (no 2.16.0 chart by 26 November).</li>
+          </ul>
+
+          <h2 id="p1-sources"><span class="secnum">08</span>Sources</h2>
+          <ul>
+            <li><a href="https://github.com/goharbor/harbor/tree/v2.15.4">goharbor/harbor v2.15.4</a> (<code>0a6bf30d54e7</code>),
+              the pin; <code>v2.16.0-rc1</code> (<code>e0cbb8ebc46e</code>) for the 2.16 deltas, re-checked at
+              <a href="https://github.com/goharbor/harbor/tree/v2.16.0">v2.16.0</a> (<code>e69b1bfab9c9</code>),
+              <a href="https://github.com/goharbor/harbor/tree/v2.15.5">v2.15.5</a> (<code>8c17ef6ede52</code>) and main
+              (<code>7ab87806c125</code>, 26 Nov 2026);
+              <a href="https://github.com/goharbor/distribution/tree/v2.8.3-harbor.2">goharbor/distribution v2.8.3-harbor.2</a>
+              (<code>ac7c4cedc2f4</code>); <a href="https://github.com/goharbor/harbor-helm/tree/v1.19.4">harbor-helm v1.19.4</a>
+              (<code>321159f4129e</code>);
+              <a href="https://github.com/goharbor/harbor-scanner-trivy/tree/v0.39.1">harbor-scanner-trivy v0.39.1</a>
+              (<code>621116160d71</code>).</li>
+            <li>Lab scripts named in place (under <code>lab/results/</code>) are unpublished; their counts can be redone
+              from the pinned tree and fetched bytes.</li>
+            <li>Fetched anonymously on 30 Oct 2026: demo.goharbor.io (published v2.15.4 portal; core v2.13.6, v2.14.5,
+              v2.14.6, v2.15.3 or v2.15.4), Docker Hub and GHCR image bytes, GitHub Actions run records.
+              goharbor.io,
+              <a href="https://goharbor.io/docs/2.16.0/install-config/harbor-ha-helm/">"Deploying Harbor with High
+              Availability via Helm"</a>, § Prerequisites, read 20 Nov 2026.</li>
+          </ul>
+          <p>Read-only checks for your own install; none was run here or prints a secret:</p>
+<pre><code>ls /data/database                                 # pg14: not upgraded (D56)
+docker exec redis valkey-cli -n 0 DBSIZE          # before, after ten pushes (D86)
+curl -so /dev/null -w '%{http_code}\n' http://&lt;host&gt;:9090/metrics   # from outside (D66)
+helm get values &lt;release&gt; | grep -cE '^(secretKey|existingSecretSecretKey):'   # 0: default (D47)
+kubectl get ingress -n &lt;ns&gt; -o yaml | grep -n '/service/'   # hook prefix exposed? (D27)</code></pre>
+          <p class="footnote">
+            <strong>Provenance.</strong> Sourced: paths, lines and excerpts, re-read from the pinned checkout, and fetched
+            bytes, never equated with the pin. The author's: the reconstructions, from the push of
+            <code>library/hello:1.0</code> to every request flow; no Harbor, Postgres, Valkey or registry ran
+            here. Research 30 Oct 2026; upstream status as of 26 Nov 2026 (full re-check 20 Nov, main re-confirmed 26 Nov).
+            Not verified: the demo's core version; session keys per real client; the token PEM's per-request cost; the
+            read-only lag between cores; a v2.15.4 core on a 190 schema; v2.16.0 under Helm (no chart by 26 Nov); <a href="../trust/#D22">D22</a>,
+            <a href="../trust/#D27">D27</a>, <a href="../trust/#D46">D46</a> and <a href="../trust/#D58">D58</a>, reasoned
+            from the code, not run. Nothing was reported upstream, apart from one finding withheld for a private report
+            (<a href="../trust/#D188">D188</a>; register: <a href="../trust/#p4-register">Part&nbsp;4</a>).
+          </p>
+        </section>
+      </article>

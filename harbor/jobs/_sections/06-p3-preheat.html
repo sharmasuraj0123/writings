@@ -1,0 +1,84 @@
+          <h2 id="p3-preheat"><span class="secnum">{{S}}</span>Preheat: telling Dragonfly to pull from Harbor</h2>
+          <p>
+            P2P preheat moves no bytes itself. It tells a peer-to-peer network to fetch an image from Harbor before nodes ask
+            for it. Two providers exist, in a static map, <code>dragonfly</code> and <code>kraken</code>, and the versions the
+            UI shows, 2.1.59 and 0.1.3, are strings in the drivers
+            (<code>harbor/src/pkg/p2p/preheat/provider/known_drivers.go:22-33</code>, <code>dragonfly.go:187-196</code>,
+            <code>kraken.go:45-54</code>).
+            Provider credentials live in <code>p2p_preheat_instance.auth_data</code>, encrypted since v2.15.1; older rows stay
+            plaintext until rewritten (<code>harbor/src/pkg/p2p/preheat/instance/manager.go:172-196</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            A policy filters candidates by repository, tag, label, signature and vulnerability, in that fixed order. The last
+            two are thrown away at run time and rebuilt from the project's own content-trust and vulnerability settings, and
+            with "prevent vulnerable images" on, an artifact with no successful scan counts as severity 99 and is never
+            preheated (<code>harbor/src/controller/p2p/preheat/enforcer.go:599-644</code>, <code>:482-505</code>; <a href="../trust/#D180">D180</a>,
+            class D). Candidates are <code>IMAGE</code> or <code>CNAI</code> (AI-model) artifacts, one per tag; untagged ones never
+            qualify. Policies run by hand, on a schedule, or on three events: a push, a finished scan, a new label
+            (<code>harbor/src/controller/event/handler/init.go:54-57</code>) <span class="src">from the code</span>. The push trigger needs a tag and takes only the
+            first, so a proxy-cache fill, pushed digest first and then tagged without an event, never fires it; with scan-on-push the scan-completed trigger still
+            preheats single-architecture fills (<a href="../trust/#D178">D178</a>, class D).
+          </p>
+          <p>
+            Each candidate becomes one task. Its image is Harbor's external manifest URL by tag, with an
+            <code>Authorization: Bearer</code> header holding a pull-only token core mints for the subject
+            <code>distributor</code>, a name and not an account; the token expires <code>token_expiration</code> minutes,
+            30 by default, after the task is created (<code>enforcer.go:59</code>, <code>:150-176</code>;
+            <code>harbor/src/core/service/token/authutils.go:113-135</code>,
+            <code>harbor/src/lib/config/metadata/metadatalist.go:122</code>) <span class="src">from the code</span>. The task also
+            carries the provider instance with its credentials decrypted (<code>enforcer.go:398-468</code>), so both sit in
+            jobservice's Redis as in §02. For Dragonfly the job then sends, reconstructed from the code by
+            <code>proxy-cache/preheat_payloads.py</code> and sent nowhere <span class="recon">reconstruction</span>:
+          </p>
+<pre><code>POST &lt;dragonfly-endpoint&gt;/oapi/v1/jobs
+{
+  "type": "preheat",
+  "args": {
+    "type": "image",
+    "url": "https://harbor.example.com/v2/library/hello/manifests/1.0",
+    "tag": "",
+    "filtered_query_params": "",
+    "headers": { "Authorization": "Bearer &lt;JWT: sub=distributor, pull on library/hello&gt;" },
+    "scope": "all_peers",
+    "concurrent_count": 0,
+    "timeout": 0
+  },
+  "scheduler_cluster_ids": [1]
+}</code></pre>
+          <p>
+            The job never retries and polls the provider every 10 s for up to 1,801 s
+            (<code>harbor/src/pkg/p2p/preheat/job.go:32-35</code>, <code>:41-54</code>), so a job that waited in the queue,
+            or a provider still fetching after half an hour, works with an expired token
+            <span class="recon">reconstruction</span>. At debug level the provider client logs the whole POST
+            body, token included (<code>provider/client/http_client.go:167-177</code>) <span class="src">from the code</span>,
+            not observed; it is part of <a href="../trust/#D179">D179</a>. Kraken gets a registry-style notification with no Harbor
+            credential, and its progress check is a stub that always answers success; a Dragonfly <code>208</code> fails the
+            job (<a href="../trust/#D181">D181</a>, class D).
+          </p>
+          <h3>Under content trust, nothing</h3>
+          <p>
+            With the project's content-trust policy on, the injected signature filter wants every tag signed, and it looks
+            the answer up in the candidate's <code>Signatures</code> map (<code>harbor/src/lib/selector/selectors/signature/selector.go:45</code>).
+            Since Notary v1 was removed in v2.9.0 (<code>bf7c82b9</code>, by the git history), candidates have been built
+            without one (<code>harbor/src/controller/p2p/preheat/enforcer.go:522-531</code>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>			candidates = append(candidates, &amp;selector.Candidate{
+				NamespaceID:           p.ProjectID,
+				Namespace:             p.Name,
+				Repository:            pureRepository(p.Name, a.RepositoryName),
+				Kind:                  strings.ToLower(a.Type),
+				Digest:                a.Digest,
+				Tags:                  []string{t.Name},
+				Labels:                getLabels(a.Labels),
+				VulnerabilitySeverity: sev,
+			})</code></pre>
+          <p>
+            Every lookup reads false and every candidate is dropped. Each enforcement has already created its execution, and
+            with nothing left it marks it done, "no artifacts to preheat" (<code>enforcer.go:373-391</code>)
+            <span class="src">from the code</span>: a project under content trust collects a stream of successful, empty
+            preheat runs. That is <a href="../trust/#D149">D149</a>, class A, present at v2.15.5,
+            v2.16.0 and on main. It fails closed: nothing is preheated, nothing unsigned slips through.
+            <a href="../trust/#p4-policies">Part 4</a> covers content trust itself.
+          </p>

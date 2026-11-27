@@ -1,0 +1,248 @@
+          <h2 id="p1-running-it"><span class="secnum">{{S}}</span>Running it: metrics, logs, events, config, health, upgrades</h2>
+          <p>
+            Metrics are off by default. Turned on, core, jobservice and the registry each open a Prometheus
+            listener, and a separate exporter computes 21 more from Postgres, core's HTTP API and jobservice's Redis:
+            30 metric names in all (<code>lab/results/ops-observability/enum_metrics.py</code>)
+            <span class="recon">measured here</span>. nginx serves all four on one port, 9090, routing by query string:
+            <code>?comp=core</code>, <code>jobservice</code> or <code>registry</code> to that component, anything else to
+            the exporter. That server block (<code>nginx.https.conf.jinja:238-246</code>) has no TLS and no authentication, and compose publishes it on the host as
+            <code>metric.port</code> (<code>docker-compose.yml.jinja:322-323</code>), so every component's
+            metrics are plain HTTP to whoever reaches that port, even when Harbor is HTTPS-only; keeping the port
+            firewalled is the only control <span class="recon">reconstruction</span>. <code>PPROF_ENABLED=true</code>, which
+            no template sets, opens Go's profiler with no authentication on <code>:6060</code> in core, jobservice, registryctl and the exporter; compose
+            publishes no port for it, so it is open to the Harbor network, not the host
+            (<code>src/lib/pprof.go:29-45</code>) <span class="src">from the code</span>
+            (<a href="../trust/#D66">D66</a>, class D). A custom <code>metric.path</code> breaks scraping through nginx in
+            both templates (<a href="../trust/#D2">D2</a>, class A).
+          </p>
+          <p>
+            Tracing covers core, jobservice and registryctl but not the registry, and a job's span starts from a fresh
+            context, so a trace that begins with an API call stops at the jobservice enqueue
+            (<a href="../trust/#D68">D68</a>, class D). Logs take the path of Figure {{fig-p1-nine-boxes}}: every service
+            but the log container, eight by default, uses Docker's syslog driver, and the
+            log container writes one file per service under <code>/var/log/harbor</code>, rotated hourly by size. Setting
+            <code>log.external_endpoint</code> replaces those files with a forward instead of adding one
+            <span class="src">from the code</span> (<a href="../trust/#D67">D67</a>, class D, code unchanged).
+          </p>
+
+          <h3>Events ride an in-memory bus</h3>
+          <p>
+            Everything that follows a push, from webhooks, audit rows and the scan on push to event-based replication and
+            preheat, rides one in-memory bus: 19 topics and 32 subscriptions, five of them on <code>PUSH_ARTIFACT</code>
+            (<code>enum_events.py</code>) <span class="recon">measured here</span>. Handlers queue events during the request;
+            the notification middleware publishes them after the handler returned and the transaction committed (or, on a
+            failure, if a quota or audit event set <code>notify</code>, <a href="#p1-a-push">§05</a>); and
+            <code>Notify</code> starts one goroutine per subscriber and only logs a handler's error
+            (<code>src/pkg/notifier/notifier.go:178-226</code>) <span class="src">from the code</span>. Nothing is persisted
+            between "response sent" and "handler ran", so a core that dies in that window loses the webhook, the audit row
+            and the replication trigger alike (<a href="../trust/#D69">D69</a>, class D, code unchanged), and the scan on
+            push with them <span class="recon">reconstruction</span>.
+            Figure {{fig-p1-after-the-push}} follows the example's event.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-after-the-push">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The operating surface: metrics, events, configuration and health</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 500" style="min-width: 700px" role="img" aria-label="Three panels. Metrics: Prometheus scrapes nginx on port 9090, plain HTTP with no authentication, which routes ?comp=core, jobservice and registry to each component's listener and anything else to the exporter, which reads Postgres, core's health and systeminfo, and jobservice's Redis. Events: the manifest PUT commits, the notification middleware publishes PUSH_ARTIFACT, a red band marks the window where a crash loses it, and an in-memory bus starts a goroutine for each of five subscribers: webhook, audit log, replication, preheat and internal bookkeeping. Config and health: 51 system items from the environment and 61 user items from the properties table, cached for one minute in Redis and reloaded on each request but the ping; health probes every ten seconds, cached, returned to anonymous callers with errors verbatim.">
+                <defs>
+                  <marker id="fig-p1-after-the-push-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-after-the-push-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p1-after-the-push-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">METRICS, IF metric.enabled</text>
+                <rect x="20" y="44" width="300" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="67" class="svg-step">Prometheus</text>
+                <line x1="170" y1="80" x2="170" y2="104" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-after-the-push-ctl)"/>
+                <rect x="20" y="106" width="300" height="62" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="32" y="128" class="svg-step">nginx :9090</text>
+                <text x="32" y="146" class="svg-sub">plain HTTP, no auth on the host</text>
+                <text x="32" y="162" class="svg-sub">routes by ?comp=</text>
+                <rect x="20" y="188" width="300" height="30" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="208" class="svg-sub">?comp=core → core, 3</text>
+                <rect x="20" y="224" width="300" height="30" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="244" class="svg-sub">?comp=jobservice → jobservice, 3</text>
+                <rect x="20" y="260" width="300" height="30" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="280" class="svg-sub">?comp=registry → registry, 3</text>
+                <rect x="20" y="296" width="300" height="30" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="316" class="svg-sub">anything else → exporter, 21</text>
+                <line x1="170" y1="168" x2="170" y2="186" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-after-the-push-ctl)"/>
+                <rect x="20" y="346" width="300" height="86" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="32" y="368" class="svg-sub">the exporter reads:</text>
+                <text x="32" y="386" class="svg-sub">Postgres, through its own pool</text>
+                <text x="32" y="402" class="svg-sub">core's /health and /systeminfo</text>
+                <text x="32" y="418" class="svg-sub">jobservice's Redis queues</text>
+                <line x1="170" y1="326" x2="170" y2="344" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-after-the-push-data)"/>
+                <text x="20" y="458" class="svg-note">30 metric names in all; the 9090 block</text>
+                <text x="20" y="474" class="svg-note">exists only when metrics are on</text>
+
+                <text x="360" y="28" class="svg-lane">EVENTS, AFTER THE COMMIT</text>
+                <rect x="360" y="44" width="380" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="372" y="67" class="svg-step">manifest PUT for library/hello:1.0 commits</text>
+                <line x1="550" y1="80" x2="550" y2="98" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-after-the-push-ctl)"/>
+                <rect x="360" y="100" width="380" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="372" y="123" class="svg-step">notification middleware: PUSH_ARTIFACT</text>
+                <rect x="360" y="146" width="380" height="30" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="372" y="166" class="svg-sub">a crash here loses it: nothing is persisted</text>
+                <rect x="360" y="186" width="380" height="36" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="372" y="209" class="svg-step">in-memory bus: a goroutine per subscriber</text>
+                <line x1="376" y1="222" x2="376" y2="417" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <path d="M376,257 L390,257" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <path d="M376,297 L390,297" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <path d="M376,337 L390,337" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <path d="M376,377 L390,377" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <path d="M376,417 L390,417" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-after-the-push-state)"/>
+                <rect x="392" y="242" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="262" class="svg-sub">webhook → execution, task, WEBHOOK job</text>
+                <rect x="392" y="282" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="302" class="svg-sub">audit → audit_log_ext row (+ syslog dial)</text>
+                <rect x="392" y="322" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="342" class="svg-sub">replication → event-based rules (Part 3)</text>
+                <rect x="392" y="362" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="382" class="svg-sub">P2P preheat → policies (Part 3)</text>
+                <rect x="392" y="402" width="348" height="30" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="404" y="422" class="svg-sub">internal → scan and SBOM on push</text>
+                <text x="360" y="458" class="svg-note">Handler errors are only logged; webhook deliveries become jobs.</text>
+
+                <text x="780" y="28" class="svg-lane">CONFIGURATION AND HEALTH</text>
+                <rect x="780" y="44" width="280" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="792" y="67" class="svg-sub">51 system items: env, per process</text>
+                <rect x="780" y="88" width="280" height="36" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="792" y="111" class="svg-sub">61 user items: properties table</text>
+                <line x1="920" y1="124" x2="920" y2="142" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-after-the-push-data)"/>
+                <rect x="780" y="144" width="280" height="36" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="792" y="167" class="svg-sub">cache:cfgs in Redis, 1 minute</text>
+                <line x1="920" y1="180" x2="920" y2="198" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-after-the-push-data)"/>
+                <rect x="780" y="200" width="280" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="792" y="223" class="svg-sub">reloaded on each request but /ping</text>
+                <rect x="780" y="279" width="280" height="36" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="792" y="302" class="svg-sub">probes every 10 s, in each core</text>
+                <line x1="920" y1="315" x2="920" y2="330" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-after-the-push-data)"/>
+                <rect x="780" y="332" width="280" height="54" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="792" y="354" class="svg-sub">GET /api/v2.0/health: no auth,</text>
+                <text x="792" y="372" class="svg-sub">last results, errors verbatim</text>
+                <text x="780" y="414" class="svg-note">Orchestrators probe /ping and /stats</text>
+                <text x="780" y="430" class="svg-note">instead, never /health.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The gaps sit in three places: metrics on a port with no authentication, an event that lives only in memory
+              between the commit and its handlers, and a health answer any anonymous caller can read; red marks them. Read
+              from the code; the metric and event counts come from <code>enum_metrics.py</code> and
+              <code>enum_events.py</code> <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <p>
+            Webhook deliveries become jobs, one per policy and target, with retries listed in
+            <a href="../jobs/#p3-one-process">Part 3's catalogue</a>.
+            Webhook credentials are the one stored credential type Harbor never encrypts
+            (<code>src/pkg/notification/policy/model/model.go:51-58</code>), and the API returns them verbatim to
+            project admins, maintainers and permitted robots (<a href="../trust/#D70">D70</a>, class D;
+            <a href="../trust/#p4-secrets">Part&nbsp;4</a>). Tag audits are written but can never be purged; main fixed that on
+            24 November (<code>e864be67</code>, <a href="https://github.com/goharbor/harbor/pull/24478">PR #24478</a>), in
+            no release yet (<a href="../trust/#D14">D14</a>, now class B). With audit forwarding on, each audit event opens
+            a new syslog connection and leaks the previous one: the forwarder never stores its endpoint
+            (<code>src/pkg/audit/forward.go:32-63</code>; <a href="../trust/#D10">D10</a>, class A, tracked by the open
+            <a href="https://github.com/goharbor/harbor/pull/23928">PR #23928</a>). Smaller slips in the exporter,
+            audit trail and configuration catalogue are in the register (<a href="../trust/#D11">D11</a> and
+            <a href="../trust/#D13">D13</a>, class A; <a href="../trust/#D73">D73</a>, class D, code unchanged; <a href="../trust/#D38">D38</a>, class C; <a href="../trust/#D29">D29</a>, class B, fixed in
+            v2.16.0 and main, not v2.15.5).
+          </p>
+
+          <h3>Configuration, read-only and health</h3>
+          <p>
+            Every setting is one row of a 112-item catalogue: 51 system items read from environment variables, per process,
+            and 61 user items in Postgres's <code>properties</code> table (<code>enum_config.py</code>)
+            <span class="recon">measured here</span>. Core caches the table for one minute in <code>cache:cfgs</code>,
+            deletes that key on every save, and reloads its in-process store on every request but the ping, because the
+            security middleware reads the auth mode through <code>Load</code>
+            (<code>src/server/middleware/security/security.go:52</code>, <code>src/lib/config/userconfig.go:39-47</code>)
+            <span class="src">from the code</span>. So read-only mode, checked by the last global middleware against that
+            store, reaches another core with its next request, or a minute later if the delete failed
+            <span class="recon">reconstruction</span>; the lag was not measured. One user item is mistyped:
+            <code>uaa_client_secret</code> is declared a plain string at
+            <code>src/lib/config/metadata/metadatalist.go:126</code>, so it is stored unencrypted and returned by
+            <code>GET /configurations</code> to anyone allowed to read system configuration. It is empty unless UAA was
+            configured (<a href="../trust/#D19">D19</a>, class A/D). Read-only mode exempts the
+            legacy <code>/service/notifications/jobs/…</code> hooks but not the live <code>/tasks/&lt;id&gt;</code> route,
+            so core then refuses the status callbacks jobservice depends on (<a href="../trust/#D9">D9</a>,
+            class A; <a href="../jobs/#p3-failure">Part 3</a>).
+          </p>
+          <p>
+            Health is a cache. <code>GET /api/v2.0/health</code> needs no permission and returns each core's last results of
+            background probes run every 10 seconds, errors verbatim (<code>src/controller/health/controller.go:77-79</code>)
+            <span class="src">from the code</span>. Against the public demo instance (v2.15.4 portal,
+            core most likely v2.15.4, 30 Oct 2026), one snapshot reported jobservice unhealthy and named its Service URL and a cluster IP; two others
+            that day were healthy <span class="recon">measured here</span> (<a href="../trust/#D72">D72</a>, class D, code
+            unchanged). Orchestrators never ask it: compose's health checks and Helm's probes use
+            <code>/api/v2.0/ping</code> and jobservice's <code>/api/v1/stats</code>.
+          </p>
+          <p>
+            Upgrades go one way. Every core start runs the schema migration unless started with
+            <code>-mode=skip-migrate</code>. The pin ships 38 SQL migrations and no down migration, and patch releases carry
+            schema changes too (2.14.1, 2.15.3), so rolling back means restoring the database (<code>ls</code> of
+            <code>make/migrations/postgresql/</code>) <span class="recon">measured here</span>
+            (<a href="../trust/#D74">D74</a>, class D).
+          </p>
+          <p>
+            So back up Postgres and its key together <span class="recon">reconstruction</span>. Since v2.15.0 the database
+            is the only record of which tag points to which digest (<a href="#p1-a-push">§05</a>), and the secrets in it are
+            encrypted with <code>/data/secret/keys/secretkey</code>, or the chart's <code>secretKey</code>. If that file is
+            missing, prepare mints a new one without complaint
+            (<code>make/photon/prepare/utils/cert.py:18-33</code>), and every stored secret stays encrypted under the lost
+            key. The token-signing pair is re-created the same way, at the cost of tokens already issued.
+          </p>
+
+          <h3 id="p1-v216">Sidebar: what changes in v2.16.0</h3>
+          <p>
+            v2.16.0 was released on 10 November 2026 (<code>e69b1bfa</code>), two days before v2.15.5
+            (<code>8c17ef6e</code>). The lines diverged: v2.15.4 is not an ancestor of v2.16.0. The shape this part describes holds in v2.16.0; the upgrade is not neutral.
+            The v2.16.0 column is read at its tag, the image cell from the release workflow, not fetched images
+            <span class="src">from the code</span>.
+          </p>
+          <table style="font-size: 13px">
+            <thead><tr><th>What</th><th>v2.15.4, the pin</th><th>v2.16.0</th></tr></thead>
+            <tbody>
+              <tr><td>Middlewares, <code>/v2</code> routes</td><td>16; 13, 6 proxied</td><td>the same; CSRF now wraps Go's CrossOriginProtection</td></tr>
+              <tr><td>REST API</td><td>203 operations</td><td>208, with <code>/roles</code></td></tr>
+              <tr><td>Metric names</td><td>30</td><td>32: two proxy-cache counters (<a href="../jobs/#p3-v216">Part 3</a>)</td></tr>
+              <tr><td>Job-status hooks</td><td>no caller check (<a href="../trust/#D27">D27</a>)</td><td>solution user required</td></tr>
+              <tr><td>Status refresh, quota retries</td><td>every core; zero sleep</td><td>one set and <code>SPOP</code>; backoff</td></tr>
+              <tr><td>Images</td><td>12, amd64, unsigned</td><td>amd64 and arm64 lists, unsigned</td></tr>
+              <tr><td>Go</td><td>1.26.7</td><td>1.27.3; 12 modules downgraded (<a href="../trust/#D93">D93</a>)</td></tr>
+              <tr><td>Webhook egress</td><td>boolean, default allow</td><td>three levels; unset is <code>allow_all</code></td></tr>
+              <tr><td>Schema</td><td>38 migrations</td><td>adds <code>0190</code>; no down migration</td></tr>
+            </tbody>
+          </table>
+          <p>
+            Two changes are traps. <code>harbor.yml.tmpl</code> labels the egress level <code>block_restricted</code>
+            "(default)", but an unset policy means <code>allow_all</code>, by design (<a href="../trust/#D42">D42</a>,
+            class C, new in v2.16.0). The 2.15 boolean counts while the policy is unset, but the 2.16.0
+            <code>harbor.yml</code> migration drops the old <code>network:</code> block and writes no policy, so a migrated
+            <code>allow_private_network_access: false</code> becomes <code>allow_all</code>
+            (<a href="../trust/#D96">D96</a>, class E). The legacy-signer switch is lost on the same path, which
+            <a href="../trust/#p4-v216">Part 4</a> tells (<a href="../trust/#D101">D101</a>, class E, new in v2.16.0). The
+            second trap is the way back: a v2.15.4 or v2.15.5 core started on a database that v2.16.0 has migrated to
+            version 190 finds no migration file for it and exits at start <span class="recon">reconstruction</span>,
+            not run. If you run v2.15.5:
+          </p>
+          <ul>
+            <li>v2.16.0 adds the hook caller check (<a href="../trust/#D27">D27</a>), the stricter <code>url</code> check
+              (<a href="../trust/#D28">D28</a>, <a href="#p1-a-push">§05</a>), the exporter's fixed project query
+              (<a href="../trust/#D29">D29</a>), quota-retry backoff
+              (<a href="../trust/#D31">D31</a>), the <code>SPOP</code> refresh (<a href="../trust/#D32">D32</a>) and arm64
+              images (<a href="../trust/#D100">D100</a>), and fixes no class A defect;</li>
+            <li>it lacks 15 of v2.15.5's 18 commits, among them the fix that stores webhook target addresses normalised,
+              host lower-cased, userinfo dropped (<a href="../trust/#D17">D17</a>, class B, fixed in v2.15.5 only by <code>f4c74f6d</code>,
+              <a href="https://github.com/goharbor/harbor/pull/24098">PR #24098</a>), and ships older Trivy, adapter and
+              fork releases than v2.15.5;</li>
+            <li>from v2.15.5, 18 Go modules move backwards, the Kubernetes client libraries from 0.37.0 to 0.36.3 among them
+              (<a href="../trust/#D93">D93</a>);</li>
+            <li>before migrating, back up the database with its key, since there is no way back from version 190
+              (<a href="../trust/#D74">D74</a>); on compose, after migrating <code>harbor.yml</code>, set
+              <code>webhook_egress.policy</code> yourself, where a 2.15 <code>false</code> means <code>public_only</code>
+              (<a href="../trust/#D96">D96</a>); Helm was not checked (no 2.16.0 chart by 26 November).</li>
+          </ul>

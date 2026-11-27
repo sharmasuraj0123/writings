@@ -1,0 +1,236 @@
+          <h2 id="p1-no-road"><span class="secnum">{{S}}</span>There is no road to the registry</h2>
+          <p>
+            A plain registry is a server you talk to. In Harbor you never do. nginx, the only container reachable from outside the host, has
+            two upstreams, <code>core</code> and <code>portal</code>, and none for the registry
+            (<code>make/photon/prepare/templates/nginx/nginx.https.conf.jinja:22-36</code>). It sends <code>/</code> to the
+            portal and <code>/c/</code>, <code>/api/</code>, <code>/v2/</code> and <code>/service/</code> to core, and it
+            answers two prefixes with <code>return 404</code> itself: the legacy Docker v1 API, <code>/v1/</code>, and
+            core's job-status hooks, <code>/service/notifications</code> (<code>:161-163</code>, <code>:212-214</code>)
+            <span class="src">from the code</span>. The <code>/v2/</code> location, <code>:165-186</code>, is built for image
+            bytes:
+          </p>
+<pre><code>    location /v2/ {
+{% if internal_tls.enabled %}
+      proxy_pass https://core/v2/;
+
+      proxy_ssl_certificate         /etc/harbor/tls/proxy.crt;
+      proxy_ssl_certificate_key     /etc/harbor/tls/proxy.key;
+      proxy_ssl_trusted_certificate /harbor_cust_cert/harbor_internal_ca.crt;
+      proxy_ssl_verify_depth 2;
+      proxy_ssl_verify        on;
+      proxy_ssl_session_reuse on;
+{% else %}
+      proxy_pass http://core/v2/;
+{% endif %}
+      proxy_set_header Host $http_host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $x_forwarded_proto;
+      proxy_buffering off;
+      proxy_request_buffering off;
+      proxy_send_timeout 900;
+      proxy_read_timeout 900;
+    }</code></pre>
+          <p>
+            Both directions stream, <code>proxy_send_timeout</code> and <code>proxy_read_timeout</code> are 900 seconds,
+            and the server sets no body-size limit
+            (<code>client_max_body_size 0</code>, <code>:76</code>). <code>Host $http_host</code> keeps the port the
+            client used, which matters because core copies that header into the token realm (<a href="#p1-the-token">§04</a>).
+            With internal TLS on, nginx presents its own client certificate and verifies core against Harbor's internal CA.
+            Whichever branch renders, the only <code>proxy_pass</code> target is core.
+          </p>
+
+          <h3>One user, one password, one gate</h3>
+          <p>
+            The registry, for its part, does not check Docker's bearer tokens. Its whole authentication configuration is
+            <code>make/photon/prepare/templates/registry/config.yml.jinja:69-74</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>auth:
+  htpasswd:
+    realm: harbor-registry-basic-realm
+    path: /etc/registry/passwd
+validation:
+  disabled: true</code></pre>
+          <p>
+            The htpasswd file holds one user, <code>harbor_registry_user</code>, with the 32-character password prepare
+            mints on every run. Only core and jobservice receive it in plain text, as environment variables
+            (<code>templates/core/env.jinja:38-39</code>, <code>templates/jobservice/env.jinja:25-26</code>). The
+            <code>validation</code> block switches off only the check on foreign-layer URLs. Core's reverse proxy to the
+            registry is the standard library's single-host proxy with its Director wrapped, in
+            <code>src/server/registry/proxy.go:40-52</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	proxy.Director = basicAuthDirector(proxy.Director)
+	return proxy
+}
+
+func basicAuthDirector(d func(*http.Request)) func(*http.Request) {
+	return func(r *http.Request) {
+		d(r)
+		if r != nil {
+			u, p := config.RegistryCredential()
+			r.SetBasicAuth(u, p)
+		}
+	}
+}</code></pre>
+          <p>
+            Every request core forwards leaves with that credential, overwriting whatever <code>Authorization</code> the
+            client sent. The registry sees one caller for every user, robot and job, and anything that reaches
+            <code>registry:5000</code> on the Harbor network with the credential has full access to every repository
+            <span class="src">from the code</span>. Core is the only gate (<a href="../trust/#D43">D43</a>, class D; v2.16.0 gives the proxy its own transport and keeps
+            the credential).
+          </p>
+          <p>
+            That is a design choice with a date. Until v2.0.0 the registry did check tokens: its template had a
+            <code>token:</code> section naming the issuer <code>harbor-token-issuer</code> and a root certificate bundle,
+            and commit <code>2064a1cd6</code> replaced it with htpasswd on 2020-01-28. The compose file still mounts
+            <code>root.crt</code> into the registry container, but no configuration and no Go code reads it there; the Helm
+            chart has already dropped the mount (<code>docker-compose.yml.jinja:38-40</code>)
+            <span class="src">from the code</span>. The other fixed settings complete the picture: no
+            <code>notifications:</code> section, so the registry emits no events of its own; storage delete enabled, for
+            Harbor's GC; schema1 compatibility on; and an upload-signing secret that is a constant shipped in the
+            template (<code>templates/registry/config.yml.jinja:59</code>). By the register's reading, forging upload state with it
+            buys nothing a replayed upload URL does not, though a holder of the upload's ID can cancel it; reasoned from
+            the code, not run <span class="recon">reconstruction</span>.
+            <a href="../artifacts/#p2-bytes-on-disk">Part 2</a> examines it (<a href="../trust/#D46">D46</a>, class D).
+          </p>
+          <p>
+            The registry is not the only door that nginx leaves closed. Outside the 203 operations of the REST API there
+            are 49 more entry points, parsed from the route files themselves: core's own 19 routes and its 13
+            <code>/v2</code> routes, registryctl's 3, jobservice's 8 and the Trivy adapter's 6
+            (<code>lab/results/gap-entrypoints-authz/entrypoints.py</code>) <span class="recon">measured here</span>. Only
+            core's are routed from outside. jobservice and registryctl demand an inter-service
+            <code>Harbor-Secret</code> credential on everything but their health route, and the Trivy adapter checks no
+            credential at all, mutual TLS being its only option
+            (<code>harbor-scanner-trivy/pkg/http/api/server.go:53-67</code>; <a href="../trust/#D235">D235</a>, class D);
+            all three rely on being reachable only on the Harbor
+            network. Under the chart that network is the whole cluster: jobservice, the Trivy adapter and the registry
+            each sit behind a Service, registryctl on a port of the registry's
+            (<code>harbor-helm/templates/registry/registry-svc.yaml:15-20</code>), and chart v1.19.4 ships no
+            NetworkPolicy, so any pod can reach them unless the cluster's own policy says otherwise
+            <span class="src">from the code</span>. <a href="../trust/#p4-every-door">Part&nbsp;4</a> walks every one of those
+            doors. Figure {{fig-p1-no-road}} puts the pieces together.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-no-road">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">No road to the registry: one door, one key, and the two 404s that only Harbor's nginx provides</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 470" style="min-width: 700px" role="img" aria-label="Top panel, compose: the client reaches nginx, whose upstreams are only core and portal and which answers /v1/ and /service/notifications with 404. Core, beside Postgres and Valkey, is a client's only path to the registry and replaces the caller's credential on every forwarded request with basic auth as harbor_registry_user. The registry authenticates with htpasswd only; root.crt is still mounted but unused since v2.0.0. A grey dashed arc with a red cross marks the missing route from nginx to the registry. Bottom panel, Helm ingress or route: an ingress controller sends /api/, /service/, /v2/ and /c/ to the core Service and has no 404 rules, so the job-status hook path reaches core from outside; at v2.15.x the hook checks no caller, fixed in v2.16.0.">
+                <defs>
+                  <marker id="fig-p1-no-road-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                                  </defs>
+                <text x="20" y="26" class="svg-lane">COMPOSE, AND HELM'S SERVICE EXPOSURES</text>
+                <rect x="20" y="110" width="120" height="56" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="134" class="svg-step">client</text>
+                <text x="32" y="152" class="svg-sub">docker, browser</text>
+
+                <rect x="190" y="70" width="190" height="150" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="204" y="94" class="svg-step">nginx</text>
+                <text x="204" y="114" class="svg-sub">upstreams:</text>
+                <text x="204" y="130" class="svg-sub">core, portal</text>
+                <text x="204" y="152" class="svg-sub">return 404:</text>
+                <text x="204" y="168" class="svg-sub">/v1/</text>
+                <text x="204" y="184" class="svg-sub">/service/notifications</text>
+                <text x="204" y="208" class="svg-sub">/v2/: unbuffered, 900 s</text>
+
+                <rect x="450" y="50" width="168" height="46" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="462" y="78" class="svg-step">portal</text>
+                <rect x="450" y="118" width="168" height="84" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.6"/>
+                <text x="462" y="140" class="svg-step">core</text>
+                <text x="462" y="158" class="svg-sub">16 middlewares (§05)</text>
+                <text x="462" y="174" class="svg-sub">+ v2auth: the only gate</text>
+                <rect x="450" y="220" width="80" height="34" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="458" y="242" class="svg-sub">Postgres</text>
+                <rect x="538" y="220" width="80" height="34" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="546" y="242" class="svg-sub">Valkey</text>
+                <line x1="490" y1="202" x2="490" y2="220" stroke="#3c6f97" stroke-width="1.2"/>
+                <line x1="578" y1="202" x2="578" y2="220" stroke="#3c6f97" stroke-width="1.2"/>
+
+                <rect x="800" y="110" width="170" height="96" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="820" y="134" class="svg-step">registry</text>
+                <text x="820" y="152" class="svg-sub">auth: htpasswd,</text>
+                <text x="820" y="168" class="svg-sub">one user</text>
+                <text x="820" y="186" class="svg-sub">:5000</text>
+                <rect x="982" y="110" width="90" height="62" rx="4" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="990" y="130" class="svg-sub">root.crt</text>
+                <text x="990" y="146" class="svg-sub">unused</text>
+                <text x="990" y="162" class="svg-sub">since v2.0</text>
+                <line x1="971" y1="141" x2="981" y2="141" stroke="#b8b8b1" stroke-width="1.2" stroke-dasharray="3 2"/>
+
+                <line x1="140" y1="138" x2="188" y2="138" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <path d="M380,90 L415,90 L415,73 L448,73" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <line x1="380" y1="150" x2="448" y2="150" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <line x1="618" y1="150" x2="798" y2="150" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <text x="628" y="140" class="svg-sub">Basic auth, every request</text>
+                <text x="628" y="168" class="svg-sub">user harbor_registry_user</text>
+                <path d="M330,70 C330,24 880,24 880,108" fill="none" stroke="#b8b8b1" stroke-width="1.5" stroke-dasharray="5 4"/>
+                <text x="596" y="44" class="svg-step" text-anchor="middle" style="fill: #ad4b43">✕</text>
+                <text x="612" y="26" class="svg-sub">no upstream for the registry</text>
+
+                <line x1="20" y1="268" x2="1060" y2="268" stroke="#deded9" stroke-width="1"/>
+                <text x="20" y="292" class="svg-lane">HELM, EXPOSE.TYPE INGRESS (THE DEFAULT) OR ROUTE</text>
+                <rect x="20" y="340" width="120" height="56" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="364" class="svg-step">client</text>
+                <text x="32" y="382" class="svg-sub">docker, browser</text>
+                <rect x="190" y="306" width="190" height="150" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="204" y="330" class="svg-step">ingress controller</text>
+                <text x="204" y="352" class="svg-sub">/api/ /service/ /v2/ /c/</text>
+                <text x="204" y="368" class="svg-sub">→ core Service</text>
+                <text x="204" y="388" class="svg-sub">/ → portal Service</text>
+                <text x="204" y="412" class="svg-sub">no 404 rules</text>
+                <text x="204" y="440" class="svg-note">not Harbor's nginx</text>
+                <rect x="450" y="336" width="150" height="64" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.6"/>
+                <text x="462" y="360" class="svg-step">core</text>
+                <text x="462" y="378" class="svg-sub">Service</text>
+                <line x1="140" y1="368" x2="188" y2="368" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <line x1="380" y1="368" x2="448" y2="368" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <path d="M380,428 L640,428" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-no-road-ctl)"/>
+                <rect x="650" y="306" width="410" height="150" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="664" y="330" class="svg-lane">REACHES CORE FROM OUTSIDE</text>
+                <text x="664" y="352" class="svg-sub">/service/notifications/…, the job-status hooks</text>
+                <text x="664" y="370" class="svg-sub">at v2.15.x the handler checks no caller</text>
+                <text x="664" y="388" class="svg-sub">D27, class B: fixed in v2.16.0 and on main</text>
+                <text x="664" y="406" class="svg-sub">(7396332d, #24137); not in v2.15.5, and</text>
+                <text x="664" y="424" class="svg-sub">the chart's ingress template is unchanged</text>
+                <text x="664" y="446" class="svg-note">compose, and the chart's own nginx, answer 404 here</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The crossed-out arc is the road that does not exist: every client request for the registry passes through core, which
+              swaps the caller's credential for its own. Under Helm's default exposure the hook prefix reaches core from
+              outside, where Harbor's nginx would answer 404. Read from the nginx and registry templates, core's proxy and
+              the chart's ingress and route templates <span class="src">from the code</span>; the hook's exposure is
+              reasoned from the code, not exercised.
+            </p>
+          </figure>
+
+          <h3>Helm's ingress removes the two 404s</h3>
+          <p>
+            On Kubernetes, under the default Ingress exposure or a Gateway API route, the cluster's controller does
+            nginx's routing job: <code>/api/</code>, <code>/service/</code>, <code>/v2/</code> and <code>/c/</code> to the
+            core Service, <code>/</code> to the portal (<code>harbor-helm/templates/ingress/ingress.yaml:18-24</code>,
+            <code>harbor-helm/templates/gateway-apis/route.yaml:29-44</code>) <span class="src">from the code</span>. The two
+            <code>return 404</code> rules have no equivalent there. The chart's own nginx keeps them, but it is deployed
+            only for the clusterIP, nodePort and loadBalancer exposures. Without the rules, everything under
+            <code>/service/notifications/</code> reaches core from outside the cluster.
+          </p>
+          <p>
+            That prefix carries jobservice's task-status hooks, and at the pin they authenticate nobody: the handler,
+            <code>src/server/handler/job_status_hook.go:37-60</code>, applies whatever status change it is sent without
+            checking the caller. On a v2.15.x Helm install exposed through an ingress or a route, the precondition is
+            reaching that ingress and knowing a retention task's job ID, which the project's developers, maintainers and
+            admins can list; the effect is a rewritten status for that task. This is reasoned from the code, not run
+            <span class="recon">reconstruction</span> (<a href="../trust/#D27">D27</a>, class B: fixed in v2.16.0 and on
+            main). v2.16.0 closes it: commit
+            <code>7396332d</code> (<a href="https://github.com/goharbor/harbor/pull/24137">PR #24137</a>) makes every hook
+            route require the solution user, the identity core gives a request carrying jobservice's inter-service secret,
+            and binds <code>/tasks/:id</code> to its task. v2.15.5 does not carry it, and the chart's ingress template is
+            unchanged. Short of upgrading, a 2.15 Helm install can do what compose's nginx does and refuse
+            <code>/service/notifications/</code> at the ingress controller or route: jobservice posts its hooks to the core
+            Service directly, never through the ingress (<code>src/pkg/task/task.go:169</code>, with <code>CORE_URL</code>
+            from <code>harbor-helm/templates/_helpers.tpl:482-484</code>) <span class="recon">reconstruction</span>.
+            <a href="../jobs/#p3-scan-as-job">Part 3</a> explains the hook protocol and
+            <a href="../trust/#p4-every-door">Part 4</a> the job-ID route.
+          </p>

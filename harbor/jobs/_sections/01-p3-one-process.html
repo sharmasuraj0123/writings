@@ -1,0 +1,246 @@
+          <h2 id="p3-one-process"><span class="secnum">{{S}}</span>One process, one Redis, two ledgers</h2>
+          <p class="lede">
+            Every background job in Harbor, the scan, scheduled garbage collection, replication, preheat, a webhook
+            delivery, runs in one separate process, jobservice, on gocraft/work, a Redis-backed job-queue library for Go.
+            Each job is recorded twice, as a Redis hash in jobservice and a task row in core's Postgres (not Part 2's files
+            and rows), and only an HTTP hook joins them; at the pin it checks no caller (fixed in v2.16.0, not in v2.15.5).
+            Most surprises here follow from that split: statuses that lag or stick, work that dies with a process,
+            decrypted credentials parked in a Valkey with no password (still so in v2.16.0). The proxy cache is the
+            exception: it fills itself with no job, by pushing into core's own <code>/v2/</code>, inside the proxy that, the
+            collection argues, owns every request. <a href="../shape/#p1-a-push">Part 1</a> carried one push of
+            <code>library/hello:1.0</code> through that proxy and <a href="../artifacts/#p2-rows">Part 2</a> into files and
+            rows. This part follows what happens next with no client waiting: the scan, the scheduled garbage collection,
+            the replication to <code>dr.example.com</code>, a pull through a proxy-cache project, and a preheat.
+          </p>
+          <p>
+            Jobservice is its own Go binary with its own Redis database: number 2 under compose and number 1 under Helm,
+            which swaps it with the registry's (<code>harbor/make/photon/prepare/utils/configs.py:459-486</code>,
+            <code>harbor-helm/values.yaml:1176-1185</code>, <code>:1201-1210</code>) <span class="src">from the code</span>. Every jobservice
+            replica, core (for queue-pause flags) and the exporter share that database under one namespace,
+            <code>{harbor_job_service_namespace}</code>. Its main keys, with <code>{ns}</code> for the namespace:
+          </p>
+          <table>
+            <thead>
+              <tr><th>key</th><th>type</th><th>what it holds</th><th>lifetime</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>{ns}:job_stats:&lt;jobID&gt;</code></td><td>hash</td><td>one job: status, revision, ack, parameters</td><td>none until a final status, then 1 or 7 days</td></tr>
+              <tr><td><code>{ns}:jobs:&lt;type&gt;</code></td><td>list</td><td>queued job JSON with its args; core sets <code>:paused</code> beside it</td><td>until dequeued</td></tr>
+              <tr><td><code>{ns}:scheduled</code>, <code>{ns}:retry</code></td><td>zsets</td><td>jobs due later; retries with full args</td><td>until due</td></tr>
+              <tr><td><code>{ns}:period:policies</code></td><td>zset</td><td>periodic policies, scored by a numeric ID</td><td>until unscheduled</td></tr>
+            </tbody>
+          </table>
+          <p>
+            Two curiosities: the braces are a Redis Cluster hash tag (<code>harbor/src/jobservice/runtime/bootstrap.go:125-126</code>)
+            in a product with no Redis Cluster client (<code>gap-state-replicas/redis_keys.py</code>)
+            <span class="recon">measured here</span>, and the library is the fork goharbor/work v0.5.1-patch
+            (<code>harbor/src/go.mod:32</code>, <code>:219-225</code>).
+          </p>
+          <h3>Seventeen names, and what "priority" and "retry" mean</h3>
+          <p>
+            Seventeen names are registered at the pin: thirteen functional jobs, the <code>SCHEDULER</code> tick among them,
+            the <code>DEMO</code> sample and three legacy names kept since v2.2 (<code>bootstrap.go:314-338</code>;
+            <code>jobservice/job_knobs.py</code>) <span class="recon">measured here</span>. Each becomes a gocraft job type
+            with <code>MaxFails</code>, <code>MaxConcurrency</code>, a priority and <code>SkipDead: true</code>, so an
+            exhausted job never lands in gocraft's dead set
+            (<code>harbor/src/jobservice/worker/cworker/c_worker.go:431-438</code>). Figure {{fig-p3-job-catalogue}} is the
+            table.
+          </p>
+          <p>
+            Two knobs mean less than their names. Priority is a weighted random shuffle, so a heavier queue is only likelier
+            to go first, whatever the comment's "always process X jobs before Y jobs" says
+            (<code>harbor/src/jobservice/job/priority.go:24-26</code>; <a href="../trust/#D154">D154</a>, class C, present
+            at v2.15.5 and on main, code unchanged at v2.16.0); and every job weighs 1000 except <code>DEMO</code> and <code>SLACK</code>, at 1
+            (<code>priority.go:40-53</code>) <span class="src">from the code</span>. Retries are gocraft's automatic ones: a
+            failed job runs again while <code>MaxFails − Fails &gt; 0</code>. Harbor turns <code>ShouldRetry() == false</code>
+            into an absurd fail count (<code>harbor/src/jobservice/runner/redis.go:250-257</code>):
+          </p>
+<pre><code>func (rj *RedisJob) retry(j job.Interface, wj *work.Job) {
+	if !j.ShouldRetry() {
+		// Cancel retry immediately
+		// Make it big enough to avoid retrying
+		wj.Fails = 10000000000
+		return
+	}
+}</code></pre>
+          <p>
+            So retention declares three runs and gets one (<code>harbor/src/pkg/retention/job.go:49-61</code>). A
+            replication that keeps failing is retried twice, 16–74 s after the first failure and 31–118 s after the second
+            (<code>jobservice/sched_math.py</code>) <span class="recon">measured here</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-job-catalogue">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The seventeen job names at the pin, with the knobs gocraft runs them by</p>
+            </div>
+            <div class="figure-body plain">
+              <table style="font-size: 13px">
+                <thead>
+                  <tr><th>job</th><th>MaxFails</th><th>MaxConcurrency</th><th>ShouldRetry()</th><th>runs</th><th>credential in<br>parameters</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>IMAGE_SCAN</code></td><td>1</td><td>0</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>scanner registration, robot secret</td></tr>
+                  <tr><td><code>GARBAGE_COLLECTION</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>registry Redis URL</td></tr>
+                  <tr><td><code>REPLICATION</code></td><td>3</td><td>0</td><td>true</td><td>3</td><td>both endpoints' secrets</td></tr>
+                  <tr><td><code>RETENTION</code></td><td>3</td><td>0</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>P2P_PREHEAT</code></td><td>1</td><td>0</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>provider credentials, pull token</td></tr>
+                  <tr><td><code>WEBHOOK</code></td><td>env, 3</td><td>0</td><td>true</td><td>3</td><td>Authorization header, address</td></tr>
+                  <tr><td><code>SLACK</code></td><td>env, 3</td><td style="background: var(--purple-soft)">1</td><td>true</td><td>3</td><td>the Slack URL, itself the secret</td></tr>
+                  <tr><td><code>PURGE_AUDIT_LOG</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>SCAN_DATA_EXPORT</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>true</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>SYSTEM_ARTIFACT_CLEANUP</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>true</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>EXECUTION_SWEEP</code></td><td>1</td><td style="background: var(--purple-soft)">1</td><td>false</td><td style="background: var(--orange-soft)">1</td><td>—</td></tr>
+                  <tr><td><code>AUDIT_LOGS_GDPR_COMPLIANT</code></td><td>3</td><td style="background: var(--purple-soft)">1</td><td>true</td><td>3</td><td>—</td></tr>
+                  <tr><td><code>SCHEDULER</code></td><td>3</td><td>0</td><td>true</td><td>3</td><td>—</td></tr>
+                  <tr><td><code>DEMO</code></td><td>3</td><td style="background: var(--purple-soft)">1</td><td>true</td><td>3</td><td>— (debug sample)</td></tr>
+                  <tr><td><code>IMAGE_REPLICATE</code>, <code>IMAGE_GC</code>, <code>IMAGE_SCAN_ALL</code></td><td>3</td><td>0</td><td>true</td><td>—</td><td>— (legacy)</td></tr>
+                  <tr><td style="border-top: 2px dashed var(--line-dark)"><code>EVENT_REPLICATION</code></td><td style="border-top: 2px dashed var(--line-dark)">3</td><td style="border-top: 2px dashed var(--line-dark)">0</td><td style="border-top: 2px dashed var(--line-dark)">true</td><td style="border-top: 2px dashed var(--line-dark)">3</td><td style="border-top: 2px dashed var(--line-dark)">as <code>REPLICATION</code>; new in v2.16.0</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Orange: runs once; <code>SCAN_DATA_EXPORT</code> and <code>SYSTEM_ARTIFACT_CLEANUP</code> say
+              <code>ShouldRetry()</code> true, but <code>MaxFails</code> 1 wins, one of D164's oddities. Purple: one at a
+              time per Redis; <code>MaxConcurrency</code> 0 means no cap. "env, 3":
+              <code>JOBSERVICE_WEBHOOK_JOB_MAX_RETRY</code>, 3 by default. Knobs from <code>jobservice/job_knobs.py</code>
+              <span class="recon">measured here</span>; credentials are <code>gap-secrets/job_params.py</code>'s parameter
+              keys, annotated by hand <span class="recon">reconstruction</span>. Dashed: the same script on the v2.16.0-rc1
+              tree; no jobservice file changed by GA.
+            </p>
+          </figure>
+
+          <p>
+            Webhook deliveries are jobs too: one <code>WEBHOOK</code> or <code>SLACK</code> job, with its own execution
+            and task, per policy and target, carrying the target's <code>Authorization</code> header in its parameters
+            (<code>harbor/src/controller/event/handler/util/util.go:39-63</code>,
+            <code>harbor/src/pkg/notifier/handler/notification/http_handler.go:56-93</code>). Both take
+            <code>MaxFails</code> from <code>notification.webhook_job_max_retry</code> in harbor.yml, three attempts by
+            default (<code>harbor/src/jobservice/job/impl/notification/webhook_job.go:37-49</code>)
+            <span class="src">from the code</span>. At a weight of 1 against 1000, a waiting Slack message is fetched
+            first about once in a thousand fetches during a scan backlog <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Two records and a hook</h3>
+          <p>
+            A job exists twice. In Redis it is the hash <code>{ns}:job_stats:&lt;jobID&gt;</code>, written in a
+            <code>MULTI</code> with an in-progress count (<code>harbor/src/jobservice/job/tracker.go:304-374</code>). Its
+            <code>revision</code>, a Unix timestamp in seconds set at the first save and at every reset, orders every later
+            write. Statuses are <code>Pending</code> 0, <code>Scheduled</code> 1, <code>Running</code> 2, and
+            <code>Stopped</code>, <code>Error</code> and <code>Success</code>, which share 3
+            (<code>harbor/src/jobservice/job/status.go:49-69</code>). Every status change goes through one Lua
+            compare-and-set (<code>harbor/src/jobservice/common/rds/scripts.go:76-78</code>):
+          </p>
+<pre><code>  -- set same status repeatedly is allowed
+  if rev &lt; aRev or ( rev == aRev and (code &lt; aCode or st == ARGV[1])) then
+    redis.call('hmset', KEYS[1], 'status', ARGV[1], 'update_time', ARGV[3])</code></pre>
+          <p>
+            At one revision, then, only a higher code or the same status again is written: a final status cannot replace
+            another. The same script gives the hash its first expiry, and only at
+            a final status: 86,400 s for <code>Success</code> or <code>Stopped</code>, 604,800 s for <code>Error</code>
+            (<code>scripts.go:88-93</code>) <span class="src">from the code</span>. Until then the hash, parameters
+            included, has none, which matters in §02.
+          </p>
+          <p>
+            In core's Postgres the same job is a <code>task</code> row under an <code>execution</code>, whose vendor type
+            names the kind of work (<code>IMAGE_SCAN</code>, <code>REPLICATION</code>, <code>SCHEDULER</code>, …); both
+            tables come from the v2.1.0 migration (<code>harbor/make/migrations/postgresql/0040_2.1.0_schema.up.sql:6-35</code>).
+            The hook joins them: every transition is POSTed as a <code>StatusChange</code> to
+            <code>&lt;core&gt;/service/notifications/tasks/&lt;taskID&gt;</code>, synchronously on the worker goroutine with a
+            30-second timeout (<code>tracker.go:468-491</code>, <code>harbor/src/jobservice/hook/hook_client.go:67-70</code>).
+            Core repeats the ordering rule in two SQL statements, a <code>run_count</code> bump guarded by
+            <code>status_revision &lt; ?</code> and then the status compare-and-set
+            (<code>harbor/src/pkg/task/dao/task.go:174-206</code>) <span class="src">from the code</span>. Figure
+            {{fig-p3-two-ledgers}} shows both.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-two-ledgers">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One job, two records: jobservice's Redis hash and core's task row, joined only by the status hook</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 500" style="min-width: 700px" role="img" aria-label="Left, jobservice's Redis: the hash ns job_stats jobID with fields status, revision, ack, parameters and web_hook_url, written only through a Lua compare-and-set that writes a newer revision always and, at the same revision, only a higher status code or the same status again; no TTL until a final status, then one or seven days. Middle, a thick arrow: the status hook, a POST to core's service notifications tasks path, synchronous with a 30 second timeout. Right, core's Postgres: the task row with job_id, status_code, status_revision and run_count, updated by two SQL statements, belonging to an execution whose status is derived from its tasks. Bottom right, a key in core's Redis database 0 marks the execution outdated; a refresher on every core replica reads it every 30 seconds.">
+                <defs>
+                  <marker id="fig-p3-two-ledgers-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-two-ledgers-fx" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p3-two-ledgers-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">JOBSERVICE · ITS OWN REDIS DB</text>
+                <text x="20" y="42" class="svg-sub">{ns} = {harbor_job_service_namespace}</text>
+                <rect x="20" y="54" width="360" height="168" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="34" y="76" class="svg-step">{ns}:job_stats:&lt;jobID&gt;  (hash)</text>
+                <text x="34" y="102" class="svg-sub">status</text>
+                <text x="140" y="102" class="svg-sub">Pending … Running, then final</text>
+                <text x="34" y="126" class="svg-sub">revision</text>
+                <text x="140" y="126" class="svg-sub">unix seconds, new per reset</text>
+                <text x="34" y="150" class="svg-sub">ack</text>
+                <text x="140" y="150" class="svg-sub">status core took on a first send</text>
+                <text x="34" y="174" class="svg-sub">parameters</text>
+                <text x="140" y="174" class="svg-sub">job JSON, credentials too</text>
+                <text x="34" y="198" class="svg-sub">web_hook_url</text>
+                <text x="140" y="198" class="svg-sub">core's URL for this task</text>
+                <rect x="20" y="238" width="360" height="40" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="34" y="263" class="svg-sub">{ns}:job_track:inprogress  job → count</text>
+                <rect x="20" y="300" width="360" height="92" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="34" y="322" class="svg-step">Lua compare-and-set</text>
+                <text x="34" y="344" class="svg-sub">newer revision: always written</text>
+                <text x="34" y="362" class="svg-sub">same revision: only a higher status code,</text>
+                <text x="34" y="380" class="svg-sub">or the same status again</text>
+                <path d="M200,300 L200,280" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p3-two-ledgers-fx)" fill="none"/>
+                <path d="M380,337 L410,337 L410,140 L382,140" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p3-two-ledgers-fx)" fill="none"/>
+                <text x="20" y="418" class="svg-note">So at one revision Stopped, Error and Success, all code 3,</text>
+                <text x="20" y="436" class="svg-note">cannot replace one another. TTL: none until a final status;</text>
+                <text x="20" y="454" class="svg-note">then Success or Stopped 86,400 s, Error 604,800 s.</text>
+
+                <line x1="382" y1="96" x2="696" y2="96" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p3-two-ledgers-ctl)"/>
+                <text x="555" y="62" text-anchor="middle" class="svg-step">the status hook</text>
+                <text x="555" y="84" text-anchor="middle" class="svg-sub">POST /service/notifications/tasks/&lt;id&gt;</text>
+                <text x="555" y="116" text-anchor="middle" class="svg-sub">StatusChange JSON, on the worker</text>
+                <text x="555" y="134" text-anchor="middle" class="svg-sub">goroutine, 30 s client timeout</text>
+                <text x="555" y="160" text-anchor="middle" class="svg-note">no caller check at the pin (§02)</text>
+
+                <text x="700" y="24" class="svg-lane">CORE · POSTGRES AND REDIS DB 0</text>
+                <rect x="700" y="54" width="360" height="132" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="714" y="76" class="svg-step">task  (one per jobservice job)</text>
+                <text x="714" y="98" class="svg-sub">job_id, status, status_code</text>
+                <text x="714" y="120" class="svg-sub">status_revision, run_count</text>
+                <text x="714" y="146" class="svg-sub">1. run_count+1 if revision is newer</text>
+                <text x="714" y="166" class="svg-sub">2. status if newer, or same and higher</text>
+                <line x1="880" y1="186" x2="880" y2="216" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-two-ledgers-data)"/>
+                <text x="890" y="206" class="svg-sub">N tasks, 1 execution</text>
+                <rect x="700" y="218" width="360" height="96" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="714" y="240" class="svg-step">execution  (vendor IMAGE_SCAN, …)</text>
+                <text x="714" y="264" class="svg-sub">status derived from its tasks:</text>
+                <text x="714" y="284" class="svg-sub">any open task → Running, else Error,</text>
+                <text x="714" y="302" class="svg-sub">else Stopped, else Success</text>
+                <rect x="700" y="356" width="360" height="62" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="714" y="380" class="svg-sub">cache:execution:id:&lt;n&gt;:vendor:&lt;T&gt;:</text>
+                <text x="714" y="400" class="svg-sub">status_outdate  (deleted after refresh)</text>
+                <path d="M700,170 L676,170 L676,387 L698,387" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p3-two-ledgers-fx)" fill="none"/>
+                <text x="664" y="300" text-anchor="end" class="svg-note">hook handler</text>
+                <text x="664" y="318" text-anchor="end" class="svg-note">flags the execution</text>
+                <path d="M1040,356 L1040,316" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p3-two-ledgers-fx)" fill="none"/>
+                <text x="1030" y="340" text-anchor="end" class="svg-note">every 30 s, on every core</text>
+
+                <text x="20" y="488" class="svg-note">Thick black: the hook call. Dashed purple: state written as a side effect. Thin blue: a row reference. Names and constants from the code; the drawing is a reconstruction.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The hook is the only join. Each side orders writes by the same revision, so a late, repeated or reordered
+              hook is settled by its revision and status code, not by when it arrives. Names and constants
+              <span class="src">from the code</span>; the layout is a reconstruction.
+            </p>
+          </figure>
+
+          <p>
+            An execution's status is derived from its tasks under an optimistic revision
+            (<code>harbor/src/pkg/task/dao/execution.go:224-287</code>), and by default asynchronously: the hook handler drops
+            a <code>status_outdate</code> key into core's Redis, and a loop scans for those keys every 30 s, deleting each
+            after its refresh (<code>execution.go:40-45</code>, <code>:453-486</code>, <code>:543</code>;
+            <code>harbor/src/lib/config/metadata/metadatalist.go:199</code>). Every core replica runs that loop with no lock, as its own
+            comment admits (<code>execution.go:501-505</code>; <a href="../trust/#D32">D32</a>, class B/E). v2.16.0 and main,
+            not v2.15.5, drain one Redis set with <code>SPOP</code> instead, so each execution goes to one replica. It never
+            reads the old keys: an execution whose last hook landed just before the upgrade keeps its status, and a
+            <code>Running</code> one stays so until §07's 168-hour sweep rule <span class="recon">reconstruction</span>.
+          </p>

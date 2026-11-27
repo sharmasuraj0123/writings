@@ -1,0 +1,351 @@
+          <h2 id="p2-bytes-on-disk"><span class="secnum">{{S}}</span>What the registry writes: sessions, <code>_state</code>, links</h2>
+          <p>
+            A layer reaches storage in up to four requests. As their push code reads (fetched 30 October 2026),
+            containerd v2.1.4 HEADs every blob in the target repository first, while Docker's classic pusher in moby
+            v28.0.0 skips the HEAD for a freshly built layer and sends a POST, one PATCH with the whole blob and a PUT with
+            an empty body <span class="src">from the code</span>. The push sequence in <a href="../shape/#p1-a-push">Part
+            1</a> is a reconstruction that combines the two: Docker's upload shape with containerd's HEADs. Through Harbor
+            each request crosses core's route hooks before core proxies it with its own registry credential: the POST
+            meets a proxy-cache guard, quota and a mount hook, the PATCH a size hook only, the PUT quota and the blob hook
+            (<code>harbor/src/server/registry/route.go:99-121</code>) <span class="src">from the code</span>. Figure
+            {{fig-p2-layer-upload}} follows layer 1, 123 bytes, through every lane.
+          </p>
+          <p>
+            A HEAD reaches the registry only if Harbor has a row for the digest. The blob gate looks the digest up in the
+            global <code>blob</code> table, with no repository filter, and answers 404 itself when there is none
+            (<code>harbor/src/server/middleware/blob/head_blob.go:44-79</code>). A known row in <code>none</code> or
+            <code>delete</code> is first <em>touched</em>: its garbage-collection status is reset to <code>none</code> and
+            its <code>update_time</code> stamped (§06). Only then does the registry answer, from the repository's
+            <code>_layers</code> link <span class="src">from the code</span>.
+          </p>
+          <p>
+            The POST opens a session. The registry checks core's basic credential before anything else, draws a version-4
+            UUID from <code>crypto/rand</code>, writes <code>startedat</code> (the start time in RFC 3339, 20 bytes), opens
+            <code>data</code>, which the filesystem driver creates empty, and stores the SHA-256 hash state at offset 0. It
+            answers 202 with <code>Range: 0-0</code> and a <code>Location</code> that carries the <code>_state</code> token.
+            Read in the source of Go 1.26.7, the version Harbor builds with, each stored hash state is exactly 108 bytes.
+            Core's quota hook asks for zero bytes on a plain POST, a cheap "is the project already full?" check
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The PATCH appends the body to <code>data</code>, ignoring <code>Content-Range</code>, and stores another state
+            at the new end, so the final digest never re-reads earlier chunks. Core's one hook turns the response's
+            <code>Range</code> into a size and stores it in the registry's own Redis database, through a client of its own, as
+            <code>upload:&lt;session&gt;:size</code> for 24 hours (<code>harbor/src/controller/blob/controller.go:324-338</code>).
+            The session now peaks at four files and 359 bytes. The PUT closes it. Before the registry sees it, core
+            reserves 123 bytes of quota and probes the blob's garbage-collection status (§05, §06). Then the registry commits in
+            a fixed order, <code>distribution-harbor/registry/storage/blobwriter.go:66-86</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>	bw.Close()
+	desc.Size = bw.Size()
+
+	canonical, err := bw.validateBlob(ctx, desc)
+	if err != nil {
+		return distribution.Descriptor{}, err
+	}
+
+	if err := bw.moveBlob(ctx, canonical); err != nil {
+		return distribution.Descriptor{}, err
+	}
+
+	if err := bw.blobStore.linkBlob(ctx, canonical, desc.Digest); err != nil {
+		return distribution.Descriptor{}, err
+	}
+
+	if err := bw.removeResources(ctx); err != nil {
+		return distribution.Descriptor{}, err
+	}
+
+	err = bw.blobStore.blobAccessController.SetDescriptor(ctx, canonical.Digest, canonical)</code></pre>
+          <p>
+            Validation trusts the resumed digest. The move is skipped when <code>blobs/…/data</code> already exists;
+            that skip is where the registry deduplicates. After the 201, core opens a small transaction of its own to
+            write a <code>blob</code> row and a <code>project_blob</code> link (§03). Counted, that is nine storage
+            operations in Docker's shape, three on POST, two on PATCH and four on PUT; containerd's POST plus one PUT costs
+            eight. The paths and sizes are computed by <code>push_ledger.py</code>
+            <span class="recon">measured here</span>; the order is traced from the code
+            <span class="recon">reconstruction</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-layer-upload">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One layer, four requests: what each lane does for layer 1 (123 bytes)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 500" style="min-width: 700px" role="img" aria-label="Four rows, one per request, across six lanes. HEAD: core's blob gate finds no blob row and answers 404 without asking the registry. POST: core runs the proxy-cache guard, a zero-byte quota check and the mount hook; the registry authenticates core's user, draws a UUID and signs _state; storage gets startedat (20 bytes), an empty data file and a 108-byte hash state. PATCH: core's size hook writes upload:id:size to the registry's Redis; the registry appends 123 bytes and stores a hash state at 123. PUT: core reserves 123 bytes of quota and probes the blob; the registry commits, writing one more hash state, moving the data into blobs/sha256/4f, writing the 71-byte _layers link and deleting the session; it caches the descriptor in Redis; after the 201 core inserts the blob and project_blob rows.">
+                <defs>
+                  <marker id="fig-p2-layer-upload-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-layer-upload-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">CLIENT REQUEST</text>
+                <text x="200" y="24" class="svg-lane">CORE HOOKS</text>
+                <text x="398" y="24" class="svg-lane">REGISTRY</text>
+                <text x="582" y="24" class="svg-lane">STORAGE WRITES</text>
+                <text x="786" y="24" class="svg-lane">REGISTRY'S REDIS</text>
+                <text x="922" y="24" class="svg-lane">POSTGRES</text>
+
+                <rect x="20" y="36" width="160" height="62" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="54" class="svg-step">HEAD …/blobs/4f3e…</text>
+                <text x="28" y="72" class="svg-sub">containerd only;</text>
+                <text x="28" y="88" class="svg-sub">Docker skips it</text>
+                <rect x="200" y="36" width="178" height="62" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="208" y="54" class="svg-sub">blob gate: no row</text>
+                <text x="208" y="72" class="svg-sub">404 from core itself</text>
+                <text x="208" y="88" class="svg-sub">(a known row is touched)</text>
+                <text x="398" y="72" class="svg-note">not asked</text>
+                <text x="930" y="54" class="svg-sub">SELECT blob</text>
+                <text x="930" y="72" class="svg-sub">by digest only</text>
+                <line x1="180" y1="67" x2="196" y2="67" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-layer-upload-c)"/>
+
+                <rect x="20" y="108" width="160" height="84" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="126" class="svg-step">POST …/uploads/</text>
+                <text x="28" y="144" class="svg-sub">→ 202, Range: 0-0</text>
+                <text x="28" y="162" class="svg-sub">Location …?_state=</text>
+                <rect x="200" y="108" width="178" height="84" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="208" y="126" class="svg-sub">proxy-cache guard</text>
+                <text x="208" y="144" class="svg-sub">quota: request 0 B</text>
+                <text x="208" y="162" class="svg-sub">mount hook (no mount)</text>
+                <text x="208" y="180" class="svg-sub">inside the request tx</text>
+                <rect x="398" y="108" width="166" height="84" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="406" y="126" class="svg-sub">htpasswd: core's user</text>
+                <text x="406" y="144" class="svg-sub">UUID v4, crypto/rand</text>
+                <text x="406" y="162" class="svg-sub">sign _state</text>
+                <rect x="582" y="118" width="10" height="10" fill="#ece6f3" stroke="#765b98"/>
+                <text x="598" y="126" class="svg-sub">startedat</text><text x="772" y="126" class="svg-sub" text-anchor="end">20 B</text>
+                <rect x="582" y="136" width="10" height="10" fill="#ece6f3" stroke="#765b98"/>
+                <text x="598" y="144" class="svg-sub">data</text><text x="772" y="144" class="svg-sub" text-anchor="end">0 B</text>
+                <rect x="582" y="154" width="10" height="10" fill="#ece6f3" stroke="#765b98"/>
+                <text x="598" y="162" class="svg-sub">state @0</text><text x="772" y="162" class="svg-sub" text-anchor="end">108 B</text>
+                <text x="930" y="126" class="svg-sub">read quota;</text>
+                <text x="930" y="144" class="svg-sub">usage unchanged,</text>
+                <text x="930" y="162" class="svg-sub">no write</text>
+                <line x1="180" y1="150" x2="196" y2="150" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-layer-upload-c)"/>
+                <line x1="378" y1="150" x2="394" y2="150" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-layer-upload-c)"/>
+                <line x1="564" y1="141" x2="578" y2="141" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-layer-upload-d)"/>
+
+                <rect x="20" y="202" width="160" height="66" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="220" class="svg-step">PATCH &lt;Location&gt;</text>
+                <text x="28" y="238" class="svg-sub">body 123 B</text>
+                <text x="28" y="256" class="svg-sub">→ 202, Range: 0-122</text>
+                <rect x="200" y="202" width="178" height="66" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="208" y="220" class="svg-sub">size hook only</text>
+                <text x="208" y="238" class="svg-sub">no transaction</text>
+                <rect x="398" y="202" width="166" height="66" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="406" y="220" class="svg-sub">check _state, append</text>
+                <text x="406" y="238" class="svg-sub">Content-Range ignored</text>
+                <rect x="582" y="212" width="10" height="10" fill="#ece6f3" stroke="#765b98"/>
+                <text x="598" y="220" class="svg-sub">data</text><text x="772" y="220" class="svg-sub" text-anchor="end">+123 B</text>
+                <rect x="582" y="230" width="10" height="10" fill="#ece6f3" stroke="#765b98"/>
+                <text x="598" y="238" class="svg-sub">state @123</text><text x="772" y="238" class="svg-sub" text-anchor="end">108 B</text>
+                <rect x="786" y="202" width="124" height="66" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="794" y="220" class="svg-sub">SET upload:</text>
+                <text x="794" y="238" class="svg-sub">&lt;id&gt;:size = 123</text>
+                <text x="794" y="256" class="svg-sub">TTL 24 h</text>
+                <line x1="180" y1="235" x2="196" y2="235" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-layer-upload-c)"/>
+                <line x1="378" y1="235" x2="394" y2="235" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-layer-upload-c)"/>
+                <line x1="564" y1="226" x2="578" y2="226" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-layer-upload-d)"/>
+                <path d="M300,268 L300,284 L848,284 L848,273" fill="none" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-layer-upload-d)"/>
+
+                <rect x="20" y="298" width="160" height="104" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="28" y="316" class="svg-step">PUT &lt;Location&gt;</text>
+                <text x="28" y="334" class="svg-sub">&amp;digest=sha256:4f3e…</text>
+                <text x="28" y="352" class="svg-sub">empty body</text>
+                <text x="28" y="370" class="svg-sub">→ 201 + digest</text>
+                <rect x="200" y="298" width="178" height="104" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="208" y="316" class="svg-sub">before: quota reserve</text>
+                <text x="208" y="334" class="svg-sub">123 B (compare-and-set),</text>
+                <text x="208" y="352" class="svg-sub">then blob probe</text>
+                <text x="208" y="370" class="svg-sub">after 201: own small</text>
+                <text x="208" y="388" class="svg-sub">transaction</text>
+                <rect x="398" y="298" width="166" height="104" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="406" y="316" class="svg-sub">commit: close,</text>
+                <text x="406" y="334" class="svg-sub">validate (resumed</text>
+                <text x="406" y="352" class="svg-sub">hash), move, link,</text>
+                <text x="406" y="370" class="svg-sub">remove session,</text>
+                <text x="406" y="388" class="svg-sub">cache descriptor</text>
+                <rect x="582" y="308" width="10" height="10" fill="#ece6f3" stroke="#765b98"/>
+                <text x="598" y="316" class="svg-sub">state</text><text x="772" y="316" class="svg-sub" text-anchor="end">108 B</text>
+                <rect x="582" y="326" width="10" height="10" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="598" y="334" class="svg-sub">move data → blobs/…/4f/…</text>
+                <rect x="582" y="344" width="10" height="10" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="598" y="352" class="svg-sub">_layers/…/link</text><text x="772" y="352" class="svg-sub" text-anchor="end">71 B</text>
+                <rect x="582" y="362" width="10" height="10" fill="#ece6f3" stroke="#765b98"/>
+                <text x="598" y="370" class="svg-sub">delete _uploads/&lt;id&gt;/</text>
+                <rect x="786" y="298" width="124" height="104" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="794" y="316" class="svg-sub">HMSET blobs::4f3e…</text>
+                <text x="794" y="334" class="svg-sub">SADD repository::</text>
+                <text x="794" y="352" class="svg-sub">  …hello::blobs</text>
+                <text x="794" y="370" class="svg-sub">HSET repo hash</text>
+                <text x="794" y="388" class="svg-sub">no TTL</text>
+                <rect x="922" y="298" width="146" height="104" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text x="930" y="316" class="svg-sub">before: UPDATE</text>
+                <text x="930" y="334" class="svg-sub">quota_usage +123</text>
+                <text x="930" y="352" class="svg-sub">after: INSERT blob</text>
+                <text x="930" y="370" class="svg-sub">(octet-stream, 123),</text>
+                <text x="930" y="388" class="svg-sub">project_blob</text>
+                <line x1="180" y1="350" x2="196" y2="350" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-layer-upload-c)"/>
+                <line x1="378" y1="350" x2="394" y2="350" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-layer-upload-c)"/>
+                <line x1="564" y1="340" x2="578" y2="340" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-layer-upload-d)"/>
+                <line x1="564" y1="384" x2="782" y2="384" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-layer-upload-d)"/>
+
+                <text x="20" y="432" class="svg-sub" style="fill:#252525">Storage operations for this shape: POST 3 + PATCH 2 + PUT 4 = 9. containerd's POST plus one PUT costs 8.</text>
+                <text x="20" y="452" class="svg-sub">Peak session before the commit: 4 files, 359 B (startedat 20, data 123, two hash states of 108).</text>
+                <rect x="20" y="470" width="12" height="12" fill="#ece6f3" stroke="#765b98"/>
+                <text x="38" y="480" class="svg-sub">session file, gone at commit</text>
+                <rect x="260" y="470" width="12" height="12" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="278" y="480" class="svg-sub">the layer's bytes</text>
+                <rect x="430" y="470" width="12" height="12" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="448" y="480" class="svg-sub">71-byte link</text>
+                <line x1="580" y1="476" x2="610" y2="476" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-layer-upload-c)"/>
+                <text x="618" y="480" class="svg-sub">request path</text>
+                <line x1="730" y1="476" x2="760" y2="476" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-layer-upload-d)"/>
+                <text x="768" y="480" class="svg-sub">write</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Paths and byte counts are measured here by <code>push_ledger.py</code> over the synthetic image, except the
+              108-byte hash state, read in Go 1.26.7's source; the order of operations is reconstructed from the pinned
+              code, and no registry ran. The HEAD row is containerd's habit;
+              Docker's classic pusher sends no HEAD for a freshly built layer. Blob PATCH and PUT run outside the request
+              transaction that wraps the other writes.
+            </p>
+          </figure>
+
+          <h3>The <code>_state</code> token</h3>
+          <p>
+            The registry keeps no session table. What it needs to resume an upload rides in the <code>_state</code> query
+            parameter: base64url of an HMAC-SHA256 over a small JSON record, followed by the JSON itself, signed and not
+            encrypted (<code>distribution-harbor/registry/handlers/hmac.go:64-74</code>). Figure {{fig-p2-state-token}}
+            opens layer 1's token and the check each field meets <span class="src">from the code</span>.
+          </p>
+          <p>
+            The secret is the odd part. Compose renders the literal <code>secret: placeholder</code> on every install
+            (<code>harbor/make/photon/prepare/templates/registry/config.yml.jinja:59</code>), and v2.15.5, v2.16.0 and main
+            still do. Helm takes <code>registry.secret</code> from its values, else the value already in its Secret, else
+            16 random characters (<code>harbor-helm/templates/registry/registry-secret.yaml:12</code>)
+            <span class="src">from the code</span>. A Python port of <code>hmac.go</code>
+            (<code>gap-registry-storage/hmac_port.py</code>), checked against all 35 pairs in
+            <code>distribution-harbor/registry/handlers/hmac_test.go:5-105</code>, confirms that a token signed with
+            <code>placeholder</code> verifies on any compose registry; no token was sent anywhere
+            <span class="src">from the tests</span> <span class="recon">measured here</span>. That buys little. The
+            request must first pass core's push check for the project or, inside the network, the registry's own
+            password, and the token can then only re-address or cancel an upload whose UUID is already known, as a
+            replayed <code>Location</code> can (<a href="../trust/#D46">D46</a>, class D, still present). The constant is
+            also what lets registry replicas resume each other's uploads over shared storage; an empty secret becomes
+            random per process, and a PATCH that lands on another replica fails <span class="recon">reconstruction</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-state-token">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Layer 1's POST token, opened: a 32-byte MAC, 126 bytes of plain JSON, and what each field is checked against</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="The Location after layer 1's POST carries _state, here 212 base64url characters, the most layer 1's POST token can have, that decode to a 32-byte HMAC-SHA256 followed by 126 bytes of plain JSON. The JSON has four fields: Name library/hello, a placeholder UUID, Offset 0 and StartedAt with nanoseconds. Checks: the MAC must verify under the HTTP secret; Name must equal the repository in the URL; UUID must equal the UUID in the URL; Offset must equal the stored data size or the upload is cancelled; StartedAt is never compared. Compose signs with the constant placeholder, Helm with 16 random characters per release.">
+                <defs>
+                  <marker id="fig-p2-state-token-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">LOCATION AFTER THE POST · LAYER 1 · COMPOSE</text>
+                <text x="20" y="44" class="svg-sub">https://&lt;host&gt;/v2/library/hello/blobs/uploads/11111111-1111-4111-8111-111111111111?_state=&lt;token&gt;</text>
+                <rect x="20" y="60" width="180" height="40" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="30" y="78" class="svg-step">HMAC-SHA256</text>
+                <text x="30" y="93" class="svg-sub">32 bytes (elided)</text>
+                <rect x="200" y="60" width="860" height="40" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="210" y="78" class="svg-step">JSON, 126 bytes, plain text</text>
+                <text x="210" y="93" class="svg-sub">base64url( MAC ‖ JSON ) = 212 characters; the MAC covers the JSON bytes</text>
+
+                <rect x="210" y="122" width="160" height="50" rx="3" fill="#fff" stroke="#3c6f97"/>
+                <text x="220" y="141" class="svg-step">Name</text>
+                <text x="220" y="160" class="svg-sub">library/hello</text>
+                <rect x="380" y="122" width="260" height="50" rx="3" fill="#fff" stroke="#3c6f97"/>
+                <text x="390" y="141" class="svg-step">UUID</text>
+                <text x="390" y="160" class="svg-sub">11111111-1111-4111-8111-111111111111</text>
+                <rect x="650" y="122" width="180" height="50" rx="3" fill="#fff" stroke="#3c6f97"/>
+                <text x="660" y="141" class="svg-step">Offset</text>
+                <text x="660" y="160" class="svg-sub">0</text>
+                <rect x="840" y="122" width="220" height="50" rx="3" fill="#fff" stroke="#3c6f97"/>
+                <text x="850" y="141" class="svg-step">StartedAt</text>
+                <text x="850" y="160" class="svg-sub">2026-10-30T09:00:00.123456789Z</text>
+                <line x1="290" y1="100" x2="290" y2="118" stroke="#3c6f97" stroke-width="1.2"/>
+                <line x1="510" y1="100" x2="510" y2="118" stroke="#3c6f97" stroke-width="1.2"/>
+                <line x1="740" y1="100" x2="740" y2="118" stroke="#3c6f97" stroke-width="1.2"/>
+                <line x1="950" y1="100" x2="950" y2="118" stroke="#3c6f97" stroke-width="1.2"/>
+
+                <line x1="110" y1="100" x2="110" y2="196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-state-token-a)"/>
+                <line x1="290" y1="172" x2="290" y2="196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-state-token-a)"/>
+                <line x1="510" y1="172" x2="510" y2="196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-state-token-a)"/>
+                <line x1="740" y1="172" x2="740" y2="196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-state-token-a)"/>
+                <line x1="950" y1="172" x2="950" y2="196" stroke="#b8b8b1" stroke-width="1.2" stroke-dasharray="4 3"/>
+
+                <rect x="20" y="200" width="180" height="56" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="30" y="218" class="svg-num">1</text>
+                <text x="44" y="218" class="svg-sub">verify the MAC under</text>
+                <text x="44" y="234" class="svg-sub">the HTTP secret</text>
+                <rect x="210" y="200" width="160" height="56" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="220" y="218" class="svg-num">2</text>
+                <text x="234" y="218" class="svg-sub">equals the</text>
+                <text x="234" y="234" class="svg-sub">repository in URL</text>
+                <rect x="380" y="200" width="260" height="56" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="390" y="218" class="svg-num">3</text>
+                <text x="404" y="218" class="svg-sub">equals the UUID in the URL path</text>
+                <rect x="650" y="200" width="180" height="56" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="660" y="218" class="svg-num">4</text>
+                <text x="674" y="218" class="svg-sub">equals the stored</text>
+                <text x="674" y="234" class="svg-sub">data size, or the</text>
+                <text x="674" y="250" class="svg-sub">upload is cancelled</text>
+                <rect x="840" y="200" width="220" height="56" rx="3" fill="#fff" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="850" y="218" class="svg-sub">never compared</text>
+                <text x="850" y="234" class="svg-sub">carried, not checked</text>
+                <text x="850" y="250" class="svg-sub">(not a finding)</text>
+
+                <text x="20" y="286" class="svg-note">Compose signs with the constant placeholder on every install; Helm with registry.secret, else 16 random characters.</text>
+                <text x="20" y="306" class="svg-note">A token forged with placeholder can only re-address or cancel an upload whose UUID is already known, as a replayed Location can (D46).</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The structure, the lengths and the check order come from the code and from a port checked against
+              <code>hmac_test.go</code> (<code>gap-registry-storage/hmac_port.py</code>, measured here). The field values are reconstructed for
+              layer 1 with a placeholder UUID and clock, and no token string is printed. The clock's nine fractional digits
+              are the most Go writes; it drops trailing zeros, so layer 1's real POST token is up to 212 characters.
+            </p>
+          </figure>
+
+          <h3>Manifests, redirects and a cache</h3>
+          <p>
+            The manifest PUT arrives by digest, because core rewrote it. The registry caps the body at 4 MiB, as core
+            already did, and rejects a body whose digest differs from the URL with <code>DIGEST_INVALID</code>
+            (<code>distribution-harbor/registry/handlers/manifests.go:29</code>, <code>:300-325</code>). It writes no tag
+            files, and stats every reference in the pushing repository, except layer descriptors that carry
+            <code>urls</code>. Those are at most URL-checked, and with Harbor's <code>validation: disabled</code> only for
+            scheme and fragment (<a href="../trust/#D135">D135</a>, class D, still present). The 730 bytes go into the blob
+            store with one 71-byte revision link <span class="src">from the code</span>.
+          </p>
+          <p>
+            On the way out, with redirects on, the default, a blob GET or HEAD first asks the storage driver for a URL.
+            The filesystem driver never gives one, so on a default compose install every layer byte flows registry, core,
+            nginx. S3 presigns for 20 minutes, and the 307 leaves before <code>Docker-Content-Digest</code> or
+            <code>Content-Length</code> are set (<code>distribution-harbor/registry/storage/blobserver.go:14-78</code>)
+            <span class="src">from the code</span>. Against the public demo instance (v2.15.4 portal, core most likely
+            v2.15.4, 30 Oct 2026), a HEAD for a public image's config blob returned 307 to a path-style S3 URL whose key
+            is distribution's
+            <code>docker/registry/v2/blobs/sha256/2d/&lt;hex&gt;/data</code>, with <code>X-Amz-Expires=1200</code> and no
+            size or digest header; the rest of the presigned query is elided here <span class="recon">measured here</span>.
+            <a href="../trust/#D137">D137</a> (class D, still present) records that, with the fork's lack of a
+            single-POST upload. Distribution's <code>redirect</code> storage middleware, which rewrites every blob URL to
+            a fixed host, is compiled in, and neither installer can configure it (<a href="../trust/#D138">D138</a>,
+            class D, still present).
+          </p>
+          <p>
+            Both installers also switch on distribution's descriptor cache in the registry's Redis database: a global hash
+            <code>blobs::&lt;digest&gt;</code>, a per-repository set and a per-repository hash, none with a TTL. A
+            repository-scoped stat answers from Redis alone when the digest is in that set, and the cache's
+            <code>Clear</code> empties the global hash and leaves the repository's membership
+            <span class="src">from the code</span>. After the example push it would hold eight keys
+            <span class="recon">reconstruction</span>. registryctl never touches Redis, so the cache can vouch for bytes
+            that are gone (<a href="../trust/#D133">D133</a>, §06). None of this is Harbor's code. Of eighteen files on the
+            write path, twelve are byte-identical to upstream distribution v2.8.2, the release registryctl links (§07),
+            and six differ only in import paths, <code>io.ReadSeekCloser</code> signatures and two error-message
+            capitalisations (<code>gap-registry-storage/write_path_drift.sh</code>) <span class="recon">measured here</span>.
+          </p>
