@@ -1,0 +1,73 @@
+          <h2 id="p4-ordering"><span class="secnum">{{S}}</span>Ordering keys and redelivery</h2>
+          <p>
+            By default there is no order at all. Ordering is opt-in at two ends: the publisher sets <code>ordering_key</code> on a
+            message, and the subscription sets <code>enable_message_ordering</code>. Then messages with the same key are delivered
+            "in the order in which they are received by the Pub/Sub system" (<code>pubsub.proto:1063-1071</code>,
+            <code>:1594-1598</code>) <span class="src">from the code</span>. Received, not published. Two publisher processes using one
+            key get whatever order their requests reached the service in. Per Google's docs, the order is also scoped to one key
+            published in one region, each key is capped at 1 MBps of publish throughput, and dead-lettering may break it
+            <span class="src">from the docs</span>.
+          </p>
+          <p>
+            Compare the rest of the collection. Redis has one total order per node, NATS core FIFO per publisher connection,
+            Postgres one commit order per instance, JetStream one order per stream. Google has no order across keys and none across
+            regions, and asks the publisher to name the unit it wants ordered.
+          </p>
+
+          <h3>What the publisher pays</h3>
+          <p>
+            The publish side of the bargain is the scheduler from earlier: each non-empty key gets <code>HandlerLimit = 1</code>, so
+            one Publish RPC per key is in flight at a time, and a key's throughput is bounded by one round trip per batch. Any error
+            pauses the key until <code>ResumePublish</code>, including a local flow-control refusal that never reached the server (<a href="../no-broker/#D50">D50</a>).
+            The pause is what keeps order: a failed batch cannot be overtaken by the next one, because the next one is refused locally
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Hedging is excluded twice. A publisher with both hedging and ordering set fails every <code>Publish</code> with
+            <code>errPublisherHedgingAndOrderingEnabled</code> (<code>publisher.go:244-248</code>), and the bundle handler only hedges
+            the empty key (<code>publisher.go:530</code>). A hedge would put a second, later copy of a batch in flight, which is
+            exactly what one-in-flight-per-key forbids <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>What the subscriber means by "in order"</h3>
+          <p>
+            The Go subscriber applies client-side ordering only if the server says ordering is enabled on the subscription; then
+            messages are scheduled by key, otherwise all under key <code>""</code>, fully concurrent
+            (<code>subscriber.go:431-437</code>). The <code>ReceiveScheduler</code> runs one worker per key, which drains that key's
+            queue item by item and only then frees its slot; unordered items each get their own goroutine
+            (<code>receive_scheduler.go:94-103</code>). The number of slots equals <code>MaxOutstandingMessages</code>.
+          </p>
+          <p>
+            "In order" therefore means one thing: the next callback for a key starts after the previous callback returns. The
+            scheduler waits for the callback, not for the ack RPC (<code>subscriber.go:473-484</code>) <span class="src">from the code</span>.
+            A callback that returns, and whose ack then fails or is lost, has already let the next message through. With exactly-once
+            and ordering both on, Google's docs say out-of-order acks are failed with temporary errors, the server side of the proto's
+            <code>unordered_ack_ids</code> field <span class="src">from the docs</span>.
+          </p>
+          <p>
+            The lab checked the end-to-end effect against the pin-era fake, 3 keys × 40 messages <span class="recon">measured here</span>,
+            against the fake:
+          </p>
+<pre><code>[order] sub=ordered   received=120 in 3.94s; adjacent inversions within keys=0; max concurrent callbacks=1; k0 first 12=[0 1 2 3 4 5 6 7 8 9 10 11]
+[order] sub=unordered received=120 in 1.28s; adjacent inversions within keys=54; max concurrent callbacks=1; k0 first 12=[23 2 4 3 31 28 38 37 0 27 15 6]</code></pre>
+          <p>
+            Zero inversions on the ordered subscription, 54 on the plain one. The disorder on the plain one is the fake's: pstest
+            iterates a Go map. Its ordered mode is stricter than the service too. It delivers only the oldest unacked message per key
+            and skips the key while that head is outstanding, one message in flight per key (<code>pstest/fake.go:1179-1203</code>).
+            The ordered run took 3.94 s against 1.28 s in a single run; with one message in flight per key that is expected, and
+            it says nothing about the service's speed.
+          </p>
+
+          <h3>Redelivery replays the key</h3>
+          <p>
+            The sharpest edge is documented. Per Google's ordering page, when one message on a key is redelivered, every later
+            message for that key is redelivered too, "even acknowledged ones" <span class="src">from the docs</span>. For example, a nack on
+            message 5 of key A would bring back 6, 7 and 8 that the handler already processed and acked. Order is preserved by replaying,
+            not by holding back. That is register entry <a href="../no-broker/#D67">D67</a>, class D.
+          </p>
+          <p>
+            It meets the nack race in an unpleasant way. On an ordered key, a nack that a stale receipt modack re-leases, as the
+            pin-era fake did, would hold the whole key for the lease, not just one message <span class="recon">reconstruction</span>,
+            not measured. And a handler that is not idempotent sees the replay as new work. The ordering guarantee is real, but it
+            is a delivery order with replays, so the handler still has to tolerate seeing a message it has already acked.
+          </p>

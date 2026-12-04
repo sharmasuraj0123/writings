@@ -1,0 +1,92 @@
+          <h2 id="p2-notify-is-a-commit"><span class="secnum">{{S}}</span>NOTIFY is a commit</h2>
+          <p class="lede">
+            Publish/subscribe is one idea: address what a message is about, and let something in the middle decide who gets it.
+            Every system in this collection is defined by where it puts the buffer and who pays when a subscriber falls behind.
+            Postgres gives the strangest answer of the six. A NOTIFY is a write inside the publisher's transaction. At commit it
+            goes into one shared queue for the whole instance, under a global lock. That lock buys total commit order. It costs
+            serialised commits, and when any listener behind the head stops reading, there is no buffer to drop: the publisher's
+            COMMIT fails. <a href="../one-publish/">Part 1</a> showed brokers that cut the slow subscriber; this part shows a
+            database that refuses the publisher instead.
+          </p>
+          <p>
+            Start with what the statement does when it runs. Nothing leaves the backend. The header of <code>async.c</code>,
+            versioned "as of v19", says NOTIFY only appends to a backend-local list, and that the list is processed at transaction
+            end (<code>async.c:46-50</code>). Each NOTIFY allocates a <code>Notification</code> in
+            <code>CurTransactionContext</code>; the first one of a transaction or subtransaction starts a new list level
+            (<code>async.c:936-982</code>) <span class="src">from the code</span>. The rest of the function is a duplicate check.
+            <code>async.c:972-982</code>:
+          </p>
+<pre><code>		/* Now check for duplicates */
+		if (AsyncExistsPendingNotify(n))
+		{
+			/* It's a dup, so forget it */
+			pfree(n);
+			MemoryContextSwitchTo(oldcontext);
+			return;
+		}
+
+		/* Append more events to existing list */
+		AddEventToPendingNotifies(n);</code></pre>
+          <p>
+            "Identical" means byte equality of channel and payload: lengths first, then a <code>memcmp</code> of both strings with
+            their terminators (<code>async.c:3251-3252</code>). Below 16 pending events the check is a linear scan; at 16 the
+            backend builds a hash table and keeps the list for order (<code>async.c:489-495</code>). The documentation states the
+            same contract: delivery only if the transaction commits, identical pairs folded within one transaction, never across
+            two <span class="src">from the docs</span>.
+          </p>
+
+          <h3>What a listener sees</h3>
+          <p>
+            The lab ran each rule on PostgreSQL 19.0 with a Python listener (<code>run.sh semantics</code>, output in
+            <code>out_basic.txt</code>) <span class="recon">measured here</span>:
+          </p>
+<pre><code>before COMMIT, listener got: []
+after COMMIT, listener got: [('ch', 'a')]
+after ROLLBACK, listener got: []
+20x 'dup' + 'other' + 'dup' in one xact, listener got: [('ch', 'dup'), ('ch', 'other')]
+3 xacts each NOTIFY 'dup', listener got: [('ch', 'dup'), ('ch', 'dup'), ('ch', 'dup')]
+pg_notify 3,1,2,NULL in one xact, listener got: [('ch', '3'), ('ch', '1'), ('ch', '2'), ('ch', '')]
+savepoint test, listener got: [('ch', 'outer'), ('ch', 'inner-kept')]</code></pre>
+          <p>
+            Twenty-two NOTIFYs in one transaction arrive as two. Three transactions each sending <code>dup</code> arrive as three.
+            Order inside a transaction holds, and a NULL payload arrives as an empty string. A rolled-back savepoint drops only its
+            own NOTIFY: an aborted subtransaction's list is popped and discarded, and a committed one is merged into its parent
+            with duplicates removed (<code>async.c:2489-2496</code>). The practical edge is a per-row trigger that NOTIFYs the
+            same text for every row. The listener hears it once. The register has that as <a href="../no-broker/#D33">D33</a>,
+            class D, documented.
+          </p>
+          <p>
+            LISTEN and UNLISTEN are queued the same way, as actions in <code>CurTransactionContext</code>, but are not
+            de-duplicated: order matters when an <code>UNLISTEN *</code> sits between them, so the final per-channel intent is
+            computed at pre-commit (<code>async.c:1003-1006</code>). A NOTIFY followed by a LISTEN on the same channel in one
+            transaction delivers to the session itself at commit, which the code calls odd but historical
+            (<code>async.c:505-508</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>The statement and the function disagree</h3>
+          <p>
+            <code>pg_notify(channel, payload)</code> maps SQL NULLs to empty strings, refuses to run during recovery, and calls the
+            same <code>Async_Notify</code> as the statement (<code>async.c:866-879</code>). The arguments still differ in one way.
+            The statement's channel is an SQL identifier, so <code>NOTIFY MixedCase</code> folds to lower case; the function takes
+            a string and keeps it. In the lab a listener on <code>"MixedCase"</code> got only the function's message. Length goes
+            the same way: LISTEN silently truncated a 70-character identifier to 63 bytes, while <code>pg_notify</code> rejected
+            a 64-byte channel with 22023 <span class="recon">measured here</span>. That is
+            <a href="../no-broker/#D29">D29</a>. The payload limit, 7,999 bytes, is the subject of the next section.
+          </p>
+          <p>
+            Two-phase commit is refused outright: PREPARE TRANSACTION errors if the transaction did LISTEN, UNLISTEN or NOTIFY
+            (<code>async.c:1148-1152</code>). On a default server the user never sees that message. The lab got
+            <code>55000 prepared transactions are disabled</code> first, because <code>max_prepared_transactions</code> is 0
+            (<a href="../no-broker/#D34">D34</a>).
+          </p>
+
+          <h3>A publish costs a commit</h3>
+          <p>
+            Because a NOTIFY rides a transaction, its price is a commit. In the collection's cross-system harness, with one
+            subscriber and a pipelined single publisher, Redis completed about 400,000 PUBLISHes in 1.36 s and NATS 400,000 PUBs
+            in 0.97 s; Postgres completed 89,500 NOTIFY commits in 3.02 s, each one a WAL-flushed commit under default settings.
+            Single run, loopback, relative only <span class="recon">measured here</span>. Since PG 15 the signals are sent from
+            inside <code>CommitTransaction</code>, so a procedure that commits mid-call notifies other sessions at once, while
+            delivery to its own client still waits for the end of the command (commit <code>2e4eae87d0</code>). The rest of this
+            part follows that commit.
+          </p>

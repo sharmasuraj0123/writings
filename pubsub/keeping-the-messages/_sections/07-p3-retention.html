@@ -1,0 +1,93 @@
+          <h2 id="p3-retention"><span class="secnum">{{S}}</span>Retention decides what an ack deletes</h2>
+          <p>
+            An ack moves a consumer's floor. Whether it also deletes the message is the stream's decision, made by its retention
+            policy (<code>store.go:148-159</code>). On interest and work-queue streams an ack calls <code>mset.ackMsg</code>, which
+            removes the message only when no other consumer still needs it; on a standalone server it removes inline, in a cluster
+            the stream leader proposes the delete (<code>stream.go:9484-9542</code>) <span class="src">from the code</span>. An ack
+            can even arrive before the message is applied on a replica; it is kept as a "pre-ack" and honoured when the message
+            lands (<code>stream.go:9504-9511</code>).
+          </p>
+          <p>
+            "Interest" is judged against the consumers that exist at ack time. Each one whose filter matches the subject and that
+            has not yet acked keeps the message alive (<code>stream.go:9378-9390</code>). That has an edge at the start, where no
+            consumer exists. <code>stream.go:7356-7366</code>:
+          </p>
+<pre><code>	var noInterest bool
+
+	// If we are interest based retention and have no consumers then we can skip.
+	if interestRetention {
+		mset.clsMu.RLock()
+		noInterest = numConsumers == 0 || mset.csl == nil || !mset.csl.HasInterest(subject)
+		mset.clsMu.RUnlock()
+	}</code></pre>
+          <p>
+            With no interest the store records a skipped sequence (<code>SkipMsgNoInterest</code>), and the publisher still gets a
+            normal success ack with that sequence. Measured: <code>{"stream":"INT","seq":1}</code> came back while the stream held 0
+            messages (<a href="../no-broker/#D38">D38</a>) <span class="recon">measured here</span>. A sequence was consumed; nothing was stored. A PubAck on an
+            interest stream says "accepted", not "kept".
+          </p>
+          <p>
+            Work-queue streams constrain their consumers instead: explicit (or flow-control) ack only, deliver policy
+            <code>all</code> only, no AckNone on pull consumers, and filters that do not overlap; a second unfiltered consumer is
+            rejected (<code>consumer.go:1184-1199</code>, <code>:840-844</code>). On interest and work-queue streams a consumer's
+            replica count must equal the stream's (<code>consumer.go:758-766</code>). At the pin the overlap rule was not enforced
+            on a consumer <em>update</em> that clears its filters, nor pre-checked for clustered create and update. Upstream fixed
+            both in <code>24b64fec</code> and <code>8c05b1dd</code> (2026-11-30, after v2.15.3, untagged) (<a href="../no-broker/#D47">D47</a>, class B, read from
+            the fix, not reproduced).
+          </p>
+
+          <figure class="figure" id="fig-p3-f7">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">When message 1 disappears, by retention policy</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead>
+                  <tr><th>Policy</th><th>Consumer acks it</th><th>No consumer at publish</th><th>max_deliver exhausted</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>limits</td>
+                    <td>stays; only limits remove it</td>
+                    <td>stored</td>
+                    <td style="background: var(--orange-soft)">stays; this consumer gives up</td></tr>
+                  <tr><td>interest (A <code>int.&gt;</code>, B <code>int.a</code>)</td>
+                    <td>removed when every matching consumer acked: A's acks removed only <code>int.b</code>, B's the rest</td>
+                    <td style="background: var(--red-soft)">acked with seq 1, not stored</td>
+                    <td>stays while another consumer still needs it</td></tr>
+                  <tr><td>work-queue</td>
+                    <td style="background: var(--green-soft)">removed on the first ack</td>
+                    <td>stored, waits for a consumer</td>
+                    <td style="background: var(--red-soft)">stays forever, never delivered again</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              From <code>lab1.py</code> E5 and E6 at the pin, one run each. Red: the stream's state disagrees with what a reader of
+              the ack would assume. A work-queue job past <code>max_deliver</code> is an orphan until limits or a purge remove it.
+            </p>
+          </figure>
+
+          <p>
+            The work-queue orphan is the one to plan for. In E6 a job that exhausted <code>max_deliver=2</code> stayed in the stream
+            with <code>num_pending 0</code> and <code>num_ack_pending 0</code> for its consumer: never delivered again, never removed
+            (<a href="../no-broker/#D39">D39</a>) <span class="recon">measured here</span>. The docs say as much: messages that reach MaxDeliver "will stay in the
+            stream" <span class="src">from the docs</span>. Nothing in the stream marks it as dead-lettered; the max-deliver
+            advisory is the only signal, and at v2.15.3 on a pull consumer that advisory waits for the next pull request.
+          </p>
+          <p>
+            Retention also decides how long dedup lasts. The duplicate window is rebuilt after a restart only from messages still
+            in the store, so the policies that delete on ack are exactly the ones whose IDs a restart forgets. On a limits stream
+            the consumed message is still there and the retry stays a duplicate; on a work-queue stream it is gone, and so is its
+            ID (<a href="#p3-dedup">Figure {{fig-p3-f4}}</a>, bottom row against the others). A design that uses a work-queue stream
+            for jobs and relies on <code>Nats-Msg-Id</code> for idempotent submission needs its own record of what was submitted,
+            or a rolling restart can run a job twice <span class="recon">reconstruction</span>. Older servers add one more wrinkle:
+            before v2.9.7 overlapping work-queue filters could slip through depending on creation order, so today's server rejects
+            them on create but only warns on recovery, letting old consumers still load (<code>consumer.go:1199-1212</code>).
+          </p>
+          <p>
+            One limit sits above all of this. Management is request/reply over <code>$JS.API.&gt;</code> subjects, moved off the
+            client read loop onto a queue served by a goroutine pool. When that queue reaches 10,000 requests, the server drops the
+            whole queue, logs it and publishes an "API limit reached" advisory (<code>jetstream_api.go:1016-1049</code>, <a href="../no-broker/#D43">D43</a>)
+            <span class="src">from the code</span>. Not measured here.
+          </p>

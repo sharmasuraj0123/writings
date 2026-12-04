@@ -1,0 +1,239 @@
+          <h2 id="p3-what-ack-promises"><span class="secnum">{{S}}</span>What a PubAck promises</h2>
+          <p>
+            A publisher that gets <code>{"stream":"ORD","seq":1}</code> back has a sequence number and a promise. The promise
+            depends on the replica count, and in neither case is it "on disk" in the sense a power cut would respect.
+          </p>
+
+          <h3>R1: the page cache, and a 2-minute timer</h3>
+          <p>
+            On one replica, <code>StoreMsg</code> appends the record to the block's write buffer, and the flush that follows is a
+            plain <code>write</code> into the block file: into the operating system's page cache
+            (<code>filestore.go:7917-7918</code>). Whether that write is followed by <code>fsync</code> is decided here,
+            <code>filestore.go:8923-8937</code>:
+          </p>
+<pre><code>	// Check if we are in sync always mode.
+	if mb.fs.syncAlways.Load() {
+		if err = mb.mfd.Sync(); err != nil {
+			mb.werr = err
+			assert.Unreachable("Filestore msg block encountered sync error", map[string]any{
+				"name":     mb.fs.cfg.Name,
+				"mb.index": mb.index,
+				"err":      err,
+				"stack":    string(debug.Stack()),
+			})
+			return nil, err
+		}
+	} else {
+		mb.needSync = true
+	}</code></pre>
+          <p>
+            Without <code>sync: always</code> the block is only marked <code>needSync</code>, and a background timer syncs it.
+            The timer's default is <code>defaultSyncInterval = 2 * time.Minute</code> (<code>filestore.go:339-340</code>). The
+            server option is <code>jetstream { sync_interval: &lt;dur&gt; | "always" }</code> (<code>opts.go:2738-2744</code>)
+            <span class="src">from the code</span>. The nats.docs configuration page says the same: default 2m, and by default
+            JetStream relies on replication, not fsync, to survive an OS crash. The same row adds: "If you run JetStream without
+            replication or with a replication of just 2 you may want to shorten the fsync/sync interval"
+            <span class="src">from the docs</span>. An R1 ack therefore means the bytes reached the kernel. A power loss inside
+            the next two minutes can take an acked message with it (<a href="../no-broker/#D40">D40</a>).
+          </p>
+
+          <h3>R3: a majority of unsynced logs</h3>
+          <p>
+            In a replicated stream each stream is a RAFT group. Only the leader accepts a publish for proposal; a non-leader
+            returns "not leader" (<code>jetstream_cluster.go:13640-13643</code>). The leader appends the entry to its log and
+            sends it to followers. It commits when its own vote plus follower acks reach quorum, <code>raft.go:4267-4278</code>:
+          </p>
+<pre><code>// Lock should be held.
+func (n *raft) tryCommit(index uint64) (bool, error) {
+	acks := len(n.acks[index])
+	// Count the leader if it's still part of membership
+	if n.peers[n.ID()] != nil {
+		acks += 1
+	}
+	if acks &lt; n.qn {
+		return false, nil
+	}
+	// We have a quorum
+	n.persistCommitLocked(index)</code></pre>
+          <p>
+            Quorum <code>qn</code> is <code>cluster_size/2 + 1</code>, two of three for R3 (<code>raft.go:1391-1392</code>). The
+            publish ack is produced later still, when the committed entry is applied on the leader: <code>applyStreamMsgOp</code>
+            calls <code>processJetStreamMsg</code>, which answers only if <code>canRespond := doAck &amp;&amp; len(reply) &gt; 0
+            &amp;&amp; isLeader</code> (<code>jetstream_cluster.go:6160-6171</code>, <code>stream.go:6666-6669</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            None of those steps forces a sync. The RAFT log for a file-backed group is itself a file store, built with the
+            server's own settings, <code>jetstream_cluster.go:4121-4123</code>:
+          </p>
+<pre><code>			fs, err := newFileStoreWithCreated(
+				FileStoreConfig{StoreDir: storeDir, BlockSize: defaultMediumBlockSize, AsyncFlush: false, SyncAlways: opts.SyncAlways, SyncInterval: opts.SyncInterval, srv: s},
+				StreamConfig{Name: rgName, Storage: FileStorage, Metadata: labels},</code></pre>
+          <p>
+            The commit index file is synced "only with SyncCommit" (<code>raft.go:6109-6123</code>), and the stream groups do not
+            set it; the meta group sets <code>SyncCommit: syncAlways</code> (<code>jetstream_cluster.go:1419</code>). Meanwhile the
+            stream's own store is "log-backed": <code>SyncAlways</code> is relaxed to sync-on-flush there, because the WAL is
+            meant to carry durability (<code>filestore.go:197</code>, <code>:697-727</code>). With defaults, nothing on the R3 ack
+            path calls <code>fsync</code>. An R3 ack means written, not synced, on a majority
+            <span class="recon">reconstruction</span> from those lines. That survives any one machine dying. It does not survive
+            the whole cluster losing power at once.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-f3">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">What a PubAck waits for, R1 against R3, with defaults</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1100 300" role="img" aria-label="Two swimlanes. R1: ingest, StoreMsg writes to the page cache, PubAck is sent, consumers are signalled; fsync happens on its own timer every two minutes, off the path. R3: the leader proposes, appends to its WAL, followers append to theirs, quorum of two is reached, the entry commits and is applied on the leader, which sends the PubAck; fsync is off the path on every node.">
+                <defs>
+                  <marker id="fig-p3-f3-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-f3-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="22" class="svg-lane">R1 · ONE SERVER</text>
+                <rect x="20" y="36" width="150" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="32" y="56" class="svg-step">ingest queue</text>
+                <text x="32" y="74" class="svg-sub">internalLoop</text>
+                <rect x="210" y="36" width="190" height="48" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="222" y="56" class="svg-step">StoreMsg</text>
+                <text x="222" y="74" class="svg-sub">write() → page cache</text>
+                <rect x="440" y="36" width="150" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="452" y="56" class="svg-step">PubAck</text>
+                <text x="452" y="74" class="svg-sub">seq N</text>
+                <rect x="630" y="36" width="150" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="642" y="56" class="svg-step">signal</text>
+                <text x="642" y="74" class="svg-sub">consumers</text>
+                <line x1="170" y1="60" x2="206" y2="60" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f3-c)"/>
+                <line x1="400" y1="60" x2="436" y2="60" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f3-c)"/>
+                <line x1="590" y1="60" x2="626" y2="60" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f3-c)"/>
+                <rect x="840" y="36" width="230" height="48" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 3"/>
+                <text x="852" y="56" class="svg-step">fsync, off the path</text>
+                <text x="852" y="74" class="svg-sub">timer, every 2 min</text>
+                <line x1="305" y1="84" x2="305" y2="104" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3"/>
+                <line x1="305" y1="104" x2="955" y2="104" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3"/>
+                <line x1="955" y1="104" x2="955" y2="88" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p3-f3-s)"/>
+                <text x="20" y="146" class="svg-lane">R3 · RAFT GROUP, QUORUM 2 OF 3</text>
+                <rect x="20" y="160" width="150" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="32" y="180" class="svg-step">leader</text>
+                <text x="32" y="198" class="svg-sub">dedup, propose</text>
+                <rect x="210" y="160" width="190" height="48" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="222" y="180" class="svg-step">WAL append</text>
+                <text x="222" y="198" class="svg-sub">leader + followers</text>
+                <rect x="440" y="160" width="150" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="452" y="180" class="svg-step">tryCommit</text>
+                <text x="452" y="198" class="svg-sub">acks ≥ qn</text>
+                <rect x="630" y="160" width="150" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="642" y="180" class="svg-step">apply</text>
+                <text x="642" y="198" class="svg-sub">StoreMsg on leader</text>
+                <rect x="820" y="160" width="120" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="832" y="180" class="svg-step">PubAck</text>
+                <text x="832" y="198" class="svg-sub">if isLeader</text>
+                <line x1="170" y1="184" x2="206" y2="184" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f3-c)"/>
+                <line x1="400" y1="184" x2="436" y2="184" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f3-c)"/>
+                <line x1="590" y1="184" x2="626" y2="184" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f3-c)"/>
+                <line x1="780" y1="184" x2="816" y2="184" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f3-c)"/>
+                <rect x="210" y="230" width="570" height="48" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 3"/>
+                <text x="222" y="250" class="svg-step">fsync, off the path on every node</text>
+                <text x="222" y="268" class="svg-sub">WAL inherits sync_interval; commit file synced only with SyncCommit</text>
+                <text x="960" y="250" class="svg-note">survives one node,</text>
+                <text x="960" y="266" class="svg-note">not a cluster-wide</text>
+                <text x="960" y="282" class="svg-note">power loss</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Order from <code>stream.go</code>, <code>raft.go</code> and <code>jetstream_cluster.go</code> at the pin; widths are
+              schematic. In both lanes the ack waits for writes, never for <code>fsync</code>, unless the server runs with
+              <code>sync_interval: always</code>. Not tested here: no power loss was simulated.
+            </p>
+          </figure>
+
+          <h3>The consumer side: acks reach disk ten times a second</h3>
+          <p>
+            The same question applies to the other direction. When a consumer acks, what remembers it? A consumer's persisted
+            state is small: delivered and ack-floor sequence pairs, plus the pending map and redelivery counts
+            (<code>store.go:459-476</code>). On an R1 consumer, <code>updateAcks</code> updates the in-memory consumer store and,
+            if the client asked, answers the ack at once (<code>consumer.go:3227-3247</code>). Writing that state to a file is left
+            to a flusher, <code>filestore.go:13803-13809</code>:
+          </p>
+<pre><code>	for {
+		select {
+		case &lt;-fch:
+			if ts := time.Since(lastWrite); ts &lt; minTime {
+				setDelayTimer(minTime - ts)
+				select {
+				case &lt;-dt.C:</code></pre>
+          <p>
+            <code>minTime</code> is 100 ms, under the comment "Maintain approximately 10 updates per second per consumer under
+            load" (<code>filestore.go:13784-13785</code>). The write itself goes through <code>writeAtomically</code>, a temp file
+            and a rename, synced only under <code>sync: always</code> or sync-on-flush (<code>filestore.go:14826-14828</code>)
+            <span class="src">from the code</span>. On a replicated consumer the ack is proposed to the consumer's RAFT group and
+            the reply is held by <code>addAckReply</code> until it applies.
+          </p>
+          <p>
+            Round 2 measured the R1 window directly (<code>e6_r1_flush.py</code>): fetch 200 messages, ack them all with
+            <code>ack_sync</code>, wait a set delay, SIGKILL the server, restart it, and count how many acked messages come back
+            <span class="recon">measured here</span>. Each trial ran on a freshly restarted server, so the fetch's own delivery write
+            had just started the 100 ms clock.
+          </p>
+
+          <figure class="figure" id="fig-p3-f10">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">R1 consumer: acked messages that came back after SIGKILL, by kill delay after the last ack</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 700 300" role="img" aria-label="Step chart. X axis: SIGKILL delay after the last ack, 0 to 260 milliseconds. Y axis: acked messages delivered again after restart, 0 to 200. Nine trials at 0 to 85 milliseconds all returned 200. Eleven trials at 94 to 255 milliseconds returned 0. A dashed line marks the 100 millisecond flusher tick.">
+                <line x1="80" y1="40" x2="80" y2="240" stroke="#b8b8b1"/>
+                <line x1="80" y1="240" x2="670" y2="240" stroke="#b8b8b1"/>
+                <text x="20" y="54" class="svg-sub">200</text>
+                <text x="40" y="244" class="svg-sub">0</text>
+                <text x="80" y="262" class="svg-sub">0</text>
+                <text x="290" y="262" class="svg-sub">100 ms</text>
+                <text x="600" y="262" class="svg-sub">250 ms</text>
+                <text x="200" y="290" class="svg-lane">SIGKILL DELAY AFTER LAST ACK_SYNC</text>
+                <line x1="307" y1="34" x2="307" y2="240" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3"/>
+                <text x="314" y="34" class="svg-note">flusher tick, 100 ms</text>
+                <polyline points="80,50 274,50 288,50 288,240 670,240" fill="none" stroke="#d98226" stroke-width="2"/>
+                <g fill="#d98226">
+                  <circle cx="89" cy="50" r="4"/><circle cx="135" cy="50" r="4"/><circle cx="203" cy="50" r="4"/><circle cx="273" cy="50" r="4"/>
+                </g>
+                <g fill="#367f59">
+                  <circle cx="294" cy="240" r="4"/><circle cx="317" cy="240" r="4"/><circle cx="339" cy="240" r="4"/><circle cx="362" cy="240" r="4"/><circle cx="430" cy="240" r="4"/><circle cx="657" cy="240" r="4"/>
+                </g>
+                <text x="100" y="80" class="svg-sub">9 of 9 trials, 0–85 ms:</text>
+                <text x="100" y="96" class="svg-sub">all 200 back</text>
+                <text x="380" y="210" class="svg-sub">11 of 11 trials, 94–255 ms:</text>
+                <text x="380" y="226" class="svg-sub">none back</text>
+                <text x="100" y="140" class="svg-note">171–199 of each 200 came back</text>
+                <text x="100" y="156" class="svg-note">as delivery #1, not a redelivery</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Dots are trials, placed at the measured kill time; several overlap. Loopback, 2 vCPU, fresh server per trial: the
+              edge sits near 90 ms here and moves with the previous write on a long-running server. SIGTERM at 0 ms lost nothing.
+            </p>
+          </figure>
+
+          <p>
+            Two things in that chart are sharper than "a crash can lose up to 100 ms of acks". The loss is all or nothing per
+            flush: every ack of the burst rode in one pending write, so a kill inside the window lost all 200. And the delivered
+            state was usually lost with it, so 171–199 of each 200 replayed messages arrived with <code>num_delivered</code> 1
+            (<a href="../no-broker/#D41">D41</a>). The client sees a first delivery. The delivery count cannot flag the duplicate; only an idempotent consumer, or
+            one that tracks stream sequences, can <span class="recon">measured here</span>. A process kill keeps the page cache,
+            so this window is the only consumer-side loss SIGKILL can show.
+          </p>
+
+          <h3>What the lab cannot show</h3>
+          <p>
+            Every crash in this part is a process kill. SIGKILL ends the process, but the kernel keeps every completed
+            <code>write</code> in the page cache, so a killed server's block files, consumer state files and RAFT logs come back
+            intact. Only writes still buffered inside the process, like the consumer flush above, are lost. Testing the two-minute
+            sync interval needs a crash that drops the page cache: a VM hard reset, or a filesystem layer that discards unsynced
+            data. Neither was available here (no VMs, no root), so the power-loss half of <a href="../no-broker/#D40">D40</a> stays a reading of the code and the
+            docs, not a measurement.
+          </p>
+          <p>
+            One more edge: a stream configured with <code>no_ack: true</code> never answers publishes at all
+            (<code>stream.go:66</code>, <code>:6658</code>, <code>:6669</code>), which turns capture back into fire-and-forget
+            from the publisher's side <span class="src">from the code</span>. The promise is opt-in, and so is its absence.
+          </p>

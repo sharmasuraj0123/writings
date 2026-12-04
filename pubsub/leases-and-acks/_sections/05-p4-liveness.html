@@ -1,0 +1,164 @@
+          <h2 id="p4-liveness"><span class="secnum">{{S}}</span>Is the stream alive?</h2>
+          <p>
+            An idle subscriber's stream carries nothing, so a dead server and a quiet topic look the same. v2.5.0 added a check. It
+            starts with one package variable, <code>pullstream.go:31-34</code>:
+          </p>
+<pre><code>// protocolVersion determines what streaming pull protocol to use
+// when talking to pubsub servers. This is a monotonically increasing
+// value that is not exposed to end-users.
+var protocolVersion int64 = 1</code></pre>
+          <p>
+            It goes into the first <code>StreamingPullRequest</code>, the only stream message that carries settings. Figure
+            {{fig-p4-f7}} is that request as the lab captured it from v2.9.0.
+          </p>
+
+          <figure class="figure" id="fig-p4-f7">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The first StreamingPullRequest, 81 bytes, field by field (measured against the fake)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 704 270" role="img" aria-label="Byte strip of the 81-byte request. Field 1 subscription, 2 tag bytes plus 28 bytes. Field 5 stream ack deadline 60, 2 bytes. Field 6 client id, 2 tag bytes plus a 36-byte UUID. Field 7 max outstanding messages 1000, 3 bytes. Field 8 max outstanding bytes one billion, 6 bytes. Field 10 protocol version 1, 2 bytes, new in v2.5.0 and absent at v2.2.1, whose request was 79 bytes.">
+                <text x="16" y="22" class="svg-lane">81 BYTES · WIDTHS TO SCALE (8 PX PER BYTE)</text>
+                <rect x="16" y="34" width="240" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="256" y="34" width="16" height="40" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="272" y="34" width="304" height="40" fill="#dfede5" stroke="#367f59"/>
+                <rect x="576" y="34" width="24" height="40" fill="#ffffff" stroke="#252525"/>
+                <rect x="600" y="34" width="48" height="40" fill="#ffffff" stroke="#252525"/>
+                <rect x="648" y="34" width="16" height="40" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="24" y="59" class="svg-sub">0a 1c + 28 B</text>
+                <text x="280" y="59" class="svg-sub">32 24 + 36 B UUID</text>
+                <text x="16" y="104" class="svg-step">1 subscription</text>
+                <text x="16" y="120" class="svg-sub">"projects/lab/subscriptions/s"</text>
+                <text x="16" y="146" class="svg-step">5 stream_ack_deadline_seconds</text>
+                <text x="16" y="162" class="svg-sub">28 3c = 60, not the subscription's 10</text>
+                <text x="16" y="188" class="svg-step">6 client_id</text>
+                <text x="16" y="204" class="svg-sub">one UUID per Subscriber, reused on reopen</text>
+                <text x="380" y="104" class="svg-step">7 max_outstanding_messages</text>
+                <text x="380" y="120" class="svg-sub">38 e8 07 = 1000</text>
+                <text x="380" y="146" class="svg-step">8 max_outstanding_bytes</text>
+                <text x="380" y="162" class="svg-sub">40 80 94 eb dc 03 = 1e9</text>
+                <text x="380" y="188" class="svg-step">10 protocol_version</text>
+                <text x="380" y="204" class="svg-sub">50 01 = 1 · absent at v2.2.1</text>
+                <text x="16" y="250" class="svg-note">v2.2.1 sends the same bytes without the last two: 79 bytes</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>spr29.txt</code> and <code>spr229.txt</code>. Everything but the final two bytes is unchanged since v2.2.1.
+              Those two bytes ask the server to answer empty requests.
+            </p>
+          </figure>
+
+          <p>
+            The proto documents <code>protocol_version</code> only as "the protocol version used by the client", settable on the
+            first request (<code>pubsub.proto:2475-2478</code>). It does not say what version 1 means, that the server will answer
+            empty requests, or how fast <span class="src">from the code</span>. The client assumes it will. A
+            <code>streamKeepAliveHandler</code> goroutine sends an empty request every 30 s and runs a check every 10 s,
+            <code>iterator.go:1102-1125</code>:
+          </p>
+<pre><code>func (it *messageIterator) checkServer() {
+	it.pingMu.RLock()
+	lastResponse := it.lastServerResponse
+	lastPing := it.lastClientPing
+	it.pingMu.RUnlock()
+
+	// if the latest ping happened recently (before server ping),
+	// we pass this check.
+	if lastPing.Before(lastResponse) {
+		return
+	}
+
+	// if the lastPing happened within the timeout, we pass this check.
+	if time.Since(lastPing) &lt; it.serverTimeout {
+		return
+	}
+
+	// Either we haven't send a client ping succesfully recently,
+	// or we haven't received a ping from the server.
+	// In either case, close the stream so it can be reopened.
+	if it.ps != nil {
+		it.ps.Close()
+	}
+}</code></pre>
+          <p>
+            Any response, a message batch or an empty one, refreshes <code>lastServerResponse</code>. The timeout is 15 s, so a
+            silent server costs the stream 15 to 25 s after a ping. But <code>Close</code> is a half-close: it calls
+            <code>spc.CloseSend()</code> under the send mutex and nothing else (<code>pullstream.go:229-236</code>). The stream is
+            replaced only when the server ends it, or when the next ping's <code>Send</code> fails with "SendMsg called after
+            CloseSend", which the retryer treats as retryable <span class="src">from the code</span>. Figure {{fig-p4-f9}} runs an
+            idle subscriber for 95 s against three servers.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f9">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">An idle v2.9.0 subscriber for 95 s, three servers (measured against the fake)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 260" role="img" aria-label="Time axis 0 to 95 seconds, three lanes. v2.9.0 fake: pings at 30, 60 and 90 seconds, each answered; one stream open the whole time. v2.2.1 fake, which never answers: pings at 30, 60, 90 and 90.8 seconds; stream opens at 0, 50.0, 60.8, 83.3 and 90.8 seconds, five in all. v2.9.0 fake frozen with SIGSTOP from 5 to 75 seconds: pings at 30, 60, 60.7 and 90; the half-close at the 50 second check does not end the stream; it is replaced at 60.0 seconds when the next ping's Send fails; two empty responses arrive after SIGCONT.">
+                <text x="20" y="24" class="svg-lane">SERVER</text>
+                <text x="230" y="24" class="svg-lane">0 → 95 S (8 PX PER S) · ▲ OPEN · │ PING · ● RESPONSE</text>
+                <text x="20" y="72" class="svg-step">v2.9.0 fake</text>
+                <text x="20" y="88" class="svg-sub">answers pings</text>
+                <line x1="200" y1="76" x2="960" y2="76" stroke="#b8b8b1"/>
+                <text x="194" y="82" class="svg-num">▲</text>
+                <line x1="440" y1="62" x2="440" y2="90" stroke="#252525" stroke-width="2.5"/>
+                <line x1="680" y1="62" x2="680" y2="90" stroke="#252525" stroke-width="2.5"/>
+                <line x1="920" y1="62" x2="920" y2="90" stroke="#252525" stroke-width="2.5"/>
+                <circle cx="448" cy="76" r="4" fill="#367f59"/>
+                <circle cx="688" cy="76" r="4" fill="#367f59"/>
+                <circle cx="928" cy="76" r="4" fill="#367f59"/>
+                <text x="20" y="104" class="svg-sub">1 open</text>
+                <text x="20" y="142" class="svg-step">v2.2.1 fake</text>
+                <text x="20" y="158" class="svg-sub">never answers</text>
+                <line x1="200" y1="146" x2="960" y2="146" stroke="#b8b8b1"/>
+                <text x="194" y="174" class="svg-num">▲</text>
+                <text x="594" y="174" class="svg-num">▲</text>
+                <text x="680" y="174" class="svg-num">▲</text>
+                <text x="860" y="174" class="svg-num">▲</text>
+                <text x="920" y="174" class="svg-num">▲</text>
+                <line x1="440" y1="132" x2="440" y2="160" stroke="#252525" stroke-width="2.5"/>
+                <line x1="680" y1="132" x2="680" y2="160" stroke="#252525" stroke-width="2.5"/>
+                <line x1="920" y1="132" x2="920" y2="160" stroke="#252525" stroke-width="2.5"/>
+                <line x1="926" y1="132" x2="926" y2="160" stroke="#252525" stroke-width="2.5"/>
+                <text x="20" y="174" class="svg-sub">5 opens</text>
+                <text x="20" y="212" class="svg-step">v2.9.0 fake</text>
+                <text x="20" y="228" class="svg-sub">SIGSTOP +5..+75 s</text>
+                <rect x="240" y="204" width="560" height="16" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="250" y="216" class="svg-sub">frozen · kernel still ACKs</text>
+                <line x1="200" y1="212" x2="960" y2="212" stroke="#b8b8b1"/>
+                <text x="194" y="218" class="svg-num">▲</text>
+                <line x1="440" y1="198" x2="440" y2="226" stroke="#252525" stroke-width="2.5"/>
+                <text x="596" y="244" class="svg-sub">half-close at 50 s: no effect</text>
+                <text x="674" y="218" class="svg-num">▲</text>
+                <line x1="680" y1="198" x2="680" y2="226" stroke="#252525" stroke-width="2.5"/>
+                <line x1="920" y1="198" x2="920" y2="226" stroke="#252525" stroke-width="2.5"/>
+                <circle cx="812" cy="212" r="4" fill="#367f59"/>
+                <circle cx="928" cy="212" r="4" fill="#367f59"/>
+                <text x="20" y="244" class="svg-sub">2 opens</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>keepalive29.txt</code>, <code>keepalive29-vs-pstest229.txt</code> and <code>stop29.txt</code>, single runs.
+              Against a server that never answers version-1 pings, a healthy stream churns; against a frozen one, the stream is
+              replaced only when a later Send fails, on the same TCP connection.
+            </p>
+          </figure>
+
+          <p>
+            Against the v2.9.0 fake the stream lived the whole run. Against the v2.2.1 fake, which never answers, it reopened four
+            times, at 50.0, 60.8, 83.3 and 90.8 s (<a href="../no-broker/#D105">D105</a>). The v2.2.1 client against the v2.9.0 fake sends version 0, gets no answers,
+            has no monitor, and kept one stream. With the v2.9.0 fake frozen, the 15 s rule did not end the stream; it was replaced at
+            60.0 s, onto the same frozen connection (<a href="../no-broker/#D68">D68</a>) <span class="recon">measured here</span>, against the fakes. On a production
+            client the only transport-level detector is still gRPC keepalive at 5 minutes (<code>pubsub.go:169-181</code>). Whether
+            Google's frontends answer version-1 pings, and how fast, was not tested.
+          </p>
+          <p>
+            Two smaller details sit in the same code. <code>lastServerResponse</code> is set when the iterator is created and is not
+            reset when the stream reopens, and <code>lastClientPing</code> advances only when the ping's <code>Send</code> returned
+            nil (<code>iterator.go:426-434</code>, <code>:1133-1146</code>). On the fake's side, v2.9.0 answers a ping only on a stream
+            opened with version 1, and does it while holding the server-wide mutex and sending on the stream's unbuffered channel
+            with no escape on <code>st.done</code> (<code>pstest/fake.go:1484-1499</code>). A ping that arrives while that stream's
+            send loop is gone could stall every subscription in the fake. That is <a href="../no-broker/#D110">D110</a>, read in code, not reproduced
+            <span class="src">from the code</span>.
+          </p>

@@ -1,0 +1,213 @@
+          <h2 id="p4-publisher"><span class="secnum">{{S}}</span>The publisher: batches, keys, pauses and hedges</h2>
+          <p>
+            In the Go client, <code>Publish</code> sends nothing itself. It returns a future, a <code>PublishResult</code>, at
+            once. It rejects a message with an ordering key unless <code>EnableMessageOrdering</code> is set on the publisher, and
+            it sizes each message as its encoded protobuf (<code>publisher.go:238-256</code>) <span class="src">from the code</span>.
+            The message then waits in a batch. The defaults are one struct, <code>publisher.go:142-151</code>:
+          </p>
+<pre><code>var DefaultPublishSettings = PublishSettings{
+	DelayThreshold: 10 * time.Millisecond,
+	CountThreshold: 100,
+	ByteThreshold:  1e6,
+	Timeout:        60 * time.Second,
+	FlowControlSettings: FlowControlSettings{
+		MaxOutstandingMessages: 1000,
+		MaxOutstandingBytes:    -1,
+		LimitExceededBehavior:  FlowControlIgnore,
+	},</code></pre>
+          <p>
+            A batch is flushed after 10 ms, 100 messages or 1 MB, whichever comes first. Publisher flow control names a limit of
+            1,000 messages, but its behaviour is <code>FlowControlIgnore</code>, so it only records stats: it is off. Gzip is off
+            too. The hard caps per request are 1,000 messages and 10 MB, "defined by the PubSub service"
+            (<code>publisher.go:47-55</code>). The lab checked the batching against the fake: 250 unordered <code>Publish()</code>
+            calls became 3 Publish RPCs of 100, 100 and 50 messages <span class="recon">measured here</span>, against the fake.
+          </p>
+
+          <h3>One queue per ordering key</h3>
+          <p>
+            Batches are kept per ordering key. The send path is a <code>PublishScheduler</code> with one bundler per key, and the
+            key decides how many RPCs that bundler may have in flight. <code>internal/scheduler/publish_scheduler.go:137-144</code>,
+            unchanged since v2.2.1:
+          </p>
+<pre><code>		if key == "" {
+			// There's no way to express "unlimited" in the bundler, so we use
+			// some high number.
+			b.HandlerLimit = 1e9
+		} else {
+			// HandlerLimit=1 causes the bundler to act as a sequential queue.
+			b.HandlerLimit = 1
+		}</code></pre>
+          <p>
+            Unordered messages may have any number of RPCs in flight. Every non-empty key gets exactly one. All keys share one
+            pool of <code>25 × GOMAXPROCS</code> concurrent Publish calls by default, and a key's bundler is deleted once it has
+            nothing outstanding (<code>publisher.go:369-371</code>). The scheduler's own <code>Add</code> never applies flow control,
+            so a key that publishes faster than one RPC at a time can finish builds an unbounded backlog of bundles, each a
+            goroutine (<code>publish_scheduler.go:88-97</code>) <span class="src">from the code</span>. In the lab, 300 ordered calls
+            over 3 keys became 3 RPCs of 100, one per key, never more than one in flight per key <span class="recon">measured here</span>.
+            Figure {{fig-p4-f2}} draws the pipeline.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f2">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The Go publisher: from Publish() to one RPC per bundle</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 300" role="img" aria-label="Publish returns a future and passes the message to the flow controller, which is off by default. Messages go to per-key bundlers that flush at 10 milliseconds, 100 messages or 1 megabyte. The scheduler runs bundles with a handler limit of one for each non-empty ordering key and effectively unlimited for the empty key, sharing 25 times GOMAXPROCS slots. Each bundle becomes one Publish RPC. Before sending, a paused key fails locally with ErrPublishingPaused; any error pauses the key until ResumePublish. An optional hedging lane exists for the empty key only.">
+                <defs>
+                  <marker id="fig-p4-f2-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p4-f2-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <rect x="20" y="60" width="130" height="62" fill="#ffffff" stroke="#252525"/>
+                <text x="32" y="84" class="svg-step">Publish()</text>
+                <text x="32" y="102" class="svg-sub">returns a future</text>
+                <rect x="180" y="60" width="140" height="62" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="192" y="84" class="svg-step">flow control</text>
+                <text x="192" y="102" class="svg-sub">Ignore = off</text>
+                <rect x="350" y="30" width="170" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="362" y="55" class="svg-sub">bundler key ""</text>
+                <rect x="350" y="78" width="170" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="362" y="103" class="svg-sub">bundler key "A"</text>
+                <rect x="350" y="126" width="170" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="362" y="151" class="svg-sub">bundler key "B"</text>
+                <text x="350" y="186" class="svg-note">flush: 10 ms · 100 msgs · 1 MB</text>
+                <rect x="550" y="30" width="190" height="136" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="562" y="54" class="svg-step">scheduler</text>
+                <text x="562" y="76" class="svg-sub">"" → limit 1e9</text>
+                <text x="562" y="96" class="svg-sub">"A", "B" → limit 1</text>
+                <text x="562" y="116" class="svg-sub">25 × GOMAXPROCS</text>
+                <text x="562" y="134" class="svg-sub">slots shared</text>
+                <text x="562" y="154" class="svg-sub">Add: no flow control</text>
+                <rect x="770" y="60" width="200" height="62" fill="#dfede5" stroke="#367f59"/>
+                <text x="782" y="84" class="svg-step">Publish RPC</text>
+                <text x="782" y="102" class="svg-sub">7 retry codes · 60 s</text>
+                <line x1="150" y1="91" x2="176" y2="91" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="320" y1="91" x2="346" y2="50" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="320" y1="91" x2="346" y2="98" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="320" y1="91" x2="346" y2="146" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="520" y1="98" x2="546" y2="98" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="740" y1="91" x2="766" y2="91" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <rect x="550" y="214" width="190" height="56" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="562" y="236" class="svg-step">key paused</text>
+                <text x="562" y="256" class="svg-sub">ErrPublishingPaused</text>
+                <line x1="860" y1="122" x2="742" y2="226" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p4-f2-st)"/>
+                <text x="800" y="178" class="svg-note">any error pauses the key</text>
+                <rect x="770" y="214" width="200" height="56" fill="#ffffff" stroke="#252525"/>
+                <text x="782" y="236" class="svg-step">ResumePublish(key)</text>
+                <text x="782" y="256" class="svg-sub">the application's call</text>
+                <line x1="770" y1="250" x2="744" y2="250" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p4-f2-st)"/>
+                <rect x="20" y="214" width="300" height="56" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 3"/>
+                <text x="32" y="236" class="svg-step">hedging lane (v2.8.0, opt-in)</text>
+                <text x="32" y="256" class="svg-sub">key "" only · see the hedging figure</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Read from <code>publisher.go</code> and <code>publish_scheduler.go</code> at v2.9.0. An ordering key is a sequential
+              queue with one RPC in flight; an error closes that queue until the application reopens it.
+            </p>
+          </figure>
+
+          <p>
+            Each bundle handler runs on <code>context.Background()</code> with the publish timeout, detached from the caller's
+            context, and sends one Publish RPC (<code>publisher.go:373-379</code>). On success each message gets
+            <code>res.MessageIds[i]</code> by position; on error every message in the bundle gets the same error
+            (<code>publisher.go:558-569</code>). A bundle succeeds or fails as a unit. The retry policy is in the API's service
+            config: Publish is retried on ABORTED, CANCELLED, INTERNAL, RESOURCE_EXHAUSTED, UNKNOWN, UNAVAILABLE and
+            DEADLINE_EXCEEDED, from 100 ms ×4 up to 60 s (<code>pubsub_grpc_service_config.json:41-64</code>). If the service stored
+            a batch and the response was lost, the retry stores it again under new IDs. The publish side is at-least-once
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>Pauses</h3>
+          <p>
+            Any failed Publish RPC pauses its ordering key. Later bundles for that key fail locally with
+            <code>ErrPublishingPaused</code> without being sent, until the application calls <code>ResumePublish(key)</code>
+            (<code>publisher.go:511-549</code>). The lab injected one PermissionDenied on key A <span class="recon">measured here</span>, against the fake:
+          </p>
+<pre><code>[pause] publish first    key=A  -&gt; id=""   err=rpc error: code = PermissionDenied desc = lab: injected failure on first Publish
+[pause] publish second   key=A  -&gt; id=""   err=pubsub: Publishing for ordering key, A, paused due to previous error. Call topic.ResumePublish(orderingKey) before resuming publishing
+[pause] publish other    key=B  -&gt; id="m0" err=&lt;nil&gt;
+[pause] publish third    key=A  -&gt; id="m1" err=&lt;nil&gt;</code></pre>
+          <p>
+            The third publish on A ran after <code>ResumePublish("A")</code>. The client trades availability for order. Four edges
+            sit around that trade, all <span class="src">from the code</span>. <code>Pause</code>'s comment says it prevents the key
+            "accepting new messages", but <code>Add</code> never checks the paused set: new messages queue, hold quota, and fail
+            only when their bundle reaches the handler (<code>publish_scheduler.go:190-200</code>, <a href="../no-broker/#D49">D49</a>). A local flow-control refusal,
+            or an <code>Add</code> error, also pauses the key, though nothing reached the server (<code>publisher.go:281-311</code>,
+            <a href="../no-broker/#D50">D50</a>). Setting a flow-control limit to 0 or less to "disable" it under Block or SignalError silently gives 1,000
+            (<code>publisher.go:403-413</code>, <a href="../no-broker/#D52">D52</a>), and the doc line "Publish never blocks" holds only under the default Ignore
+            (<code>flow_controller.go:126-158</code>, <a href="../no-broker/#D53">D53</a>).
+          </p>
+          <p>
+            One edge was fixed. At v2.2.1 an <code>Add</code> error kept the message's flow-control credit. With SignalError and a
+            limit of 2, two oversized publishes left the pin's publisher refusing every later small publish although nothing was
+            outstanding; v2.9.0 published both <span class="recon">measured here</span>, against the fake. The fix is
+            <code>18d7b77ad5</code>, in v2.6.1 (<a href="../no-broker/#D51">D51</a>). A smaller leak remains in code: <code>Add</code> creates the key's bundler
+            and counts the item outstanding before <code>b.Add</code> can fail, and never undoes it, so that bundler is never
+            deleted (<code>publish_scheduler.go:98-153</code>, <a href="../no-broker/#D109">D109</a>, no visible effect measured).
+          </p>
+
+          <h3>Hedges</h3>
+          <p>
+            v2.8.0 added publish hedging, off by default (<code>HedgingSettings</code> is nil). A batch that has not completed within
+            <code>Delay</code> is re-sent as a hedged copy every <code>Delay</code> while tokens last; the first success wins and
+            cancels the rest. The type's own comment says what that costs, <code>hedging.go:61-66</code>:
+          </p>
+<pre><code>// Because a cancelled attempt may still be processed by the server, hedging
+// can produce duplicate messages with distinct message IDs. PublishResult
+// returns the ID from the attempt that resolved the batch.
+//
+// Hedging cannot be used with Publisher.EnableMessageOrdering; if both are
+// enabled, Publish returns a PublishResult with an error.</code></pre>
+          <p>
+            Defaults are <code>Delay</code> 1 s, 50 tokens and a refill of 0.1 token per successful publish. The bucket starts empty,
+            so the first hedge needs ten successful hedging-path publishes first (<code>hedging.go:34-48</code>). Hedges run with no retries and
+            a timeout of at most 10 s, and their errors are ignored (<code>hedging.go:229-283</code>). The bundle handler hedges only
+            the empty key (<code>publisher.go:530</code>) <span class="src">from the code</span>. The lab made the fake store a batch
+            and then hold its response 3 s. Figure {{fig-p4-f10}} shows what came back.
+          </p>
+
+          <figure class="figure" id="fig-p4-f10">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One slow batch, two stored copies (measured against the fake)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 704 250" role="img" aria-label="Timeline. At 3.165 seconds the bundle handler sends the original Publish RPC. The fake stores the message as m13 and holds the response. At about 4.165 seconds, one second later, the hedge is sent; the fake stores it as m14 and answers. The publish resolves with m14 after 1.01 seconds and the original is cancelled. The subscription then holds the payload twice, as m13 and m14.">
+                <defs>
+                  <marker id="fig-p4-f10-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-f10-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="16" y="22" class="svg-lane">CLIENT</text>
+                <text x="16" y="150" class="svg-lane">PSTEST FAKE</text>
+                <line x1="120" y1="40" x2="680" y2="40" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-f10-ctl)"/>
+                <text x="120" y="62" class="svg-sub">3.165 s original</text>
+                <text x="390" y="62" class="svg-sub">+1 s hedge 1</text>
+                <text x="560" y="62" class="svg-sub">resolved: m14</text>
+                <line x1="140" y1="42" x2="200" y2="128" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f10-data)"/>
+                <line x1="410" y1="42" x2="450" y2="128" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f10-data)"/>
+                <line x1="470" y1="130" x2="570" y2="44" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f10-data)"/>
+                <rect x="160" y="132" width="200" height="40" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="172" y="157" class="svg-sub">stored m13 · reply held 3 s</text>
+                <rect x="420" y="132" width="150" height="40" fill="#dfede5" stroke="#367f59"/>
+                <text x="432" y="157" class="svg-sub">stored m14 · reply</text>
+                <text x="16" y="206" class="svg-note">subscription holds "slow-2" twice: [m13 m14]</text>
+                <text x="16" y="230" class="svg-sub">bucket: 50 tokens max · 0.1 refill per success · starts empty</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>hedge29.txt</code>, a single run against the fake, which was made to store and then stall. The cancelled
+              original had already been stored, so it stayed. Hedging can store duplicates; how often it does on the real service
+              is unknown.
+            </p>
+          </figure>
+
+          <p>
+            The first slow publish, with an empty bucket, was not hedged and took 3.01 s on one RPC. After 13 successful
+            publishes, the second was hedged after 1 s and resolved in 1.01 s with the hedge's ID, m14; the subscription received
+            that payload as m13 and m14 <span class="recon">measured here</span>, against the fake. That is register entry <a href="../no-broker/#D104">D104</a>.
+            Every v2.9.0 publish, hedged or not, also carries an <code>x-goog-pubsub-client-telemetry</code> header, 16 bytes for
+            attempt 0 and 18 for hedge 1; the pin sends none. Its <code>publish_start_time</code> is defined in the proto as when
+            <code>publish()</code> was called, but the client sends the bundle's send time: 3.165 s for a <code>Publish()</code> made right after the
+            previous one finished at 3.154 s, about one 10 ms batching delay later (<a href="../no-broker/#D106">D106</a>).
+          </p>

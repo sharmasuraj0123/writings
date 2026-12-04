@@ -1,0 +1,2405 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Google Cloud Pub/Sub taken apart, part 4 of Pub/sub, taken apart: subscriptions as durable queues, the Go publisher's batches, ordering keys, pauses and hedges, delivery as a lease, acks outside the stream and the nack race, the stream liveness monitor, what exactly-once covers, and the pstest fake the lab ran against."
+    />
+    <meta name="author" content="Suraj Sharma" />
+    <meta name="theme-color" content="#ffffff" />
+    <link rel="icon" href="../../assets/favicon.svg" />
+    <link rel="canonical" href="https://quirq.ai/pubsub/leases-and-acks/" />
+    <meta property="og:title" content="Leases, acks and &quot;exactly once&quot;: Google Cloud Pub/Sub" />
+    <meta property="og:description" content="Part 4 of a five-part pub/sub teardown: the Google Cloud Pub/Sub Go client at pubsub/v2.9.0 (786cb2d0) and the google.pubsub.v1 protos. Leases renewed every deadline minus 5 s, acks as unary RPCs beside the stream, a receipt modack that can race a nack, a 15 s liveness check that half-closes the stream, and exactly-once scoped to one subscription, one region and one message ID. Measured against the pstest fake only." />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://quirq.ai/pubsub/leases-and-acks/" />
+    <meta property="og:image" content="https://quirq.ai/assets/og.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Leases, acks and &quot;exactly once&quot;: Google Cloud Pub/Sub" />
+    <meta name="twitter:description" content="Google Cloud Pub/Sub taken apart: a delivery is a lease, a nack is a zero-second lease, acks travel beside the stream, and exactly-once stops at the region and the message ID." />
+    <title>Leases, acks and "exactly once": Google Cloud Pub/Sub — XO Research</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --paper: #ffffff;
+        --paper-soft: #f7f7f5;
+        --paper-warm: #fff8ea;
+        --ink: #252525;
+        --ink-soft: #4f4f4b;
+        --ink-faint: #777772;
+        --line: #deded9;
+        --line-dark: #b8b8b1;
+        --orange: #d98226;
+        --orange-soft: #f7e3c8;
+        --green: #367f59;
+        --green-soft: #dfede5;
+        --blue: #3c6f97;
+        --blue-soft: #e0ebf2;
+        --purple: #765b98;
+        --purple-soft: #ece6f3;
+        --red: #ad4b43;
+        --red-soft: #f3dfdc;
+        --sans:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu,
+          Cantarell, "Helvetica Neue", Arial, sans-serif;
+        --serif:
+          "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino,
+          Georgia, serif;
+        --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        --text: 704px;
+        --middle: 1000px;
+        --page: 1120px;
+        --shadow: 0 12px 38px rgba(30, 30, 25, 0.08);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--paper);
+        font-family: var(--sans);
+        font-size: 17px;
+        line-height: 1.62;
+        text-rendering: optimizeLegibility;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: inherit;
+        text-decoration-color: rgba(37, 37, 37, 0.32);
+        text-underline-offset: 0.18em;
+      }
+
+      a:hover {
+        text-decoration-color: currentColor;
+      }
+
+      ::selection {
+        color: var(--ink);
+        background: #f7dcb8;
+      }
+
+      :focus-visible {
+        outline: 3px solid rgba(217, 130, 38, 0.58);
+        outline-offset: 3px;
+      }
+
+      .threadbar {
+        display: flex;
+        min-height: 58px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        padding: 0 18px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .thread-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+        color: var(--ink);
+        font-size: 14px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+
+      .xo-logo {
+        display: block;
+        width: 34px;
+        height: 34px;
+        flex: 0 0 auto;
+      }
+
+      .thread-status {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10px;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+      }
+
+      .masthead {
+        padding: clamp(64px, 9vw, 110px) 24px clamp(36px, 5vw, 56px);
+        border-bottom: 1px solid var(--line);
+      }
+
+      .masthead-inner {
+        max-width: var(--middle);
+        margin: 0 auto;
+      }
+
+      .kicker {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin: 0 0 24px;
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .kicker::before {
+        width: 34px;
+        height: 2px;
+        background: currentColor;
+        content: "";
+      }
+
+      .masthead h1 {
+        margin: 0 0 22px;
+        font: 500 clamp(40px, 6vw, 68px) / 1.02 var(--serif);
+        letter-spacing: -0.042em;
+        max-width: 880px;
+      }
+
+      .dek {
+        max-width: 720px;
+        margin: 0;
+        color: var(--ink-soft);
+        font-family: var(--serif);
+        font-size: clamp(18px, 2vw, 21px);
+        letter-spacing: -0.01em;
+        line-height: 1.56;
+      }
+
+      .masthead-byline {
+        margin: 22px 0 0;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11px;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+      }
+
+      .status-pill {
+        display: inline-block;
+        padding: 2.5px 9px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        background: var(--paper-soft);
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 9px;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+        vertical-align: middle;
+        margin-left: 10px;
+      }
+
+      main {
+        max-width: var(--middle);
+        margin: 0 auto;
+        padding: 0 24px 80px;
+      }
+
+      .prose {
+        max-width: var(--text);
+      }
+
+      .prose p {
+        margin: 0 0 1.25em;
+      }
+
+      .prose p.lede {
+        font-family: var(--serif);
+        font-size: 19.5px;
+        color: var(--ink-soft);
+      }
+
+      h2 {
+        margin: 2.6em 0 0.7em;
+        font: 600 clamp(26px, 3.4vw, 34px) / 1.18 var(--sans);
+        letter-spacing: -0.028em;
+        scroll-margin-top: 24px;
+      }
+
+      h2 .secnum {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 0.62em;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        margin-right: 12px;
+        vertical-align: 0.18em;
+      }
+
+      h3 {
+        margin: 2em 0 0.6em;
+        font: 650 20px/1.3 var(--sans);
+        letter-spacing: -0.015em;
+        scroll-margin-top: 24px;
+      }
+
+      code {
+        font-family: var(--mono);
+        font-size: 0.86em;
+        background: var(--paper-soft);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 0.08em 0.35em;
+        white-space: nowrap;
+      }
+
+      pre {
+        overflow-x: auto;
+        margin: 1.4em 0;
+        padding: 18px 20px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--paper-soft);
+        font-family: var(--mono);
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      pre code {
+        background: none;
+        border: 0;
+        padding: 0;
+        white-space: pre;
+      }
+
+      .toc {
+        margin: clamp(36px, 5vw, 54px) 0 0;
+        padding: 26px 28px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--paper-soft);
+        max-width: var(--text);
+      }
+
+      .toc-title {
+        margin: 0 0 14px;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .toc ol {
+        margin: 0;
+        padding: 0 0 0 1.4em;
+        columns: 2;
+        column-gap: 36px;
+        font-size: 14.5px;
+        line-height: 1.9;
+      }
+
+      .toc a {
+        text-decoration: none;
+      }
+
+      .toc a:hover {
+        text-decoration: underline;
+      }
+
+      @media (max-width: 640px) {
+        .toc ol {
+          columns: 1;
+        }
+      }
+
+      .figure {
+        margin: 2.2em 0;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        overflow: hidden;
+        box-shadow: var(--shadow);
+        max-width: var(--middle);
+      }
+
+      .figure-head {
+        display: flex;
+        align-items: baseline;
+        gap: 14px;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--line);
+        background: var(--paper-soft);
+      }
+
+      .figure-label {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      .figure-title {
+        margin: 0;
+        font-size: 14.5px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      .figure-body {
+        padding: 22px;
+        overflow-x: auto;
+      }
+
+      .figure-caption {
+        margin: 0;
+        padding: 14px 20px 16px;
+        border-top: 1px solid var(--line);
+        color: var(--ink-faint);
+        font-size: 13.5px;
+        line-height: 1.6;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+        line-height: 1.55;
+      }
+
+      th {
+        text-align: left;
+        padding: 9px 12px;
+        border-bottom: 2px solid var(--line-dark);
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      td {
+        padding: 9px 12px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: top;
+      }
+
+      tr:last-child td {
+        border-bottom: 0;
+      }
+
+      td code {
+        white-space: nowrap;
+      }
+
+      .stack {
+        display: grid;
+        gap: 8px;
+        font-family: var(--mono);
+        font-size: 12.5px;
+      }
+
+      .stack-row {
+        display: grid;
+        grid-template-columns: 190px 1fr;
+        gap: 8px;
+        align-items: stretch;
+      }
+
+      .stack-cell {
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 11px 14px;
+        background: var(--paper);
+      }
+
+      .stack-cell.head {
+        background: var(--paper-soft);
+        color: var(--ink-soft);
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+      }
+
+      .stack-cell.hl-blue { background: var(--blue-soft); }
+      .stack-cell.hl-green { background: var(--green-soft); }
+      .stack-cell.hl-purple { background: var(--purple-soft); }
+      .stack-cell.hl-orange { background: var(--orange-soft); }
+      .stack-cell.hl-red { background: var(--red-soft); }
+
+      @media (max-width: 640px) {
+        .stack-row {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .callout {
+        margin: 1.8em 0;
+        padding: 18px 22px;
+        border-left: 3px solid var(--orange);
+        border-radius: 0 8px 8px 0;
+        background: var(--paper-warm);
+        max-width: var(--text);
+        font-size: 15.5px;
+      }
+
+      .callout p {
+        margin: 0 0 0.8em;
+      }
+
+      .callout p:last-child {
+        margin-bottom: 0;
+      }
+
+      .callout .k {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        display: block;
+        margin-bottom: 6px;
+      }
+
+      .tier-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 12px;
+      }
+
+      @media (max-width: 760px) {
+        .tier-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .tier-card {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 16px 18px;
+      }
+
+      .tier-card h4 {
+        margin: 0 0 4px;
+        font-size: 15px;
+        letter-spacing: -0.01em;
+      }
+
+      .tier-card .sub {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .tier-card p {
+        margin: 10px 0 0;
+        font-size: 13.5px;
+        color: var(--ink-soft);
+        line-height: 1.6;
+      }
+
+      .tier-card.ep { background: var(--blue-soft); }
+      .tier-card.se { background: var(--purple-soft); }
+      .tier-card.pr { background: var(--green-soft); }
+
+      /* ── Wide diagrams ─────────────────────────────────────── */
+
+      .figure.wide {
+        max-width: var(--page);
+        margin-left: calc((var(--text) - var(--page)) / 2);
+      }
+
+      @media (max-width: 1180px) {
+        .figure.wide {
+          max-width: 100%;
+          margin-left: 0;
+        }
+      }
+
+      .figure-body.plain {
+        padding: 0;
+      }
+
+      .figure svg {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+
+      .svg-lane { font: 600 11px var(--mono); fill: var(--ink-faint); letter-spacing: 0.06em; }
+      .svg-step { font: 500 12px var(--sans); fill: var(--ink); }
+      .svg-sub  { font: 400 10.5px var(--mono); fill: var(--ink-faint); }
+      .svg-num  { font: 700 10px var(--mono); fill: var(--orange); }
+      .svg-note { font: italic 11px var(--serif); fill: var(--ink-soft); }
+
+      /* ── Journey cards ─────────────────────────────────────── */
+
+      .journeys {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 12px;
+        margin: 1.8em 0;
+      }
+
+      @media (max-width: 700px) {
+        .journeys {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .jcard {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 15px 17px;
+        background: var(--paper-soft);
+      }
+
+      .jcard h4 {
+        margin: 0 0 3px;
+        font-size: 14.5px;
+        letter-spacing: -0.01em;
+      }
+
+      .jcard .who {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10px;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+      }
+
+      .jcard p {
+        margin: 9px 0 0;
+        font-size: 13px;
+        color: var(--ink-soft);
+        line-height: 1.55;
+      }
+
+      /* ── Measured-number strip ─────────────────────────────── */
+
+      .measured {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 1px;
+        margin: 1.8em 0;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        overflow: hidden;
+        background: var(--line);
+      }
+
+      @media (max-width: 760px) {
+        .measured {
+          grid-template-columns: repeat(2, 1fr);
+        }
+      }
+
+      .measured div {
+        background: var(--paper);
+        padding: 14px 16px;
+      }
+
+      .measured .n {
+        font-family: var(--mono);
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+
+      .measured .k {
+        margin-top: 5px;
+        color: var(--ink-faint);
+        font-size: 12px;
+        line-height: 1.45;
+      }
+
+      .footnote {
+        color: var(--ink-faint);
+        font-size: 13.5px;
+      }
+
+      .site-footer {
+        border-top: 1px solid var(--line);
+        padding: 26px 24px 54px;
+      }
+
+      .footer-inner {
+        max-width: var(--middle);
+        margin: 0 auto;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11.5px;
+        letter-spacing: 0.03em;
+      }
+
+      .footer-inner a {
+        color: var(--ink-soft);
+      }
+      /* ── Reading chrome: progress bar, floating TOC, contents rail ──────
+         Standard blocks lifted from what-is-quirq/index.html (the flagship).
+         Keep selectors and values in sync with writings/AGENTS.md §5. */
+
+      .progress {
+        position: fixed;
+        inset: 0 auto auto 0;
+        z-index: 100;
+        width: 0;
+        height: 3px;
+        background: linear-gradient(
+          90deg,
+          var(--orange),
+          #e5b73f,
+          var(--green),
+          var(--blue),
+          var(--purple)
+        );
+      }
+
+      .floating-toc {
+        position: fixed;
+        top: 12px;
+        left: 12px;
+        z-index: 90;
+        visibility: hidden;
+        opacity: 0;
+        transform: translateY(-6px);
+        transition:
+          opacity 150ms ease,
+          transform 150ms ease,
+          visibility 150ms;
+      }
+
+      .floating-toc.visible {
+        visibility: visible;
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      .toc-button {
+        display: flex;
+        max-width: min(340px, calc(100vw - 24px));
+        min-height: 30px;
+        align-items: center;
+        gap: 9px;
+        padding: 5px 10px;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.96);
+        box-shadow: 0 3px 14px rgba(30, 30, 25, 0.08);
+        cursor: pointer;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+
+      .toc-button-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .toc-menu {
+        position: absolute;
+        top: 38px;
+        left: 0;
+        display: none;
+        width: min(340px, calc(100vw - 24px));
+        max-height: min(70vh, 560px);
+        padding: 7px;
+        overflow-y: auto;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.98);
+        box-shadow: var(--shadow);
+      }
+
+      .floating-toc.open .toc-menu {
+        display: grid;
+      }
+
+      .toc-menu a {
+        padding: 8px 10px;
+        border-radius: 3px;
+        color: var(--ink-soft);
+        font-size: 12px;
+        line-height: 1.3;
+        text-decoration: none;
+      }
+
+      .toc-menu a:hover,
+      .toc-menu a.active {
+        color: var(--ink);
+        background: var(--paper-soft);
+      }
+
+      .toc-parent {
+        font-weight: 700;
+      }
+
+      .toc-subsections {
+        display: grid;
+        gap: 1px;
+        margin: 2px 0 5px 12px;
+        padding-left: 8px;
+        border-left: 1px solid var(--line);
+      }
+
+      .toc-subsections a {
+        padding-top: 7px;
+        padding-bottom: 7px;
+        font-size: 11px;
+      }
+
+      .contents-rail {
+        position: fixed;
+        top: 88px;
+        left: 20px;
+        z-index: 70;
+        width: 154px;
+        max-height: calc(100vh - 108px);
+        padding-right: 8px;
+        overflow-y: auto;
+        visibility: hidden;
+        opacity: 0;
+        transform: translateX(-8px);
+        transition:
+          opacity 180ms ease,
+          transform 180ms ease,
+          visibility 180ms;
+      }
+
+      .contents-rail.visible {
+        visibility: visible;
+        opacity: 1;
+        transform: translateX(0);
+      }
+
+      .contents-rail-title {
+        margin: 0 0 12px;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .contents-rail nav {
+        display: grid;
+        gap: 2px;
+        padding-left: 12px;
+        border-left: 1px solid var(--line);
+      }
+
+      .contents-rail a {
+        position: relative;
+        padding: 5px 0;
+        color: var(--ink-faint);
+        font-size: 11px;
+        line-height: 1.3;
+        text-decoration: none;
+        transition: color 140ms ease;
+      }
+
+      .contents-rail a::before {
+        position: absolute;
+        top: 9px;
+        left: -15px;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: transparent;
+        content: "";
+      }
+
+      .contents-rail a:hover,
+      .contents-rail a.active {
+        color: var(--ink);
+      }
+
+      .contents-rail a.active::before {
+        background: var(--orange);
+      }
+
+      .contents-parent {
+        color: var(--ink-soft);
+        font-weight: 700;
+      }
+
+      .contents-subsections {
+        display: grid;
+        gap: 1px;
+        margin: 1px 0 4px 5px;
+        padding-left: 9px;
+        border-left: 1px solid var(--line);
+      }
+
+      .contents-subsections a {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        font-size: 10.5px;
+      }
+
+      .contents-subsections a::before {
+        top: 8px;
+        left: -12px;
+      }
+
+      /* Wide screens: hide the floating TOC, shift the article clear of the
+         fixed rail (rail column ends at 174px; 184px = rail + 10px gap). */
+      @media (min-width: 1180px) {
+        .floating-toc {
+          display: none;
+        }
+
+        main {
+          margin-right: 0;
+          margin-left: calc(184px + max(0px, (100vw - 184px - var(--middle)) / 2));
+        }
+      }
+
+      /* Between 1180 and 1319px the negative pull of .figure.wide would slide
+         under the rail; clamp it to the main column in that band. */
+      @media (min-width: 1180px) and (max-width: 1319px) {
+        .figure.wide {
+          max-width: 100%;
+          margin-left: 0;
+        }
+      }
+
+      /* Narrow screens: no rail; the floating TOC takes over. */
+      @media (max-width: 1179px) {
+        .contents-rail {
+          display: none;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+
+        *,
+        *::before,
+        *::after {
+          scroll-behavior: auto !important;
+          transition-duration: 0.01ms !important;
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+        }
+      }
+
+      @media print {
+        .progress,
+        .floating-toc,
+        .contents-rail,
+        .threadbar {
+          display: none !important;
+        }
+      }
+      /* epistemic badges — see j-space/ */
+      .src, .recon {
+        display: inline-block;
+        margin-left: 4px;
+        padding: 1.5px 7px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        font-family: var(--mono);
+        font-size: 9px;
+        font-weight: 400;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+        white-space: nowrap;
+        vertical-align: 2px;
+      }
+      .src { background: var(--paper-soft); color: var(--ink-faint); }
+      .recon { background: var(--paper-warm); border-color: var(--orange-soft); color: #a8641a; }
+      .prose ul, .prose ol { max-width: var(--text); }
+      .prose li { margin: 0.35em 0; }
+    </style>
+  </head>
+  <body>
+    <div class="progress" aria-hidden="true"></div>
+    <header class="threadbar">
+      <a class="thread-brand" href="../../" aria-label="Writings, home">
+        <svg class="xo-logo" viewBox="0 0 500 500" role="img" aria-label="XO">
+          <polyline points="36.99 165.84 118.47 247.31 31.16 334.61" fill="none" stroke="#000" stroke-width="15.38"></polyline>
+          <polyline points="328.12 165.06 246.65 246.53 333.95 333.84" fill="none" stroke="#83d63a" stroke-width="15.38"></polyline>
+          <polyline points="380.51 165.06 461.99 246.53 374.68 333.84" fill="none" stroke="#83d63a" stroke-width="15.38"></polyline>
+          <polyline points="244.91 165.84 163.44 247.31 250.74 334.61" fill="none" stroke="#000" stroke-width="15.38"></polyline>
+        </svg>
+        <span>Writings</span>
+      </a>
+      <span class="thread-status">Suraj Sharma · XO Labs</span>
+    </header>
+
+    <div class="floating-toc" aria-label="Floating contents">
+      <button
+        class="toc-button"
+        type="button"
+        aria-expanded="false"
+        aria-controls="toc-menu"
+      >
+        <span aria-hidden="true">☰</span>
+        <span class="toc-button-label">01 · Topics, subscriptions and a durable backlog</span>
+      </button>
+      <nav class="toc-menu" id="toc-menu" aria-label="Article sections">
+        <a class="toc-parent" href="#p4-model">01 · Topics, subscriptions and a durable backlog</a>
+        <a class="toc-parent" href="#p4-publisher">02 · The publisher: batches, keys, pauses and hedges</a>
+        <a class="toc-parent" href="#p4-leases">03 · Delivery is a lease</a>
+        <a class="toc-parent" href="#p4-three-channels">04 · Acks travel outside the stream</a>
+        <a class="toc-parent" href="#p4-liveness">05 · Is the stream alive?</a>
+        <a class="toc-parent" href="#p4-exactly-once">06 · What "exactly once" covers</a>
+        <a class="toc-parent" href="#p4-ordering">07 · Ordering keys and redelivery</a>
+        <a class="toc-parent" href="#p4-the-fake">08 · What the lab ran against</a>
+        <a class="toc-parent" href="#p4-sources">09 · Sources</a>
+      </nav>
+    </div>
+
+    <aside class="contents-rail" aria-label="Contents">
+      <p class="contents-rail-title">Contents</p>
+      <nav aria-label="Article contents">
+        <a href="#p4-model">01 · Subscriptions keep it</a>
+        <a href="#p4-publisher">02 · Batches, keys, hedges</a>
+        <a href="#p4-leases">03 · Delivery is a lease</a>
+        <a href="#p4-three-channels">04 · Acks beside the stream</a>
+        <a href="#p4-liveness">05 · Is the stream alive?</a>
+        <a href="#p4-exactly-once">06 · Exactly-once, scoped</a>
+        <a href="#p4-ordering">07 · Ordering keys</a>
+        <a href="#p4-the-fake">08 · Against the fake</a>
+        <a href="#p4-sources">09 · Sources</a>
+      </nav>
+    </aside>
+
+    <section class="masthead">
+      <div class="masthead-inner">
+        <p class="kicker">XO Labs · Languages & Tools</p>
+        <h1>Leases, acks and "exactly once": Google Cloud Pub/Sub<span class="status-pill">Teardown</span></h1>
+        <p class="dek">
+          Google Cloud Pub/Sub never drops a slow subscriber. It keeps a durable backlog per subscription for up to a week by default, and hands each message out on a lease. A nack is a zero-second lease. The Go client renews leases on a timer, sends acks and nacks as separate RPCs beside the stream, and pings the stream to see whether the server is still there. This fourth part of a five-part teardown reads the client at pubsub/v2.9.0 and the google.pubsub.v1 protos: batching and ordering keys on the publish side, opt-in hedging that can store one batch twice, the lease timer, the nack race, the stream liveness check, and how narrow "exactly once" really is. Every run was against Google's pstest fake, not the service.
+        </p>
+        <p class="masthead-byline">Suraj Sharma · XO Labs · 4 December 2026 · Subject: <code>google-cloud-go@786cb2d0</code> (pubsub/v2.9.0) and the <code>google.pubsub.v1</code> protos · Part 4 of 5 · Read from the source; measured where this machine allows</p>
+      </div>
+    </section>
+
+    <main>
+      <nav class="toc" aria-label="Article sections">
+        <p class="toc-title">Contents</p>
+        <ol>
+          <li><a href="#p4-model">Topics, subscriptions and a durable backlog</a></li>
+          <li><a href="#p4-publisher">The publisher: batches, keys, pauses and hedges</a></li>
+          <li><a href="#p4-leases">Delivery is a lease</a></li>
+          <li><a href="#p4-three-channels">Acks travel outside the stream</a></li>
+          <li><a href="#p4-liveness">Is the stream alive?</a></li>
+          <li><a href="#p4-exactly-once">What "exactly once" covers</a></li>
+          <li><a href="#p4-ordering">Ordering keys and redelivery</a></li>
+          <li><a href="#p4-the-fake">What the lab ran against</a></li>
+          <li><a href="#p4-sources">Sources</a></li>
+        </ol>
+      </nav>
+
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              <span class="src">from the code</span> marks a fact read from the pinned source, cited as <code>path:line</code>:
+              the Go client at <code>pubsub/v2.9.0</code> (<code>google-cloud-go</code> <code>786cb2d0</code>, 2026-11-10) and the API protos
+              at <code>googleapis</code> master <code>0e66c113</code>. Paths are relative to <code>pubsub/v2/</code> in the client and to
+              <code>google/pubsub/v1/</code> in googleapis; <code>v2.2.1</code> marks the older client pin (<code>100c0ffe</code>), kept only for code
+              that has since changed. <span class="src">from the docs</span> marks Google's own documentation, read 2026-12-04.
+              <span class="recon">measured here</span> marks output from the client built from source and run on loopback on a shared
+              2-vCPU machine <em>against the client's <code>pstest</code> fake</em>: Google Cloud Pub/Sub itself was never used, so every
+              measurement is measured against the fake, and claims about the real service are documentation. Timings show relative
+              behaviour, never capacity; single runs are called single runs. <span class="recon">reconstruction</span> marks a judgement
+              drawn from those sources rather than read in one place. Register ids such as D48 point at the findings register in Part 5.
+              Nothing here was reported upstream.
+            </p>
+            <p>
+              This is Part 4 of 5 of <a href="../">Pub/sub, taken apart</a>. <a href="../one-publish/">Part 1</a> follows one publish
+              through Redis and NATS core; <a href="../inside-the-transaction/">Part 2</a> puts pub/sub inside a Postgres commit;
+              <a href="../keeping-the-messages/">Part 3</a> keeps the messages in NATS JetStream; <a href="../no-broker/">Part 5</a>
+              removes the broker with gossipsub, compares all six systems, and ends with the findings register.
+            </p>
+          </div>
+
+          <h2 id="p4-model"><span class="secnum">01</span>Topics, subscriptions and a durable backlog</h2>
+          <p class="lede">
+            Every pub/sub system in this collection is defined by where it puts the buffer and who pays when a subscriber falls
+            behind. Redis and NATS core drop the subscriber; Postgres fails the publisher's commit; JetStream lets a log absorb
+            the gap. Google Cloud Pub/Sub is the managed, durable end of the range. It never disconnects anyone for being slow.
+            It keeps a backlog per subscription for days, and it hands each message out on a lease. A nack is a zero-second
+            lease. The Go client renews leases on a timer and sends acks on separate RPCs beside the stream, and those RPCs can
+            race. "Exactly once" exists, but it covers one subscription, one region and one message ID. This part reads the
+            client at <code>pubsub/v2.9.0</code> and the API protos, and every run was against Google's <code>pstest</code> fake.
+          </p>
+          <p>
+            Start with the API. It is two gRPC services on <code>pubsub.googleapis.com</code>: <code>Publisher</code>, which owns
+            topics and <code>Publish</code>, and <code>Subscriber</code>, which owns subscriptions, <code>Pull</code>,
+            <code>StreamingPull</code>, <code>Acknowledge</code>, <code>ModifyAckDeadline</code>, snapshots and <code>Seek</code>
+            (<code>pubsub.proto:48-49</code>, <code>:1245</code>) <span class="src">from the code</span>. There is no subject
+            grammar. A topic is named <code>projects/{project}/topics/{topic}</code>, 3 to 255 characters from a fixed alphabet,
+            starting with a letter and not with "goog"; there are no wildcards and no hierarchy (<code>pubsub.proto:957-962</code>).
+            Part 1's NATS subjects match on tokens. Here a name is just a name.
+          </p>
+          <p>
+            A message must carry non-empty data or at least one attribute. The server assigns <code>message_id</code> and
+            <code>publish_time</code>; the publisher must not set them, and the ID is unique only within its topic
+            (<code>pubsub.proto:1034-1035</code>, <code>:1052-1055</code>). One <code>PublishRequest</code> carries a batch of
+            messages for one topic, and the response returns one ID per message in request order (<code>pubsub.proto:1108</code>,
+            <code>:1113-1116</code>). That batch is the unit the client builds, as the next section shows.
+          </p>
+
+          <h3>A copy per subscription, a split per process</h3>
+          <p>
+            Fan-out happens at the subscription, not at the connection. Each subscription attached to a topic gets every message,
+            subject to its filter, and the subscription itself is the durable queue. A subscription with no push, BigQuery, Cloud
+            Storage or Bigtable config is a pull subscription (<code>pubsub.proto:1471-1474</code>) <span class="src">from the code</span>.
+            Two processes reading one pull subscription do not each get a copy. They split the work.
+            Figure 1 draws both rules.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f1">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">Copy per subscription, split per process</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 330" role="img" aria-label="A publisher sends to a topic. The topic copies each message into three subscriptions: a pull subscription, a push subscription that POSTs to an HTTPS endpoint, and a Cloud Storage export subscription that writes files. The pull subscription is read by two processes, which split its messages between them rather than each receiving every message.">
+                <defs>
+                  <marker id="fig-p4-f1-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">PUBLISH SIDE</text>
+                <text x="360" y="24" class="svg-lane">ONE COPY PER SUBSCRIPTION</text>
+                <text x="740" y="24" class="svg-lane">CONSUMERS</text>
+                <rect x="20" y="140" width="130" height="52" fill="#ffffff" stroke="#252525"/>
+                <text x="32" y="162" class="svg-step">publisher</text>
+                <text x="32" y="180" class="svg-sub">Publish RPC</text>
+                <rect x="190" y="130" width="130" height="72" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="202" y="154" class="svg-step">topic</text>
+                <text x="202" y="172" class="svg-sub">no queue of</text>
+                <text x="202" y="188" class="svg-sub">its own</text>
+                <line x1="150" y1="166" x2="186" y2="166" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <rect x="360" y="44" width="300" height="62" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="372" y="66" class="svg-step">pull subscription</text>
+                <text x="372" y="84" class="svg-sub">backlog 7 d default · leases</text>
+                <text x="372" y="99" class="svg-sub">optional attribute filter</text>
+                <rect x="360" y="136" width="300" height="62" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="372" y="158" class="svg-step">push subscription</text>
+                <text x="372" y="176" class="svg-sub">HTTPS POST · 102/200/201/202/204 = ack</text>
+                <text x="372" y="191" class="svg-sub">ack deadline = request timeout</text>
+                <rect x="360" y="228" width="300" height="62" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="372" y="250" class="svg-step">export subscription</text>
+                <text x="372" y="268" class="svg-sub">Cloud Storage files · BigQuery rows</text>
+                <text x="372" y="283" class="svg-sub">no client in the loop</text>
+                <line x1="320" y1="150" x2="356" y2="80" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <line x1="320" y1="166" x2="356" y2="166" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <line x1="320" y1="182" x2="356" y2="254" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <rect x="740" y="40" width="230" height="36" fill="#dfede5" stroke="#367f59"/>
+                <text x="752" y="63" class="svg-step">process 1 · m1, m3, m4</text>
+                <rect x="740" y="84" width="230" height="36" fill="#dfede5" stroke="#367f59"/>
+                <text x="752" y="107" class="svg-step">process 2 · m2, m5</text>
+                <line x1="660" y1="68" x2="736" y2="58" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <line x1="660" y1="86" x2="736" y2="102" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <rect x="740" y="148" width="230" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="752" y="171" class="svg-sub">HTTPS endpoint</text>
+                <line x1="660" y1="166" x2="736" y2="166" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <rect x="740" y="240" width="230" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="752" y="263" class="svg-sub">bucket or table</text>
+                <line x1="660" y1="258" x2="736" y2="258" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <text x="740" y="140" class="svg-note">split, not copied</text>
+                <text x="20" y="318" class="svg-note">Documented: the publishing forwarder holds the list of subscriptions attached to the topic.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>pubsub.proto</code> and Google's architecture page. Adding a subscription adds a copy of every message;
+              adding a process to one pull subscription divides the work. The backlog lives in the subscription, so a slow consumer
+              makes it age rather than overflow.
+            </p>
+          </figure>
+
+          <p>
+            Push and export subscriptions take the client out of the loop. Push POSTs each message to an HTTPS endpoint, by default
+            as JSON (<code>PubsubWrapper</code>), or as raw data with attributes in HTTP headers (<code>NoWrapper</code>), optionally
+            with an OIDC token in <code>Authorization</code> (<code>pubsub.proto:1843-1845</code>, <code>:1796-1800</code>). BigQuery
+            subscriptions write rows; a message whose extra fields don't fit the schema stays in the backlog. Cloud Storage
+            subscriptions roll a new file after 1 to 10 minutes, a byte limit, or at least 1,000 messages
+            (<code>pubsub.proto:1906-1912</code>, <code>:2171-2183</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>How long the backlog waits</h3>
+          <p>
+            Unacked messages are kept 7 days from publish by default, configurable from 10 minutes to 31 days. With
+            <code>retain_acked_messages</code> the acked ones are kept too, which is what lets <code>Seek</code> replay them
+            (<code>pubsub.proto:1574-1588</code>). A topic can retain messages on its own, so a subscription can seek back into
+            that window (<code>:996-1006</code>). A subscription with no activity expires after 31 days by default
+            (<code>:1600-1607</code>). Deleting a topic leaves its subscriptions, whose <code>topic</code> becomes
+            <code>_deleted-topic_</code>. Detaching a subscription drops its backlog, and deleting one drops its messages at once
+            (<code>pubsub.proto:122-126</code>, <code>:134-136</code>, <code>:1299-1300</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The only content-based element is the filter. It matches attributes, never <code>data</code>
+            (<code>pubsub.proto:1610-1615</code>). Per Google's docs, filtered-out messages are acked automatically, a filter is at
+            most 256 bytes, supports <code>:</code>, <code>=</code>, <code>!=</code>, AND, OR, NOT and one function,
+            <code>hasPrefix</code>, and cannot be changed after creation <span class="src">from the docs</span>.
+          </p>
+
+          <h3>Where the copies live</h3>
+          <p>
+            Distribution is not in the API. The only knob is <code>MessageStoragePolicy</code>: it limits which regions may persist
+            messages, reroutes publishers outside them, and with <code>enforce_in_transit</code> fails operations in disallowed
+            regions instead (<code>pubsub.proto:147-162</code>). The rest is documentation. Per Google's architecture page, a
+            publishing forwarder persists each message to ⌈N/2⌉ of N clusters in one region before acking the publisher, holds the
+            list of subscriptions attached to the topic, and subscriber-side servers gather a topic's messages from every region
+            <span class="src">from the docs</span>. None of that was measured here. The published limits are also documentation:
+            10 MB per message, 1,000 messages and 10 MB per publish request, 100 attributes, 10 MBps per StreamingPull stream,
+            10,000 subscriptions per topic.
+          </p>
+          <p>
+            So the slow-subscriber answer is the backlog. Nothing is dropped and nobody is cut. Pressure comes from leases,
+            server-side outstanding limits, retry backoff and dead-lettering, which the next sections take one at a time.
+            First, the other end: how a message gets in.
+          </p>
+
+          <h2 id="p4-publisher"><span class="secnum">02</span>The publisher: batches, keys, pauses and hedges</h2>
+          <p>
+            In the Go client, <code>Publish</code> sends nothing itself. It returns a future, a <code>PublishResult</code>, at
+            once. It rejects a message with an ordering key unless <code>EnableMessageOrdering</code> is set on the publisher, and
+            it sizes each message as its encoded protobuf (<code>publisher.go:238-256</code>) <span class="src">from the code</span>.
+            The message then waits in a batch. The defaults are one struct, <code>publisher.go:142-151</code>:
+          </p>
+<pre><code>var DefaultPublishSettings = PublishSettings{
+	DelayThreshold: 10 * time.Millisecond,
+	CountThreshold: 100,
+	ByteThreshold:  1e6,
+	Timeout:        60 * time.Second,
+	FlowControlSettings: FlowControlSettings{
+		MaxOutstandingMessages: 1000,
+		MaxOutstandingBytes:    -1,
+		LimitExceededBehavior:  FlowControlIgnore,
+	},</code></pre>
+          <p>
+            A batch is flushed after 10 ms, 100 messages or 1 MB, whichever comes first. Publisher flow control names a limit of
+            1,000 messages, but its behaviour is <code>FlowControlIgnore</code>, so it only records stats: it is off. Gzip is off
+            too. The hard caps per request are 1,000 messages and 10 MB, "defined by the PubSub service"
+            (<code>publisher.go:47-55</code>). The lab checked the batching against the fake: 250 unordered <code>Publish()</code>
+            calls became 3 Publish RPCs of 100, 100 and 50 messages <span class="recon">measured here</span>, against the fake.
+          </p>
+
+          <h3>One queue per ordering key</h3>
+          <p>
+            Batches are kept per ordering key. The send path is a <code>PublishScheduler</code> with one bundler per key, and the
+            key decides how many RPCs that bundler may have in flight. <code>internal/scheduler/publish_scheduler.go:137-144</code>,
+            unchanged since v2.2.1:
+          </p>
+<pre><code>		if key == "" {
+			// There's no way to express "unlimited" in the bundler, so we use
+			// some high number.
+			b.HandlerLimit = 1e9
+		} else {
+			// HandlerLimit=1 causes the bundler to act as a sequential queue.
+			b.HandlerLimit = 1
+		}</code></pre>
+          <p>
+            Unordered messages may have any number of RPCs in flight. Every non-empty key gets exactly one. All keys share one
+            pool of <code>25 × GOMAXPROCS</code> concurrent Publish calls by default, and a key's bundler is deleted once it has
+            nothing outstanding (<code>publisher.go:369-371</code>). The scheduler's own <code>Add</code> never applies flow control,
+            so a key that publishes faster than one RPC at a time can finish builds an unbounded backlog of bundles, each a
+            goroutine (<code>publish_scheduler.go:88-97</code>) <span class="src">from the code</span>. In the lab, 300 ordered calls
+            over 3 keys became 3 RPCs of 100, one per key, never more than one in flight per key <span class="recon">measured here</span>.
+            Figure 2 draws the pipeline.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f2">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">The Go publisher: from Publish() to one RPC per bundle</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 300" role="img" aria-label="Publish returns a future and passes the message to the flow controller, which is off by default. Messages go to per-key bundlers that flush at 10 milliseconds, 100 messages or 1 megabyte. The scheduler runs bundles with a handler limit of one for each non-empty ordering key and effectively unlimited for the empty key, sharing 25 times GOMAXPROCS slots. Each bundle becomes one Publish RPC. Before sending, a paused key fails locally with ErrPublishingPaused; any error pauses the key until ResumePublish. An optional hedging lane exists for the empty key only.">
+                <defs>
+                  <marker id="fig-p4-f2-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p4-f2-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <rect x="20" y="60" width="130" height="62" fill="#ffffff" stroke="#252525"/>
+                <text x="32" y="84" class="svg-step">Publish()</text>
+                <text x="32" y="102" class="svg-sub">returns a future</text>
+                <rect x="180" y="60" width="140" height="62" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="192" y="84" class="svg-step">flow control</text>
+                <text x="192" y="102" class="svg-sub">Ignore = off</text>
+                <rect x="350" y="30" width="170" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="362" y="55" class="svg-sub">bundler key ""</text>
+                <rect x="350" y="78" width="170" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="362" y="103" class="svg-sub">bundler key "A"</text>
+                <rect x="350" y="126" width="170" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="362" y="151" class="svg-sub">bundler key "B"</text>
+                <text x="350" y="186" class="svg-note">flush: 10 ms · 100 msgs · 1 MB</text>
+                <rect x="550" y="30" width="190" height="136" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="562" y="54" class="svg-step">scheduler</text>
+                <text x="562" y="76" class="svg-sub">"" → limit 1e9</text>
+                <text x="562" y="96" class="svg-sub">"A", "B" → limit 1</text>
+                <text x="562" y="116" class="svg-sub">25 × GOMAXPROCS</text>
+                <text x="562" y="134" class="svg-sub">slots shared</text>
+                <text x="562" y="154" class="svg-sub">Add: no flow control</text>
+                <rect x="770" y="60" width="200" height="62" fill="#dfede5" stroke="#367f59"/>
+                <text x="782" y="84" class="svg-step">Publish RPC</text>
+                <text x="782" y="102" class="svg-sub">7 retry codes · 60 s</text>
+                <line x1="150" y1="91" x2="176" y2="91" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="320" y1="91" x2="346" y2="50" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="320" y1="91" x2="346" y2="98" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="320" y1="91" x2="346" y2="146" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="520" y1="98" x2="546" y2="98" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <line x1="740" y1="91" x2="766" y2="91" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f2-data)"/>
+                <rect x="550" y="214" width="190" height="56" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="562" y="236" class="svg-step">key paused</text>
+                <text x="562" y="256" class="svg-sub">ErrPublishingPaused</text>
+                <line x1="860" y1="122" x2="742" y2="226" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p4-f2-st)"/>
+                <text x="800" y="178" class="svg-note">any error pauses the key</text>
+                <rect x="770" y="214" width="200" height="56" fill="#ffffff" stroke="#252525"/>
+                <text x="782" y="236" class="svg-step">ResumePublish(key)</text>
+                <text x="782" y="256" class="svg-sub">the application's call</text>
+                <line x1="770" y1="250" x2="744" y2="250" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p4-f2-st)"/>
+                <rect x="20" y="214" width="300" height="56" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 3"/>
+                <text x="32" y="236" class="svg-step">hedging lane (v2.8.0, opt-in)</text>
+                <text x="32" y="256" class="svg-sub">key "" only · see the hedging figure</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Read from <code>publisher.go</code> and <code>publish_scheduler.go</code> at v2.9.0. An ordering key is a sequential
+              queue with one RPC in flight; an error closes that queue until the application reopens it.
+            </p>
+          </figure>
+
+          <p>
+            Each bundle handler runs on <code>context.Background()</code> with the publish timeout, detached from the caller's
+            context, and sends one Publish RPC (<code>publisher.go:373-379</code>). On success each message gets
+            <code>res.MessageIds[i]</code> by position; on error every message in the bundle gets the same error
+            (<code>publisher.go:558-569</code>). A bundle succeeds or fails as a unit. The retry policy is in the API's service
+            config: Publish is retried on ABORTED, CANCELLED, INTERNAL, RESOURCE_EXHAUSTED, UNKNOWN, UNAVAILABLE and
+            DEADLINE_EXCEEDED, from 100 ms ×4 up to 60 s (<code>pubsub_grpc_service_config.json:41-64</code>). If the service stored
+            a batch and the response was lost, the retry stores it again under new IDs. The publish side is at-least-once
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>Pauses</h3>
+          <p>
+            Any failed Publish RPC pauses its ordering key. Later bundles for that key fail locally with
+            <code>ErrPublishingPaused</code> without being sent, until the application calls <code>ResumePublish(key)</code>
+            (<code>publisher.go:511-549</code>). The lab injected one PermissionDenied on key A <span class="recon">measured here</span>, against the fake:
+          </p>
+<pre><code>[pause] publish first    key=A  -&gt; id=""   err=rpc error: code = PermissionDenied desc = lab: injected failure on first Publish
+[pause] publish second   key=A  -&gt; id=""   err=pubsub: Publishing for ordering key, A, paused due to previous error. Call topic.ResumePublish(orderingKey) before resuming publishing
+[pause] publish other    key=B  -&gt; id="m0" err=&lt;nil&gt;
+[pause] publish third    key=A  -&gt; id="m1" err=&lt;nil&gt;</code></pre>
+          <p>
+            The third publish on A ran after <code>ResumePublish("A")</code>. The client trades availability for order. Four edges
+            sit around that trade, all <span class="src">from the code</span>. <code>Pause</code>'s comment says it prevents the key
+            "accepting new messages", but <code>Add</code> never checks the paused set: new messages queue, hold quota, and fail
+            only when their bundle reaches the handler (<code>publish_scheduler.go:190-200</code>, <a href="../no-broker/#D49">D49</a>). A local flow-control refusal,
+            or an <code>Add</code> error, also pauses the key, though nothing reached the server (<code>publisher.go:281-311</code>,
+            <a href="../no-broker/#D50">D50</a>). Setting a flow-control limit to 0 or less to "disable" it under Block or SignalError silently gives 1,000
+            (<code>publisher.go:403-413</code>, <a href="../no-broker/#D52">D52</a>), and the doc line "Publish never blocks" holds only under the default Ignore
+            (<code>flow_controller.go:126-158</code>, <a href="../no-broker/#D53">D53</a>).
+          </p>
+          <p>
+            One edge was fixed. At v2.2.1 an <code>Add</code> error kept the message's flow-control credit. With SignalError and a
+            limit of 2, two oversized publishes left the pin's publisher refusing every later small publish although nothing was
+            outstanding; v2.9.0 published both <span class="recon">measured here</span>, against the fake. The fix is
+            <code>18d7b77ad5</code>, in v2.6.1 (<a href="../no-broker/#D51">D51</a>). A smaller leak remains in code: <code>Add</code> creates the key's bundler
+            and counts the item outstanding before <code>b.Add</code> can fail, and never undoes it, so that bundler is never
+            deleted (<code>publish_scheduler.go:98-153</code>, <a href="../no-broker/#D109">D109</a>, no visible effect measured).
+          </p>
+
+          <h3>Hedges</h3>
+          <p>
+            v2.8.0 added publish hedging, off by default (<code>HedgingSettings</code> is nil). A batch that has not completed within
+            <code>Delay</code> is re-sent as a hedged copy every <code>Delay</code> while tokens last; the first success wins and
+            cancels the rest. The type's own comment says what that costs, <code>hedging.go:61-66</code>:
+          </p>
+<pre><code>// Because a cancelled attempt may still be processed by the server, hedging
+// can produce duplicate messages with distinct message IDs. PublishResult
+// returns the ID from the attempt that resolved the batch.
+//
+// Hedging cannot be used with Publisher.EnableMessageOrdering; if both are
+// enabled, Publish returns a PublishResult with an error.</code></pre>
+          <p>
+            Defaults are <code>Delay</code> 1 s, 50 tokens and a refill of 0.1 token per successful publish. The bucket starts empty,
+            so the first hedge needs ten successful hedging-path publishes first (<code>hedging.go:34-48</code>). Hedges run with no retries and
+            a timeout of at most 10 s, and their errors are ignored (<code>hedging.go:229-283</code>). The bundle handler hedges only
+            the empty key (<code>publisher.go:530</code>) <span class="src">from the code</span>. The lab made the fake store a batch
+            and then hold its response 3 s. Figure 3 shows what came back.
+          </p>
+
+          <figure class="figure" id="fig-p4-f10">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">One slow batch, two stored copies (measured against the fake)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 704 250" role="img" aria-label="Timeline. At 3.165 seconds the bundle handler sends the original Publish RPC. The fake stores the message as m13 and holds the response. At about 4.165 seconds, one second later, the hedge is sent; the fake stores it as m14 and answers. The publish resolves with m14 after 1.01 seconds and the original is cancelled. The subscription then holds the payload twice, as m13 and m14.">
+                <defs>
+                  <marker id="fig-p4-f10-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-f10-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="16" y="22" class="svg-lane">CLIENT</text>
+                <text x="16" y="150" class="svg-lane">PSTEST FAKE</text>
+                <line x1="120" y1="40" x2="680" y2="40" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-f10-ctl)"/>
+                <text x="120" y="62" class="svg-sub">3.165 s original</text>
+                <text x="390" y="62" class="svg-sub">+1 s hedge 1</text>
+                <text x="560" y="62" class="svg-sub">resolved: m14</text>
+                <line x1="140" y1="42" x2="200" y2="128" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f10-data)"/>
+                <line x1="410" y1="42" x2="450" y2="128" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f10-data)"/>
+                <line x1="470" y1="130" x2="570" y2="44" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f10-data)"/>
+                <rect x="160" y="132" width="200" height="40" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="172" y="157" class="svg-sub">stored m13 · reply held 3 s</text>
+                <rect x="420" y="132" width="150" height="40" fill="#dfede5" stroke="#367f59"/>
+                <text x="432" y="157" class="svg-sub">stored m14 · reply</text>
+                <text x="16" y="206" class="svg-note">subscription holds "slow-2" twice: [m13 m14]</text>
+                <text x="16" y="230" class="svg-sub">bucket: 50 tokens max · 0.1 refill per success · starts empty</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>hedge29.txt</code>, a single run against the fake, which was made to store and then stall. The cancelled
+              original had already been stored, so it stayed. Hedging can store duplicates; how often it does on the real service
+              is unknown.
+            </p>
+          </figure>
+
+          <p>
+            The first slow publish, with an empty bucket, was not hedged and took 3.01 s on one RPC. After 13 successful
+            publishes, the second was hedged after 1 s and resolved in 1.01 s with the hedge's ID, m14; the subscription received
+            that payload as m13 and m14 <span class="recon">measured here</span>, against the fake. That is register entry <a href="../no-broker/#D104">D104</a>.
+            Every v2.9.0 publish, hedged or not, also carries an <code>x-goog-pubsub-client-telemetry</code> header, 16 bytes for
+            attempt 0 and 18 for hedge 1; the pin sends none. Its <code>publish_start_time</code> is defined in the proto as when
+            <code>publish()</code> was called, but the client sends the bundle's send time: 3.165 s for a <code>Publish()</code> made right after the
+            previous one finished at 3.154 s, about one 10 ms batching delay later (<a href="../no-broker/#D106">D106</a>).
+          </p>
+
+          <h2 id="p4-leases"><span class="secnum">03</span>Delivery is a lease</h2>
+          <p>
+            A pulled message is not handed over. It is lent. Between delivery and ack the proto calls it "outstanding", and during
+            that time it is, best-effort, not redelivered. The window is the ack deadline: 10 s by default, 10 to 600 s if set, and
+            for push the HTTP request timeout as well (<code>pubsub.proto:1552-1568</code>) <span class="src">from the code</span>.
+            When the deadline lapses without an ack, the message goes back into the subscription. There is no separate nack RPC.
+            A nack is <code>ModifyAckDeadline</code> with 0 seconds, which "might immediately" make the message available to
+            another subscriber; the maximum per request is 600 s (<code>pubsub.proto:2365-2374</code>).
+          </p>
+          <p>
+            Without a client library, that is all there is. The lab pulled with raw unary <code>Pull</code> on a subscription with a
+            2 s deadline and never acked <span class="recon">measured here</span>, against the pin-era fake:
+          </p>
+<pre><code>[expiry]  27.448s Pull #1 (no ack, deadline 2s): [msg=m1 ack_id=m1]
+[expiry]  29.150s Pull #2 (no ack, deadline 2s): []
+[expiry]  30.352s Pull #3 (no ack, deadline 2s): [msg=m1 ack_id=m1]
+[expiry]  32.055s Pull #4 (no ack, deadline 2s): []</code></pre>
+          <p>
+            The message came back about 2.9 s after the first pull. The ack ID repeated because the pin-era fake used the message ID
+            as the ack ID; the v2.9.0 fake issues <code>m1:1</code>, <code>m1:2</code>, one per delivery.
+          </p>
+
+          <h3>What the server does with a slow subscriber</h3>
+          <p>
+            Nothing is dropped and no one is disconnected. Per Google's docs the default promise is at-least-once with no ordering,
+            and the service may redeliver even after an ack returned success; ack deadlines themselves are honoured only with
+            exactly-once enabled <span class="src">from the docs</span>. The pressure is all in the subscription's settings, read
+            <span class="src">from the code</span>:
+          </p>
+          <ul>
+            <li><strong>Server flow control.</strong> <code>max_outstanding_messages</code> and <code>max_outstanding_bytes</code>, set
+              on the first StreamingPull request, make the server stop sending while that many are unacked
+              (<code>pubsub.proto:2453-2473</code>).</li>
+            <li><strong>Retry backoff.</strong> A <code>RetryPolicy</code> spaces redeliveries after nacks and expiries, 10 s to 600 s by
+              default, best-effort; without one they are retried "as soon as possible" (<code>pubsub.proto:1696-1717</code>).</li>
+            <li><strong>Dead-lettering.</strong> After <code>max_delivery_attempts</code> (5 to 100, default 5), where attempts are
+              1 + nacks + expiries, the message is forwarded to another topic. It is best-effort, may happen more than once, and a
+              dead-letter topic without a subscription loses the messages (<code>pubsub.proto:1720-1753</code>).</li>
+          </ul>
+          <p>
+            Because client libraries extend deadlines, a message a handler is still holding never counts as an expiry, and
+            <code>delivery_attempt</code> is approximate and 0 unless a dead-letter policy exists (<code>pubsub.proto:1747-1748</code>,
+            <code>:2219-2223</code>). The backlog simply ages, for up to 7 days by default.
+          </p>
+
+          <h3>The client renews the lease</h3>
+          <p>
+            The Go subscriber's defaults are in <code>subscriber.go:167-174</code>: extend each lease for up to 60 minutes
+            (<code>MaxExtension</code>), allow 1,000 outstanding messages and 1 GB, open one StreamingPull stream. The lease
+            arithmetic is in <code>iterator.go</code>: extend 5 s before the deadline (<code>gracePeriod</code>, <code>:46</code>);
+            each extension between 10 s and 10 min, with a 60 s floor when exactly-once is on; exactly-once ack retries give up after
+            600 s (<code>:62-75</code>) <span class="src">from the code</span>. How long to ask for is adaptive,
+            <code>iterator.go:1190-1196</code>:
+          </p>
+<pre><code>func (it *messageIterator) ackDeadline() time.Duration {
+	pt := time.Duration(it.ackTimeDist.Percentile(.99)) * time.Second
+	it.eoMu.RLock()
+	enableExactlyOnce := it.enableExactlyOnceDelivery
+	it.eoMu.RUnlock()
+	return boundedDuration(pt, it.po.minExtensionPeriod, it.po.maxExtensionPeriod, enableExactlyOnce)
+}</code></pre>
+          <p>
+            The client asks for the 99th percentile of its own receive-to-ack times, in whole seconds, each sample clamped to 10 to
+            600 s. The distribution is a fixed 601-bucket histogram, one bucket per second, that only accumulates for the life of
+            the iterator. Nothing decays (<code>distribution.go:60-78</code>). One slow hour early in a process's life keeps its
+            leases long for the rest of it <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            Every received message enters <code>keepAliveDeadlines</code> with now + <code>MaxExtension</code>. The keep-alive tick
+            re-modacks every live entry, silently drops expired ones so the server redelivers them, and reschedules itself at
+            deadline − 5 s (<code>iterator.go:563-588</code>). The first tick fires at 5 s, half the 10 s minimum. Figure
+            4 is a 27-second callback on a 10-second subscription, timed at the fake.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f3">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">One message held 27 s on a 10 s subscription (measured against the fake)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 230" role="img" aria-label="Time axis from 0 to 28 seconds. The callback receives m0 at 0 and holds it until 27 seconds, then acks. The server sees a receipt modack of 10 seconds at plus 0.09 seconds, then modacks of 10 seconds at 4.99, 9.99, 14.99, 19.99 and 24.99 seconds. Each modack extends the lease 10 seconds, so the lease never lapses. The message is delivered once.">
+                <defs>
+                  <marker id="fig-p4-f3-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">CALLBACK</text>
+                <rect x="100" y="34" width="837" height="30" fill="#dfede5" stroke="#367f59"/>
+                <text x="112" y="54" class="svg-sub">holding m0 · callback runs 27 s</text>
+                <text x="944" y="54" class="svg-step">Ack</text>
+                <text x="20" y="96" class="svg-lane">MODACKS</text>
+                <line x1="103" y1="78" x2="103" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="255" y1="78" x2="255" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="410" y1="78" x2="410" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="565" y1="78" x2="565" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="720" y1="78" x2="720" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="875" y1="78" x2="875" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <text x="108" y="128" class="svg-num">+0.09</text>
+                <text x="260" y="128" class="svg-num">+4.99</text>
+                <text x="415" y="128" class="svg-num">+9.99</text>
+                <text x="570" y="128" class="svg-num">+14.99</text>
+                <text x="725" y="128" class="svg-num">+19.99</text>
+                <text x="880" y="128" class="svg-num">+24.99</text>
+                <text x="20" y="160" class="svg-lane">LEASE</text>
+                <rect x="103" y="146" width="310" height="10" fill="#ece6f3" stroke="#765b98" stroke-dasharray="4 3"/>
+                <rect x="255" y="162" width="310" height="10" fill="#ece6f3" stroke="#765b98" stroke-dasharray="4 3"/>
+                <rect x="410" y="178" width="310" height="10" fill="#ece6f3" stroke="#765b98" stroke-dasharray="4 3"/>
+                <text x="740" y="186" class="svg-note">each modack: 10 s from now</text>
+                <line x1="100" y1="208" x2="960" y2="208" stroke="#252525" stroke-width="1"/>
+                <text x="100" y="224" class="svg-sub">0 s</text>
+                <text x="404" y="224" class="svg-sub">10 s</text>
+                <text x="714" y="224" class="svg-sub">20 s</text>
+                <text x="928" y="224" class="svg-sub">27 s</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>lease.txt</code> (v2.2.1) and <code>lease29.txt</code> (v2.9.0), identical. A receipt modack, then one
+              every deadline − 5 s. The lease is always 5 s ahead of expiry; the message was delivered once. The timing is the
+              client's, the honouring is the fake's.
+            </p>
+          </figure>
+
+          <p>
+            Two details are easy to miss. The stream itself is opened with <code>stream_ack_deadline_seconds</code> set from
+            <code>MaxDurationPerAckExtension</code>, which defaults to 0, so the client sends 60 s, not the subscription's configured
+            deadline (<code>pullstream.go:72-77</code>, <a href="../no-broker/#D59">D59</a>) <span class="src">from the code</span>. And the client's flow control
+            is not the lease. Flow control is enforced twice: the limits go to the server on the first request, and
+            <code>Receive</code> runs its own blocking controller too (<code>subscriber.go:270-279</code>). The client's controller
+            counts only <code>len(msg.Data)</code>, not attributes, and releases a slot when the callback returns, not when the ack
+            is sent. A callback that returns without acking frees its slot while the message stays leased (<a href="../no-broker/#D55">D55</a>). With
+            <code>NumGoroutines</code> above 1, each stream asks the server for the full quota the client admits once; the package
+            docs say to turn on the v2.5.0 <code>EnablePerStreamFlowControl</code>, which "will default to true in the next major
+            version" (<a href="../no-broker/#D108">D108</a>).
+          </p>
+          <p>
+            The client surfaces the attempt count as a nil-able <code>*int</code>, set only when the server reports a positive value,
+            which means only when a dead-letter policy exists (<code>message.go:84-94</code>) <span class="src">from the code</span>.
+            A handler that wants to know "is this a redelivery?" gets nil on a plain subscription. The lease, renewed or not, says
+            nothing about how many times the message has been lent before.
+          </p>
+          <p>
+            When the flow-control wait is cancelled, the rest of the pulled batch is nacked at once
+            (<code>subscriber.go:381-388</code>). A lease, then, ends three ways: an ack, a nack, or silence. The next section
+            follows the first two out of the process.
+          </p>
+
+          <h2 id="p4-three-channels"><span class="secnum">04</span>Acks travel outside the stream</h2>
+          <p>
+            StreamingPull is a bidirectional stream. The proto says the server streams messages and the client streams acks and
+            deadline changes back; the server may close it with UNAVAILABLE to rebalance (<code>pubsub.proto:1353-1361</code>). Its
+            comment on the ack deadline even says to send ack IDs "in a <code>StreamingModifyAckDeadlineRequest</code> if using
+            streaming pull" (<code>pubsub.proto:1559-1562</code>) <span class="src">from the code</span>. The Go client does not.
+            Its stream carries the initial request and pings. Acks, nacks and modacks go out as separate unary
+            <code>Acknowledge</code> and <code>ModifyAckDeadline</code> RPCs, 60 s timeout each, one goroutine per batch.
+          </p>
+          <p>
+            The batch size and the batching clock sit together in <code>iterator.go:50-59</code>:
+          </p>
+<pre><code>const ackIDBatchSize int = 1000
+
+// The following configures how frequently
+// the client library will check for pending
+// acks/nacks/receipt modacks to batch them.
+const (
+	ackInterval     = 100 * time.Millisecond
+	nackInterval    = 100 * time.Millisecond
+	receiptInterval = 100 * time.Millisecond
+)</code></pre>
+          <p>
+            One <code>sender</code> goroutine multiplexes four timers: acks, nacks and receipt modacks every 100 ms, and the
+            keep-alive modacks on the adaptive tick. At v2.2.1 it had a fifth, a 30 s stream ping; v2.5.0 moved that to its own
+            goroutine, the subject of the next section. Figure 5 lays out the three paths.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f4">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">Three channels, not one: the stream, the unary batches, the liveness monitor</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 290" role="img" aria-label="Three lanes between the Go client and the server. Lane one, the StreamingPull stream: the client sends one initial request; the server sends messages and, since protocol version 1, empty ping responses. Lane two, unary RPCs from the sender goroutine: Acknowledge every 100 milliseconds, ModifyAckDeadline 0 for nacks every 100 milliseconds, ModifyAckDeadline for receipts every 100 milliseconds, keep-alive modacks on the adaptive tick, batches of up to 1,000 IDs since v2.6.2, 2,500 before. Lane three, the v2.5.0 keep-alive goroutine: an empty ping on the stream every 30 seconds and a check every 10 seconds that half-closes the stream 15 seconds after an unanswered ping.">
+                <defs>
+                  <marker id="fig-p4-f4-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p4-f4-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-f4-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="22" class="svg-lane">GO CLIENT</text>
+                <text x="820" y="22" class="svg-lane">SERVER</text>
+                <rect x="820" y="34" width="160" height="236" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="832" y="58" class="svg-step">Subscriber</text>
+                <text x="832" y="76" class="svg-sub">service</text>
+                <rect x="20" y="34" width="230" height="62" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="58" class="svg-step">pullStream</text>
+                <text x="32" y="76" class="svg-sub">StreamingPull, 1 stream</text>
+                <line x1="250" y1="52" x2="816" y2="52" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-f4-ctl)"/>
+                <text x="270" y="46" class="svg-sub">initial request (once per open)</text>
+                <line x1="816" y1="80" x2="254" y2="80" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f4-data)"/>
+                <text x="270" y="74" class="svg-sub">messages · empty ping responses (v1)</text>
+                <rect x="20" y="118" width="230" height="78" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="142" class="svg-step">sender goroutine</text>
+                <text x="32" y="160" class="svg-sub">acks · nacks · receipts 100 ms</text>
+                <text x="32" y="178" class="svg-sub">keep-alive modacks: adaptive</text>
+                <line x1="250" y1="136" x2="816" y2="136" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f4-data)"/>
+                <text x="270" y="130" class="svg-sub">unary Acknowledge · ≤1,000 IDs (2,500 at v2.2.1)</text>
+                <line x1="250" y1="172" x2="816" y2="172" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f4-data)"/>
+                <text x="270" y="166" class="svg-sub">unary ModifyAckDeadline · 0 s = nack · p99 s = lease</text>
+                <rect x="20" y="214" width="230" height="56" fill="#ece6f3" stroke="#765b98"/>
+                <text x="32" y="238" class="svg-step">streamKeepAliveHandler</text>
+                <text x="32" y="256" class="svg-sub">v2.5.0 · ping 30 s · check 10 s</text>
+                <line x1="250" y1="250" x2="816" y2="250" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p4-f4-st)"/>
+                <text x="270" y="244" class="svg-sub">empty request on the stream every 30 s · CloseSend 15 s after an unanswered one</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Read from <code>iterator.go</code> and <code>pullstream.go</code> at v2.9.0. Messages arrive on the stream; everything
+              that ends or extends a lease leaves on unary RPCs, on timers that do not know about each other.
+            </p>
+          </figure>
+
+          <p>
+            The lab counted the calls against the pin-era fake. Receiving and acking 550 messages over one stream produced 60
+            <code>Acknowledge</code> and 60 <code>ModifyAckDeadline</code> RPCs, 550 IDs each in total, about 9 per call, and exactly
+            one client-to-server stream message <span class="recon">measured here</span>, against the fake. Acks never rode the
+            stream. Acking 1,200 held messages at once, v2.9.0 sent two <code>Acknowledge</code> RPCs of 200 and 1,000 IDs; the pin
+            sent one of 1,200. The change is <code>530b88ac7f</code>, v2.6.2, "aligned with Java's value"; two comments in
+            <code>retryModAcks</code> still say "max of 2500 ackIDs" (<code>iterator.go:982-985</code>, <a href="../no-broker/#D107">D107</a>).
+          </p>
+          <p>
+            Because acks bypass the stream, the client never reads the stream's <code>acknowledge_confirmation</code> fields, which
+            the proto says are "not guaranteed to be populated" anyway. With exactly-once, results come from per-ack-ID error
+            metadata on the unary RPCs (<code>iterator.go:868-869</code>, <code>:1241-1247</code>). Retryable codes and
+            <code>TRANSIENT_</code> reasons back off from 1 s to 64 s within the 600 s budget. Acks retry until the budget runs out;
+            modacks stop at <code>retryCount &gt; 3</code>, four retries, under a comment that says "up to 3 times" (<a href="../no-broker/#D56">D56</a>).
+          </p>
+
+          <h3>The nack race</h3>
+          <p>
+            Without exactly-once, a receipt modack is queued the moment messages arrive, fire-and-forget, with the current p99
+            deadline (<code>iterator.go:383-394</code>). If the callback then nacks quickly, <code>done()</code> files the nack in a
+            different map. <code>iterator.go:248-259</code>:
+          </p>
+<pre><code>func (it *messageIterator) done(ackID string, ack bool, r *AckResult, receiveTime time.Time) {
+	it.addToDistribution(receiveTime)
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	delete(it.keepAliveDeadlines, ackID)
+	if ack {
+		it.pendingAcks[ackID] = r
+	} else {
+		it.pendingNacks[ackID] = r
+	}
+	it.checkDrained()
+}</code></pre>
+          <p>
+            The nack goes into <code>pendingNacks</code>; the receipt stays in <code>pendingReceipts</code>. Each map is flushed by
+            its own 100 ms ticker as its own <code>ModifyAckDeadline</code> RPC, one with 0 s and one with 10 s, for the same ack ID.
+            Their arrival order is a coin toss <span class="src">from the code</span>. Figure 6 shows both orders.
+          </p>
+
+          <figure class="figure" id="fig-p4-f5">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">Two tickers, one ack ID: modack(10 s) and modack(0) in either order</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 704 250" role="img" aria-label="Two cases at the pin-era fake. Case one: the receipt modack of 10 seconds arrives, then the nack of 0 seconds; the message is redelivered about 0.1 seconds later. Case two: the nack arrives first and the receipt modack second; the fake re-leases the message for 10 seconds and redelivery takes about 10.1 seconds. The v2.9.0 fake ignores a modack after a nack, so case two also redelivers in about 0.1 seconds. Google's docs do not say what the service does.">
+                <defs>
+                  <marker id="fig-p4-f5-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="16" y="22" class="svg-lane">MODACK(10 S) THEN NACK</text>
+                <rect x="16" y="32" width="150" height="34" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="26" y="54" class="svg-sub">modack 10 s</text>
+                <rect x="176" y="32" width="120" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="186" y="54" class="svg-sub">modack 0 s</text>
+                <line x1="300" y1="49" x2="370" y2="49" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-f5-ctl)"/>
+                <rect x="376" y="32" width="300" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="386" y="54" class="svg-sub">redelivered ≈ 0.1 s · both fakes</text>
+                <text x="16" y="104" class="svg-lane">NACK THEN MODACK(10 S)</text>
+                <rect x="16" y="114" width="120" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="26" y="136" class="svg-sub">modack 0 s</text>
+                <rect x="146" y="114" width="150" height="34" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="156" y="136" class="svg-sub">modack 10 s</text>
+                <line x1="300" y1="131" x2="370" y2="131" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-f5-ctl)"/>
+                <rect x="376" y="114" width="300" height="34" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="386" y="136" class="svg-sub">v2.2.1 fake: re-leased · ≈ 10.1 s</text>
+                <rect x="376" y="156" width="300" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="386" y="178" class="svg-sub">v2.9.0 fake: ignored · ≈ 0.1 s</text>
+                <text x="16" y="222" class="svg-note">the service: undocumented for this case</text>
+                <text x="16" y="242" class="svg-sub">arrivals about 1 ms apart · either order seen</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>nack.txt</code>, <code>nack29.txt</code> and <code>nack29-vs-pstest229.txt</code>, measured against the
+              fakes. The client race is the same in v2.2.1 and v2.9.0; the outcome is a choice the fake makes, and the real service's
+              choice is not documented.
+            </p>
+          </figure>
+
+          <p>
+            The round-1 run, an always-nack callback against the pin-era fake <span class="recon">measured here</span>, against the fake:
+          </p>
+<pre><code>[nack]   0.035s delivery of m0 delivery_attempt=1 gap_since_previous=- -&gt; Nack
+[nack]  10.130s delivery of m0 delivery_attempt=2 gap_since_previous=10095ms -&gt; Nack
+[nack]  20.333s delivery of m0 delivery_attempt=4 gap_since_previous=103ms -&gt; Nack
+[nack]   server saw ModifyAckDeadline  0s at   0.126s
+[nack]   server saw ModifyAckDeadline 10s at   0.127s</code></pre>
+          <p>
+            The nack landed first, the 10 s modack 1 ms later re-leased the message, and redelivery took 10.1 s instead of 0.1 s.
+            The v2.9.0 fake chose otherwise. It rewrites the ack ID per delivery and, on a nack, blanks it, "to ensure subsequent
+            modacks for this same AckId fail" (<code>pstest/fake.go:1525-1540</code>). Against it the v2.9.0 client produced the same
+            pairs about 1 ms apart, but all five deliveries came about 100 ms apart and the message was dead-lettered at 0.54 s.
+            The same v2.9.0 client against the v2.2.1 fake waited 10,096 ms before its fourth delivery, and dead-lettered at 20.5 s.
+            Raw RPCs gave the same split: 10.13 s on the old fake, 0 s on the new <span class="recon">measured here</span>, against the fakes.
+          </p>
+          <p>
+            So the client race is real at v2.9.0, and the effect depends on the server. Google's docs say a nack is modack 0, and
+            that without exactly-once an expired ack ID returns OK and modacks are best effort. Five pages read on 2026-12-04 do
+            not say whether a positive modack after a nack, on an unexpired ack ID, re-leases the message
+            <span class="src">from the docs</span>. The fake's "it must fail" is a model choice. Register entry <a href="../no-broker/#D48">D48</a> stays a
+            pin-era-fake result with an unknown effect on the service. Note also that the subscription's 10 s minimum retry backoff
+            was ignored by both fakes: pstest implements no <code>RetryPolicy</code>.
+          </p>
+          <p>
+            One more consequence of keeping state off the stream: lease deadlines and pending acks live in the iterator, so a
+            reconnect keeps extending and acking messages received on the old stream, which the proto allows
+            (<code>iterator.go:114-121</code>). The stream is reopened on any retryable error with the full initial request. One
+            code is the exception. RESOURCE_EXHAUSTED is retried when opening a stream but not on an established stream's
+            <code>Recv</code>, where it ends <code>Receive</code>, although the service config and docs say it is retried
+            (<code>service.go:81-93</code>, <a href="../no-broker/#D58">D58</a>) <span class="src">from the code</span>. With every default left alone, a reconnect
+            sleeps with gax's zero-value backoff: full jitter between 1 ns and a ceiling that starts at 1 s and doubles to 30 s, and a
+            call that had been blocked 30 s or more skips the sleep altogether, since a long-lived <code>Recv</code> dying is not a
+            hot loop (<code>pullstream.go:133-148</code>, <code>:170-187</code>). None of those reopen paths knows whether the server
+            is alive. That question got its own goroutine in v2.5.0.
+          </p>
+
+          <h2 id="p4-liveness"><span class="secnum">05</span>Is the stream alive?</h2>
+          <p>
+            An idle subscriber's stream carries nothing, so a dead server and a quiet topic look the same. v2.5.0 added a check. It
+            starts with one package variable, <code>pullstream.go:31-34</code>:
+          </p>
+<pre><code>// protocolVersion determines what streaming pull protocol to use
+// when talking to pubsub servers. This is a monotonically increasing
+// value that is not exposed to end-users.
+var protocolVersion int64 = 1</code></pre>
+          <p>
+            It goes into the first <code>StreamingPullRequest</code>, the only stream message that carries settings. Figure
+            7 is that request as the lab captured it from v2.9.0.
+          </p>
+
+          <figure class="figure" id="fig-p4-f7">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">The first StreamingPullRequest, 81 bytes, field by field (measured against the fake)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 704 270" role="img" aria-label="Byte strip of the 81-byte request. Field 1 subscription, 2 tag bytes plus 28 bytes. Field 5 stream ack deadline 60, 2 bytes. Field 6 client id, 2 tag bytes plus a 36-byte UUID. Field 7 max outstanding messages 1000, 3 bytes. Field 8 max outstanding bytes one billion, 6 bytes. Field 10 protocol version 1, 2 bytes, new in v2.5.0 and absent at v2.2.1, whose request was 79 bytes.">
+                <text x="16" y="22" class="svg-lane">81 BYTES · WIDTHS TO SCALE (8 PX PER BYTE)</text>
+                <rect x="16" y="34" width="240" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="256" y="34" width="16" height="40" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="272" y="34" width="304" height="40" fill="#dfede5" stroke="#367f59"/>
+                <rect x="576" y="34" width="24" height="40" fill="#ffffff" stroke="#252525"/>
+                <rect x="600" y="34" width="48" height="40" fill="#ffffff" stroke="#252525"/>
+                <rect x="648" y="34" width="16" height="40" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="24" y="59" class="svg-sub">0a 1c + 28 B</text>
+                <text x="280" y="59" class="svg-sub">32 24 + 36 B UUID</text>
+                <text x="16" y="104" class="svg-step">1 subscription</text>
+                <text x="16" y="120" class="svg-sub">"projects/lab/subscriptions/s"</text>
+                <text x="16" y="146" class="svg-step">5 stream_ack_deadline_seconds</text>
+                <text x="16" y="162" class="svg-sub">28 3c = 60, not the subscription's 10</text>
+                <text x="16" y="188" class="svg-step">6 client_id</text>
+                <text x="16" y="204" class="svg-sub">one UUID per Subscriber, reused on reopen</text>
+                <text x="380" y="104" class="svg-step">7 max_outstanding_messages</text>
+                <text x="380" y="120" class="svg-sub">38 e8 07 = 1000</text>
+                <text x="380" y="146" class="svg-step">8 max_outstanding_bytes</text>
+                <text x="380" y="162" class="svg-sub">40 80 94 eb dc 03 = 1e9</text>
+                <text x="380" y="188" class="svg-step">10 protocol_version</text>
+                <text x="380" y="204" class="svg-sub">50 01 = 1 · absent at v2.2.1</text>
+                <text x="16" y="250" class="svg-note">v2.2.1 sends the same bytes without the last two: 79 bytes</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>spr29.txt</code> and <code>spr229.txt</code>. Everything but the final two bytes is unchanged since v2.2.1.
+              Those two bytes ask the server to answer empty requests.
+            </p>
+          </figure>
+
+          <p>
+            The proto documents <code>protocol_version</code> only as "the protocol version used by the client", settable on the
+            first request (<code>pubsub.proto:2475-2478</code>). It does not say what version 1 means, that the server will answer
+            empty requests, or how fast <span class="src">from the code</span>. The client assumes it will. A
+            <code>streamKeepAliveHandler</code> goroutine sends an empty request every 30 s and runs a check every 10 s,
+            <code>iterator.go:1102-1125</code>:
+          </p>
+<pre><code>func (it *messageIterator) checkServer() {
+	it.pingMu.RLock()
+	lastResponse := it.lastServerResponse
+	lastPing := it.lastClientPing
+	it.pingMu.RUnlock()
+
+	// if the latest ping happened recently (before server ping),
+	// we pass this check.
+	if lastPing.Before(lastResponse) {
+		return
+	}
+
+	// if the lastPing happened within the timeout, we pass this check.
+	if time.Since(lastPing) &lt; it.serverTimeout {
+		return
+	}
+
+	// Either we haven't send a client ping succesfully recently,
+	// or we haven't received a ping from the server.
+	// In either case, close the stream so it can be reopened.
+	if it.ps != nil {
+		it.ps.Close()
+	}
+}</code></pre>
+          <p>
+            Any response, a message batch or an empty one, refreshes <code>lastServerResponse</code>. The timeout is 15 s, so a
+            silent server costs the stream 15 to 25 s after a ping. But <code>Close</code> is a half-close: it calls
+            <code>spc.CloseSend()</code> under the send mutex and nothing else (<code>pullstream.go:229-236</code>). The stream is
+            replaced only when the server ends it, or when the next ping's <code>Send</code> fails with "SendMsg called after
+            CloseSend", which the retryer treats as retryable <span class="src">from the code</span>. Figure 8 runs an
+            idle subscriber for 95 s against three servers.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f9">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">An idle v2.9.0 subscriber for 95 s, three servers (measured against the fake)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 260" role="img" aria-label="Time axis 0 to 95 seconds, three lanes. v2.9.0 fake: pings at 30, 60 and 90 seconds, each answered; one stream open the whole time. v2.2.1 fake, which never answers: pings at 30, 60, 90 and 90.8 seconds; stream opens at 0, 50.0, 60.8, 83.3 and 90.8 seconds, five in all. v2.9.0 fake frozen with SIGSTOP from 5 to 75 seconds: pings at 30, 60, 60.7 and 90; the half-close at the 50 second check does not end the stream; it is replaced at 60.0 seconds when the next ping's Send fails; two empty responses arrive after SIGCONT.">
+                <text x="20" y="24" class="svg-lane">SERVER</text>
+                <text x="230" y="24" class="svg-lane">0 → 95 S (8 PX PER S) · ▲ OPEN · │ PING · ● RESPONSE</text>
+                <text x="20" y="72" class="svg-step">v2.9.0 fake</text>
+                <text x="20" y="88" class="svg-sub">answers pings</text>
+                <line x1="200" y1="76" x2="960" y2="76" stroke="#b8b8b1"/>
+                <text x="194" y="82" class="svg-num">▲</text>
+                <line x1="440" y1="62" x2="440" y2="90" stroke="#252525" stroke-width="2.5"/>
+                <line x1="680" y1="62" x2="680" y2="90" stroke="#252525" stroke-width="2.5"/>
+                <line x1="920" y1="62" x2="920" y2="90" stroke="#252525" stroke-width="2.5"/>
+                <circle cx="448" cy="76" r="4" fill="#367f59"/>
+                <circle cx="688" cy="76" r="4" fill="#367f59"/>
+                <circle cx="928" cy="76" r="4" fill="#367f59"/>
+                <text x="20" y="104" class="svg-sub">1 open</text>
+                <text x="20" y="142" class="svg-step">v2.2.1 fake</text>
+                <text x="20" y="158" class="svg-sub">never answers</text>
+                <line x1="200" y1="146" x2="960" y2="146" stroke="#b8b8b1"/>
+                <text x="194" y="174" class="svg-num">▲</text>
+                <text x="594" y="174" class="svg-num">▲</text>
+                <text x="680" y="174" class="svg-num">▲</text>
+                <text x="860" y="174" class="svg-num">▲</text>
+                <text x="920" y="174" class="svg-num">▲</text>
+                <line x1="440" y1="132" x2="440" y2="160" stroke="#252525" stroke-width="2.5"/>
+                <line x1="680" y1="132" x2="680" y2="160" stroke="#252525" stroke-width="2.5"/>
+                <line x1="920" y1="132" x2="920" y2="160" stroke="#252525" stroke-width="2.5"/>
+                <line x1="926" y1="132" x2="926" y2="160" stroke="#252525" stroke-width="2.5"/>
+                <text x="20" y="174" class="svg-sub">5 opens</text>
+                <text x="20" y="212" class="svg-step">v2.9.0 fake</text>
+                <text x="20" y="228" class="svg-sub">SIGSTOP +5..+75 s</text>
+                <rect x="240" y="204" width="560" height="16" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="250" y="216" class="svg-sub">frozen · kernel still ACKs</text>
+                <line x1="200" y1="212" x2="960" y2="212" stroke="#b8b8b1"/>
+                <text x="194" y="218" class="svg-num">▲</text>
+                <line x1="440" y1="198" x2="440" y2="226" stroke="#252525" stroke-width="2.5"/>
+                <text x="596" y="244" class="svg-sub">half-close at 50 s: no effect</text>
+                <text x="674" y="218" class="svg-num">▲</text>
+                <line x1="680" y1="198" x2="680" y2="226" stroke="#252525" stroke-width="2.5"/>
+                <line x1="920" y1="198" x2="920" y2="226" stroke="#252525" stroke-width="2.5"/>
+                <circle cx="812" cy="212" r="4" fill="#367f59"/>
+                <circle cx="928" cy="212" r="4" fill="#367f59"/>
+                <text x="20" y="244" class="svg-sub">2 opens</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>keepalive29.txt</code>, <code>keepalive29-vs-pstest229.txt</code> and <code>stop29.txt</code>, single runs.
+              Against a server that never answers version-1 pings, a healthy stream churns; against a frozen one, the stream is
+              replaced only when a later Send fails, on the same TCP connection.
+            </p>
+          </figure>
+
+          <p>
+            Against the v2.9.0 fake the stream lived the whole run. Against the v2.2.1 fake, which never answers, it reopened four
+            times, at 50.0, 60.8, 83.3 and 90.8 s (<a href="../no-broker/#D105">D105</a>). The v2.2.1 client against the v2.9.0 fake sends version 0, gets no answers,
+            has no monitor, and kept one stream. With the v2.9.0 fake frozen, the 15 s rule did not end the stream; it was replaced at
+            60.0 s, onto the same frozen connection (<a href="../no-broker/#D68">D68</a>) <span class="recon">measured here</span>, against the fakes. On a production
+            client the only transport-level detector is still gRPC keepalive at 5 minutes (<code>pubsub.go:169-181</code>). Whether
+            Google's frontends answer version-1 pings, and how fast, was not tested.
+          </p>
+          <p>
+            Two smaller details sit in the same code. <code>lastServerResponse</code> is set when the iterator is created and is not
+            reset when the stream reopens, and <code>lastClientPing</code> advances only when the ping's <code>Send</code> returned
+            nil (<code>iterator.go:426-434</code>, <code>:1133-1146</code>). On the fake's side, v2.9.0 answers a ping only on a stream
+            opened with version 1, and does it while holding the server-wide mutex and sending on the stream's unbuffered channel
+            with no escape on <code>st.done</code> (<code>pstest/fake.go:1484-1499</code>). A ping that arrives while that stream's
+            send loop is gone could stall every subscription in the fake. That is <a href="../no-broker/#D110">D110</a>, read in code, not reproduced
+            <span class="src">from the code</span>.
+          </p>
+
+          <h2 id="p4-exactly-once"><span class="secnum">06</span>What "exactly once" covers</h2>
+          <p>
+            Kafka's design docs gave everyone the vocabulary: at most once, at least once, exactly once. The end-to-end argument
+            (Saltzer, Reed and Clark, 1984) explains why the last one is always scoped: duplicate-free delivery can be completed
+            only with "the application standing at the end points of the communication system". Every exactly-once claim in this
+            collection is at-least-once delivery plus dedup by an identifier inside a stated perimeter
+            <span class="recon">reconstruction</span>. Google states its perimeter in the field comment,
+            <code>pubsub.proto:1644-1656</code>:
+          </p>
+<pre><code>  // Optional. If true, Pub/Sub provides the following guarantees for the
+  // delivery of a message with a given value of `message_id` on this
+  // subscription:
+  //
+  // * The message sent to a subscriber is guaranteed not to be resent
+  // before the message's acknowledgment deadline expires.
+  // * An acknowledged message will not be resent to a subscriber.
+  //
+  // Note that subscribers may still receive multiple copies of a message
+  // when `enable_exactly_once_delivery` is true if the message was published
+  // multiple times by a publisher client. These copies are  considered distinct
+  // by Pub/Sub and have distinct `message_id` values.
+  bool enable_exactly_once_delivery = 16</code></pre>
+          <p>
+            Two promises, both about one <code>message_id</code> on one subscription: no resend before the deadline, and none after
+            an ack <span class="src">from the code</span>. The perimeter starts at the stored message. A publish retried after a lost
+            response, which the client does on seven status codes, is a second message with a second ID and is delivered twice. So
+            is a hedged batch whose cancelled original was stored; the lab's m13 and m14 are two messages to an exactly-once
+            subscription.
+          </p>
+          <p>
+            Google's docs draw the rest of the line <span class="src">from the docs</span>. Exactly-once holds only when subscribers
+            connect in the same region; subscribers elsewhere can see duplicates. Only pull subscriptions, StreamingPull included,
+            support it; push and export do not. Only the latest ack ID for a message is valid, and requests with an earlier one fail.
+            It costs "significantly higher" publish-to-subscribe latency. With ordering also on, out-of-order acks are failed with
+            temporary errors. Figure 9 puts these on one line.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f6">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">The exactly-once perimeter: what is inside, what is not</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 250" role="img" aria-label="Left to right: the publisher application, publish retries and hedges, the stored message with its message ID in one region, the subscription, the subscriber's ack, and the handler's side effects. A dashed boundary encloses the stored message, the subscription in one region, pull delivery and the confirmed ack. Outside it: publisher retries and hedges, which create new message IDs; subscribers in other regions; push and export subscriptions; and the handler's side effects, which need their own idempotence.">
+                <defs>
+                  <marker id="fig-p4-f6-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <rect x="250" y="30" width="520" height="150" fill="#ece6f3" stroke="#765b98" stroke-dasharray="6 4"/>
+                <text x="262" y="50" class="svg-lane">INSIDE · ONE SUBSCRIPTION · ONE REGION · PULL</text>
+                <rect x="20" y="70" width="190" height="80" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="32" y="94" class="svg-step">publisher</text>
+                <text x="32" y="112" class="svg-sub">retry on 7 codes</text>
+                <text x="32" y="128" class="svg-sub">hedge (v2.8.0)</text>
+                <text x="32" y="144" class="svg-sub">→ new message_id</text>
+                <rect x="270" y="70" width="150" height="80" fill="#ffffff" stroke="#252525"/>
+                <text x="282" y="94" class="svg-step">stored msg</text>
+                <text x="282" y="112" class="svg-sub">message_id</text>
+                <text x="282" y="128" class="svg-sub">the dedup key</text>
+                <rect x="440" y="70" width="150" height="80" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="452" y="94" class="svg-step">lease</text>
+                <text x="452" y="112" class="svg-sub">no resend before</text>
+                <text x="452" y="128" class="svg-sub">the deadline</text>
+                <rect x="610" y="70" width="140" height="80" fill="#dfede5" stroke="#367f59"/>
+                <text x="622" y="94" class="svg-step">confirmed ack</text>
+                <text x="622" y="112" class="svg-sub">no resend after</text>
+                <text x="622" y="128" class="svg-sub">latest ack ID only</text>
+                <rect x="800" y="70" width="180" height="80" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="812" y="94" class="svg-step">handler effects</text>
+                <text x="812" y="112" class="svg-sub">database writes,</text>
+                <text x="812" y="128" class="svg-sub">emails: your own</text>
+                <text x="812" y="144" class="svg-sub">idempotence</text>
+                <line x1="210" y1="110" x2="266" y2="110" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f6-data)"/>
+                <line x1="420" y1="110" x2="436" y2="110" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f6-data)"/>
+                <line x1="590" y1="110" x2="606" y2="110" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f6-data)"/>
+                <line x1="750" y1="110" x2="796" y2="110" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f6-data)"/>
+                <text x="20" y="210" class="svg-lane">OUTSIDE</text>
+                <text x="120" y="210" class="svg-sub">publish-side duplicates · other-region subscribers · push and export · side effects</text>
+                <text x="20" y="236" class="svg-note">Without the flag, none of the inside promises hold: AckWithResult reports success unsent.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>pubsub.proto:1644-1656</code> and Google's exactly-once page. The guarantee is dedup by
+              <code>message_id</code> inside one subscription in one region; both ends of the pipeline sit outside it.
+            </p>
+          </figure>
+
+          <h3>What the client changes when the flag is on</h3>
+          <p>
+            The subscription tells the client. Every StreamingPull response carries <code>subscription_properties</code>, and the
+            iterator flips its exactly-once and ordering flags at runtime (<code>iterator.go:441-458</code>). With exactly-once on,
+            the lease floor rises to 60 s. <code>receive</code> blocks until each message's receipt modack is confirmed, and silently
+            drops messages whose modack failed: they never reach the callback (<code>iterator.go:383-419</code>). Without it,
+            receipt modacks are fire-and-forget <span class="src">from the code</span>. Whether those dropped messages show up
+            anywhere on the service was not tested.
+          </p>
+          <p>
+            The ack result is where the difference shows. <code>message.go:159-166</code>, unchanged since v2.2.1:
+          </p>
+<pre><code>func (ah *psAckHandler) OnAckWithResult() *AckResult {
+	// call done with true to indicate ack.
+	ah.done(true)
+	if !ah.exactlyOnceDelivery {
+		return newSuccessAckResult()
+	}
+	return ah.ackResult
+}</code></pre>
+          <p>
+            Without exactly-once, <code>AckWithResult</code> returns an already-successful result before the ack RPC is even sent,
+            and the RPC's error is never acted on: it is only recorded on a trace span when tracing is on
+            (<code>iterator.go:685-699</code>). The <code>Message</code> doc says a successful <code>AckResult</code> means the
+            message "is guaranteed NOT to be re-delivered" (<code>message.go:38-43</code>). That sentence holds only with the flag.
+            Register entry <a href="../no-broker/#D54">D54</a>, class D <span class="src">from the code</span>.
+          </p>
+          <p>
+            With the flag, each ack ID gets a real status. <code>TRANSIENT_</code> reasons and DeadlineExceeded, ResourceExhausted,
+            Aborted, Internal and Unavailable are retried; <code>PERMANENT_FAILURE_INVALID_ACK_ID</code> becomes
+            <code>AcknowledgeStatusInvalidAckID</code>; PermissionDenied and FailedPrecondition get their own statuses
+            (<code>iterator.go:1255-1284</code>). Google's docs explain why the invalid case matters: with exactly-once, an ack on an
+            expired ack ID fails with INVALID_ARGUMENT because "a newer delivery might already be in-flight". Without it, the same
+            request returns OK, and the page warns this "can lead to silent re-deliveries" <span class="src">from the docs</span>.
+            The handler that acked late gets no signal at all.
+          </p>
+          <p>
+            Retries under the flag are bounded. They back off exponentially from 1 s to 64 s, doubling, inside the 600 s budget
+            from the lease constants. Acks keep retrying until that budget runs out. Modacks with a non-zero deadline give up after
+            four retries, since by then the message would have expired anyway (<code>service.go:126-132</code>,
+            <code>iterator.go:982-1073</code>). A confirmed ack therefore costs at least one round trip that the default mode never
+            waits for, and a failed one may cost minutes. That is the client-side share of the "significantly higher" latency
+            Google's page names; the server-side share was not measured here, because the service was never used
+            <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            Note what the flag does not fix. The nack race from the previous section is a modack-after-nack on one ack ID. With
+            exactly-once, Google's docs say only the latest ack ID is valid and stale or expired ones fail, which suggests the late
+            receipt modack would be refused. But the docs do not say that a nack ends an ack ID's validity, and the lab never ran the race
+            with the flag on. That stays an open item
+            <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            Shutdown has one more edge. Since v2.4.0, with exactly-once and <code>ShutdownBehaviorNackImmediately</code>, once the
+            leased inventory is nacked, every later ack or modack on that iterator, including <code>AckWithResult</code> from a
+            callback still running, fails locally with "shutdown initiated, already nacked" and is never sent
+            (<code>iterator.go:610-615</code>, <a href="../no-broker/#D111">D111</a>). Without exactly-once those acks are still sent.
+          </p>
+          <p>
+            Read across the collection, the pattern holds. Kafka's exactly-once stops at a transaction, JetStream's at a Msg-Id window
+            and a double ack (<a href="../keeping-the-messages/#p3-dedup">Part 3</a>), Google's at a subscription in one region. None of them reaches the handler's side effects, which still
+            need their own idempotence. The comparison is in <a href="../no-broker/#p5-comparison">Part 5</a>.
+          </p>
+
+          <h2 id="p4-ordering"><span class="secnum">07</span>Ordering keys and redelivery</h2>
+          <p>
+            By default there is no order at all. Ordering is opt-in at two ends: the publisher sets <code>ordering_key</code> on a
+            message, and the subscription sets <code>enable_message_ordering</code>. Then messages with the same key are delivered
+            "in the order in which they are received by the Pub/Sub system" (<code>pubsub.proto:1063-1071</code>,
+            <code>:1594-1598</code>) <span class="src">from the code</span>. Received, not published. Two publisher processes using one
+            key get whatever order their requests reached the service in. Per Google's docs, the order is also scoped to one key
+            published in one region, each key is capped at 1 MBps of publish throughput, and dead-lettering may break it
+            <span class="src">from the docs</span>.
+          </p>
+          <p>
+            Compare the rest of the collection. Redis has one total order per node, NATS core FIFO per publisher connection,
+            Postgres one commit order per instance, JetStream one order per stream. Google has no order across keys and none across
+            regions, and asks the publisher to name the unit it wants ordered.
+          </p>
+
+          <h3>What the publisher pays</h3>
+          <p>
+            The publish side of the bargain is the scheduler from earlier: each non-empty key gets <code>HandlerLimit = 1</code>, so
+            one Publish RPC per key is in flight at a time, and a key's throughput is bounded by one round trip per batch. Any error
+            pauses the key until <code>ResumePublish</code>, including a local flow-control refusal that never reached the server (<a href="../no-broker/#D50">D50</a>).
+            The pause is what keeps order: a failed batch cannot be overtaken by the next one, because the next one is refused locally
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Hedging is excluded twice. A publisher with both hedging and ordering set fails every <code>Publish</code> with
+            <code>errPublisherHedgingAndOrderingEnabled</code> (<code>publisher.go:244-248</code>), and the bundle handler only hedges
+            the empty key (<code>publisher.go:530</code>). A hedge would put a second, later copy of a batch in flight, which is
+            exactly what one-in-flight-per-key forbids <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>What the subscriber means by "in order"</h3>
+          <p>
+            The Go subscriber applies client-side ordering only if the server says ordering is enabled on the subscription; then
+            messages are scheduled by key, otherwise all under key <code>""</code>, fully concurrent
+            (<code>subscriber.go:431-437</code>). The <code>ReceiveScheduler</code> runs one worker per key, which drains that key's
+            queue item by item and only then frees its slot; unordered items each get their own goroutine
+            (<code>receive_scheduler.go:94-103</code>). The number of slots equals <code>MaxOutstandingMessages</code>.
+          </p>
+          <p>
+            "In order" therefore means one thing: the next callback for a key starts after the previous callback returns. The
+            scheduler waits for the callback, not for the ack RPC (<code>subscriber.go:473-484</code>) <span class="src">from the code</span>.
+            A callback that returns, and whose ack then fails or is lost, has already let the next message through. With exactly-once
+            and ordering both on, Google's docs say out-of-order acks are failed with temporary errors, the server side of the proto's
+            <code>unordered_ack_ids</code> field <span class="src">from the docs</span>.
+          </p>
+          <p>
+            The lab checked the end-to-end effect against the pin-era fake, 3 keys × 40 messages <span class="recon">measured here</span>,
+            against the fake:
+          </p>
+<pre><code>[order] sub=ordered   received=120 in 3.94s; adjacent inversions within keys=0; max concurrent callbacks=1; k0 first 12=[0 1 2 3 4 5 6 7 8 9 10 11]
+[order] sub=unordered received=120 in 1.28s; adjacent inversions within keys=54; max concurrent callbacks=1; k0 first 12=[23 2 4 3 31 28 38 37 0 27 15 6]</code></pre>
+          <p>
+            Zero inversions on the ordered subscription, 54 on the plain one. The disorder on the plain one is the fake's: pstest
+            iterates a Go map. Its ordered mode is stricter than the service too. It delivers only the oldest unacked message per key
+            and skips the key while that head is outstanding, one message in flight per key (<code>pstest/fake.go:1179-1203</code>).
+            The ordered run took 3.94 s against 1.28 s in a single run; with one message in flight per key that is expected, and
+            it says nothing about the service's speed.
+          </p>
+
+          <h3>Redelivery replays the key</h3>
+          <p>
+            The sharpest edge is documented. Per Google's ordering page, when one message on a key is redelivered, every later
+            message for that key is redelivered too, "even acknowledged ones" <span class="src">from the docs</span>. For example, a nack on
+            message 5 of key A would bring back 6, 7 and 8 that the handler already processed and acked. Order is preserved by replaying,
+            not by holding back. That is register entry <a href="../no-broker/#D67">D67</a>, class D.
+          </p>
+          <p>
+            It meets the nack race in an unpleasant way. On an ordered key, a nack that a stale receipt modack re-leases, as the
+            pin-era fake did, would hold the whole key for the lease, not just one message <span class="recon">reconstruction</span>,
+            not measured. And a handler that is not idempotent sees the replay as new work. The ordering guarantee is real, but it
+            is a delivery order with replays, so the handler still has to tolerate seeing a message it has already acked.
+          </p>
+
+          <h2 id="p4-the-fake"><span class="secnum">08</span>What the lab ran against</h2>
+          <p>
+            Every number in this part came from <code>pstest</code>, the in-process fake that ships with the Go client. Google Cloud
+            Pub/Sub itself was never used. The fake runs the real client faithfully: batching, leases, ticker timing and the bytes on
+            the wire are the client's own. What the server does with them is the fake's choice. Its fan-out is one map entry per
+            subscription, <code>pstest/fake.go:905-918</code>, still the same at v2.9.0:
+          </p>
+<pre><code>func (t *topic) publish(pm *pb.PubsubMessage, m *Message) {
+	for _, s := range t.subs {
+		s.msgs[pm.MessageId] = &amp;message{
+			publishTime: m.PublishTime,
+			proto: &amp;pb.ReceivedMessage{
+				AckId:   pm.MessageId,
+				Message: pm,
+			},
+			deliveries:  &amp;m.deliveries,
+			acks:        &amp;m.acks,
+			streamIndex: -1,
+		}
+	}
+}</code></pre>
+          <p>
+            Every subscription shares the same <code>PubsubMessage</code> and the same delivery and ack counters. In the lab, after
+            three nacked deliveries on subscription a, the first delivery on subscription b reported <code>delivery_attempt=4</code>
+            <span class="recon">measured here</span>, against the fake (<a href="../no-broker/#D62">D62</a>). Delivery is a 10 ms polling loop per subscription that
+            pushes one message per <code>StreamingPullResponse</code>, round-robin across streams; it never reads
+            <code>max_outstanding_*</code> and implements no <code>RetryPolicy</code> (<code>pstest/fake.go:1263-1303</code>)
+            <span class="src">from the code</span>. How many messages the service puts in one response was not measured. Figure
+            10 lists the differences that matter for this part.
+          </p>
+
+          <figure class="figure" id="fig-p4-f8">
+            <div class="figure-head">
+              <span class="figure-label">Figure 10</span>
+              <p class="figure-title">The fake against the API: where pstest differs, at v2.2.1 and at v2.9.0</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead>
+                  <tr><th>Behaviour</th><th>Proto or docs</th><th>pstest v2.2.1</th><th>pstest v2.9.0</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Ack IDs</td><td>one per delivery</td><td style="background: var(--red-soft)">equal to the message ID</td><td style="background: var(--green-soft)">message ID : count</td></tr>
+                  <tr><td>Modack after nack</td><td>undocumented</td><td style="background: var(--orange-soft)">honoured: 10 s delay</td><td style="background: var(--orange-soft)">ignored: no delay</td></tr>
+                  <tr><td>Ordering</td><td>per key, as received</td><td style="background: var(--orange-soft)">one in flight per key</td><td style="background: var(--orange-soft)">same</td></tr>
+                  <tr><td>Retention</td><td>10 min to 31 days</td><td style="background: var(--red-soft)">capped at 7 days; undelivered dropped after 10 min</td><td style="background: var(--red-soft)">same</td></tr>
+                  <tr><td>Retry backoff</td><td>10 s to 600 s</td><td style="background: var(--red-soft)">none</td><td style="background: var(--red-soft)">none</td></tr>
+                  <tr><td>Server flow control</td><td>max outstanding</td><td style="background: var(--red-soft)">not read</td><td style="background: var(--red-soft)">not read</td></tr>
+                  <tr><td>Dead-letter</td><td>default 5; source attributes</td><td style="background: var(--red-soft)">unset (0) dead-letters at once; no attributes</td><td style="background: var(--red-soft)">same</td></tr>
+                  <tr><td>Snapshots, filter</td><td>supported; filter immutable</td><td style="background: var(--red-soft)">Unimplemented; filter updatable</td><td style="background: var(--red-soft)">same</td></tr>
+                  <tr><td>Seek to time</td><td>replays retained</td><td style="background: var(--red-soft)">crashes the fake</td><td style="background: var(--red-soft)">crashes the fake</td></tr>
+                  <tr><td>Modack, unknown ID</td><td>not specified</td><td style="background: var(--red-soft)">crashes the fake</td><td style="background: var(--green-soft)">ignored</td></tr>
+                  <tr><td>Ping answers</td><td>undefined</td><td style="background: var(--red-soft)">never</td><td style="background: var(--green-soft)">on version 1 streams</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              From <code>pstest/fake.go</code> at both versions and the <code>quirk-*.txt</code>, <code>nack*.txt</code> and
+              <code>keepalive*.txt</code> runs. Red: differs from the API; orange: a model choice where the API is silent or looser;
+              green: fixed or added since v2.2.1. Fewer differences at v2.9.0, not none.
+            </p>
+          </figure>
+
+          <p>
+            Two of the rows are crashes, and gRPC-Go does not recover handler panics, so the whole fake process exits. At the pin a
+            <code>ModifyAckDeadline</code> with an unknown ack ID dereferenced a nil entry; the v2.6.1 commit <code>9072072537</code>
+            fixed that along with per-delivery ack IDs (<a href="../no-broker/#D61">D61</a>). The Seek path is still there at v2.9.0. It "un-acks" by inserting fresh
+            entries for every message the server ever published after the target, from any topic, with <code>Message</code> left nil
+            under the comment "This was not preserved!", and the next delivery tick dereferences it (<code>pstest/fake.go:1116-1133</code>,
+            <a href="../no-broker/#D60">D60</a>). The lab's Seek run exited with status 2 <span class="recon">measured here</span>, against the fake.
+          </p>
+          <p>
+            The fake also accepted things the service documents as invalid: a message with no data and no attributes, two ordering
+            keys in one request, a 1 s ack deadline, because its minimum starts at 0. With <code>max_delivery_attempts</code> unset,
+            which the proto says means 5, it dead-lettered a fresh message before delivering it once, because its check is
+            <code>deliveries &gt;= MaxDeliveryAttempts</code> with no default (<a href="../no-broker/#D63">D63</a>, <a href="../no-broker/#D64">D64</a>).
+          </p>
+
+          <h3>Which client</h3>
+          <p>
+            Round 1 pinned the client at <code>pubsub/v2/v2.2.1</code>. That pin was stale: releases after 2025-10 are tagged
+            <code>pubsub/v2.X.Y</code>, and the newest, v2.9.0 of 2026-11-10, is seven minors later (<a href="../no-broker/#D65">D65</a>). This part cites v2.9.0
+            throughout. The re-pin was mechanical: of 57 round-1 facts about the client, 50 hold there as written; the rest are kept
+            at v2.2.1 with their change noted, as with the 2,500-ID batches and the old fake's ack IDs. The emulator wiring moved
+            too. At v2.9.0 the 4-connection pool and 5-minute gRPC keepalive apply only when <code>PUBSUB_EMULATOR_HOST</code> is
+            unset, and the emulator's endpoint, insecure transport and no-auth options come from a hook in the generated admin
+            clients (<code>pubsub.go:169-181</code>, <code>apiv1/emulator_hook.go:33-44</code>) <span class="src">from the code</span>.
+            Everything above is the client's real behaviour against a model server. The service's side of each run, from the
+            nack race to the ping answers, is the open part.
+          </p>
+          <p>
+            Against Part 1's <a href="../one-publish/#p1-six-questions">six questions</a>: one topic per subscription, with an
+            optional attribute filter; at-least-once both ways, exactly-once per subscription and message ID, one region, pull
+            only; no order without ordering keys at both ends; a slow subscriber's backlog ages for up to 7 days; stored once on
+            a quorum, per Google's docs; managed and global. <a href="../no-broker/">Part 5</a> takes the middle away: in
+            gossipsub every subscriber is also a router.
+          </p>
+
+          <h2 id="p4-sources"><span class="secnum">09</span>Sources</h2>
+          <ul>
+            <li><code>google-cloud-go</code> <code>pubsub/v2.9.0</code> (<code>786cb2d0</code>, 2026-11-10): <code>publisher.go</code>,
+              <code>hedging.go</code>, <code>subscriber.go</code>, <code>iterator.go</code>, <code>pullstream.go</code>,
+              <code>service.go</code>, <code>message.go</code>, <code>internal/scheduler/</code>, <code>pstest/fake.go</code> and
+              <code>CHANGES.md</code>. The older pin <code>pubsub/v2/v2.2.1</code> (<code>100c0ffe</code>) only for code that has since changed.</li>
+            <li><code>googleapis</code> master <code>0e66c113</code> (2026-12-03): <code>google/pubsub/v1/pubsub.proto</code> and
+              <code>pubsub_grpc_service_config.json</code>.</li>
+            <li>Google's docs, read 2026-12-04: <a href="https://docs.cloud.google.com/pubsub/docs/subscription-overview">subscription overview</a>,
+              <a href="https://docs.cloud.google.com/pubsub/docs/lease-management">lease management</a>,
+              <a href="https://docs.cloud.google.com/pubsub/docs/exactly-once-delivery">exactly-once delivery</a>,
+              <a href="https://docs.cloud.google.com/pubsub/docs/ordering">ordering</a>,
+              <a href="https://docs.cloud.google.com/pubsub/docs/subscription-message-filter">filters</a>,
+              <a href="https://docs.cloud.google.com/pubsub/architecture">architecture</a>,
+              <a href="https://docs.cloud.google.com/pubsub/quotas">quotas</a>,
+              <a href="https://docs.cloud.google.com/pubsub/docs/reference/rest/v1/projects.subscriptions/modifyAckDeadline">modifyAckDeadline</a>
+              and <a href="https://docs.cloud.google.com/pubsub/docs/pull-troubleshooting">pull troubleshooting</a>.</li>
+            <li>Lab outputs beside their scripts: <code>lab/results/gcp-pubsub/</code> and <code>lab/results/r2-gcp/</code>. Register
+              ids (D48–D68, D104–D112) point at the findings register in <a href="../no-broker/#p5-findings">Part 5</a>.</li>
+          </ul>
+          <p class="footnote">
+            <strong>Provenance.</strong> Sourced: every <code>path:line</code> above, read at the pins, and the documentation pages
+            named. Measured here: loopback runs of the client built from source against the <code>pstest</code> fake on a shared
+            2-vCPU machine, relative only, from <code>./gcplab batch|lease|nack|order|pause|quirk</code> and
+            <code>./gcplab29|gcplab229 spr|latemodack|nack|keepalive|hedge|ackbatch|fcleak</code>. Mine: the readings marked
+            reconstruction and every figure's layout. Not verified, because Google Cloud Pub/Sub was never used: whether the service
+            honours a positive modack after a nack (run <code>./gcplab29 latemodack</code> against a real project, with and without
+            exactly-once; the docs are silent); messages per StreamingPullResponse; server versus client flow control when both are
+            set; whether messages dropped on a failed exactly-once receipt modack are visible anywhere; whether production frontends
+            answer version-1 pings, and how fast; the real rate of hedging duplicates; the client on a black-hole partition (needs
+            iptables); and whether the fake's ping-under-lock can wedge it. No crash or power-loss test was run. Nothing was reported
+            upstream.
+          </p>
+        </section>
+      </article>
+
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <p>
+          <a href="../">Pub/sub, taken apart</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../one-publish/">Part 1: One publish, many subscribers</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../inside-the-transaction/">Part 2: Pub/sub inside a database</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../keeping-the-messages/">Part 3: When pub/sub keeps the messages</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../no-broker/">Part 5: Pub/sub with no broker</a>
+          <span aria-hidden="true"> · </span>
+          <a href="mailto:suraj@xo.builders">suraj@xo.builders</a>
+        </p>
+      </div>
+    </footer>
+    <script>
+      /*
+       * Inline copy of shared/paper.js — reading time, progress bar,
+       * floating TOC, contents rail, scroll-spy. Posts stay self-contained
+       * (a post never depends on the viewer); keep this in sync with
+       * shared/paper.js when that file changes. See AGENTS.md §5.
+       */
+(() => {
+  "use strict";
+
+  /* Reading time — #reading-time, computed from main's innerText. */
+  const readingTime = document.querySelector("#reading-time");
+  if (readingTime) {
+    const readingText = document.querySelector("main")?.innerText || "";
+    const wordCount = readingText.trim().split(/\s+/).filter(Boolean).length;
+    const roundedMinutes = Math.max(5, Math.round(wordCount / 225 / 5) * 5);
+    readingTime.textContent = `About ${roundedMinutes} minutes`;
+  }
+
+  const progress = document.querySelector(".progress");
+  const floatingToc = document.querySelector(".floating-toc");
+  const tocButton = floatingToc
+    ? floatingToc.querySelector(".toc-button")
+    : null;
+  const tocButtonLabel = floatingToc
+    ? floatingToc.querySelector(".toc-button-label")
+    : null;
+  const tocLinks = floatingToc
+    ? [...floatingToc.querySelectorAll(".toc-menu a")]
+    : [];
+  const contentsRail = document.querySelector(".contents-rail");
+  const railLinks = contentsRail
+    ? [...contentsRail.querySelectorAll("a")]
+    : [];
+  const contentsLinks = [...tocLinks, ...railLinks];
+  const introduction = document.querySelector("#introduction");
+
+  /* Floating TOC — open/close, Escape, click-outside, close on navigate. */
+  if (floatingToc && tocButton) {
+    const setTocOpen = (open) => {
+      floatingToc.classList.toggle("open", open);
+      tocButton.setAttribute("aria-expanded", String(open));
+    };
+
+    tocButton.addEventListener("click", () => {
+      setTocOpen(!floatingToc.classList.contains("open"));
+    });
+
+    document.addEventListener("click", (event) => {
+      if (!floatingToc.contains(event.target)) setTocOpen(false);
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && floatingToc.classList.contains("open")) {
+        setTocOpen(false);
+        tocButton.focus();
+      }
+    });
+
+    tocLinks.forEach((link) => {
+      link.addEventListener("click", () => setTocOpen(false));
+    });
+  }
+
+  /*
+   * Progress bar + nav reveal, rAF-throttled. The bar width is set
+   * directly with no transition, so prefers-reduced-motion is honored
+   * as-is (paper.css additionally zeroes all transition durations under
+   * the reduced-motion media query).
+   */
+  if (progress || floatingToc || contentsRail) {
+    let ticking = false;
+
+    const updateScroll = () => {
+      ticking = false;
+      if (progress) {
+        const available = document.documentElement.scrollHeight - innerHeight;
+        progress.style.width =
+          (available > 0 ? (scrollY / available) * 100 : 0) + "%";
+      }
+      if (floatingToc) {
+        floatingToc.classList.toggle("visible", scrollY > 420);
+      }
+      if (contentsRail) {
+        const threshold = introduction ? introduction.offsetTop - 180 : 420;
+        contentsRail.classList.toggle("visible", scrollY > threshold);
+      }
+    };
+
+    addEventListener(
+      "scroll",
+      () => {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(updateScroll);
+      },
+      { passive: true },
+    );
+    updateScroll();
+  }
+
+  /*
+   * Scroll-spy — observe every element inside <main> (or body) whose id
+   * has a corresponding href="#<id>" link in the rail or TOC; highlight
+   * those links and update the TOC button label.
+   */
+  if (contentsLinks.length && "IntersectionObserver" in window) {
+    const linkedIds = new Set(
+      contentsLinks.map((link) => (link.hash || "").slice(1)).filter(Boolean),
+    );
+    const scope = document.querySelector("main") || document.body;
+    const spyTargets = [...scope.querySelectorAll("[id]")].filter((element) =>
+      linkedIds.has(element.id),
+    );
+
+    if (spyTargets.length) {
+      const sectionObserver = new IntersectionObserver(
+        (entries) => {
+          const visible = entries
+            .filter((entry) => entry.isIntersecting)
+            .sort(
+              (a, b) => a.boundingClientRect.top - b.boundingClientRect.top,
+            );
+
+          if (!visible[0]) return;
+          const id = visible[0].target.id;
+
+          contentsLinks.forEach((link) => {
+            link.classList.toggle("active", link.hash === "#" + id);
+          });
+
+          const activeLink = tocLinks.find((link) => link.hash === "#" + id);
+          if (activeLink && tocButtonLabel) {
+            tocButtonLabel.textContent = activeLink.classList.contains(
+              "toc-parent",
+            )
+              ? activeLink.textContent
+              : "§ " + activeLink.textContent.replace(" · ", " ");
+          }
+        },
+        { rootMargin: "-14% 0px -72% 0px", threshold: 0 },
+      );
+
+      spyTargets.forEach((section) => sectionObserver.observe(section));
+    }
+  }
+})();
+    </script>
+  </body>
+</html>

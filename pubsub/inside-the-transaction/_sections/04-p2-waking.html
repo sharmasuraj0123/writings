@@ -1,0 +1,265 @@
+          <h2 id="p2-waking"><span class="secnum">{{S}}</span>Who gets woken: 18 vs 19</h2>
+          <p>
+            Once the lock is released, <code>AtCommit_Notify</code> applies listen changes and, if the transaction notified
+            anything, calls <code>SignalBackends</code> (<code>async.c:1376-1404</code>). The signal is a SIGUSR1 multiplexed through
+            procsignal: one <code>SendProcSignal(pid, PROCSIG_NOTIFY_INTERRUPT, procno)</code> per target, built into a list under
+            <code>NotifyQueueLock</code> and sent after releasing it. A failed send, because the target already exited, is logged
+            at DEBUG3 and nothing more, since this runs inside <code>CommitTransaction</code> and must not fail
+            (<code>async.c:2370-2392</code>) <span class="src">from the code</span>. The question is whom to signal. PostgreSQL 19.0
+            answers it very differently from 18.7.
+          </p>
+
+          <h3>18.7: everyone in the database</h3>
+          <p>
+            In 18.7 the sender knows only which backends are listening, not to what. It walks every registered listener and
+            applies one rule. <code>18.7 async.c:1607-1625</code>:
+          </p>
+<pre><code>		if (QUEUE_BACKEND_DBOID(i) == MyDatabaseId)
+		{
+			/*
+			 * Always signal listeners in our own database, unless they're
+			 * already caught up (unlikely, but possible).
+			 */
+			if (QUEUE_POS_EQUAL(pos, QUEUE_HEAD))
+				continue;
+		}
+		else
+		{
+			/*
+			 * Listeners in other databases should be signaled only if they
+			 * are far behind.
+			 */
+			if (asyncQueuePageDiff(QUEUE_POS_PAGE(QUEUE_HEAD),
+								   QUEUE_POS_PAGE(pos)) &lt; QUEUE_CLEANUP_DELAY)
+				continue;
+		}</code></pre>
+          <p>
+            Every listener in the sender's database that is not at the head gets a signal, whatever channel it listens on. 18.7
+            also keeps no "already signalled" flag: its per-listener state is only PID, database, next-listener link and read
+            position, so each NOTIFY commit re-signals every listener that is behind, including one that has not run since the last
+            signal (<code>18.7 async.c:243-249</code>). It allocates the two <code>MaxBackends</code>-sized target arrays on every
+            call, under an XXX comment noting that this could fail after commit (<code>:1591-1596</code>). And a woken listener
+            checks each entry against its channels with a linear <code>strcmp</code> over a List (<code>:1205-1223</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>19.0: a channel table, and direct advance</h3>
+          <p>
+            Commit <code>282b1cde9d</code> (2026-01-15, Joel Jacobson, reviewed and committed by Tom Lane; first tag
+            <code>REL_19_0</code>) added a shared hash table in dynamic shared memory, keyed by database OID and channel name, whose
+            entries hold an array of listener <code>ProcNumber</code>s (<code>async.c:395-413</code>). The array starts with room
+            for 4 and doubles when full (<code>:393</code>, <code>:1586-1600</code>). A LISTEN is entered into it before commit
+            with a <code>removeOnAbort</code> flag, cleared after commit and undone on abort (<code>:1508-1513</code>). Each backend
+            also keeps a local hash, so a reader's per-entry check, <code>IsListeningOn</code>, is one lookup however many channels
+            it holds (<code>:1880-1892</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <code>SignalBackends</code> now runs two loops. The first looks up each distinct channel the transaction notified and
+            marks its listeners wakeup-pending, unless they already are or already sit at the head. <code>async.c:2300-2301</code>:
+          </p>
+<pre><code>			if (QUEUE_BACKEND_WAKEUP_PENDING(i))
+				continue;		/* already signaled, no need to repeat */</code></pre>
+          <p>
+            So a burst of NOTIFYs sends at most one signal per listener until it reads. Listeners whose LISTEN is still staged are
+            signalled too, on purpose: otherwise the next loop could skip a new listener past messages it should see
+            (<code>:2286-2292</code>). The second loop walks every other registered listener, in every database, skipping any that
+            is pending or mid-read (<code>isAdvancing</code>). <code>async.c:2349-2365</code>:
+          </p>
+<pre><code>		if (!QUEUE_POS_PRECEDES(pos, queueHeadBeforeWrite) &amp;&amp;
+			QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite))
+		{
+			/* We can directly advance its pointer past what we wrote */
+			QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
+		}
+		else if (asyncQueuePageDiff(QUEUE_POS_PAGE(QUEUE_HEAD),
+									QUEUE_POS_PAGE(pos)) &gt;= QUEUE_CLEANUP_DELAY)
+		{
+			/* It's idle and far behind, so wake it up */
+			Assert(pid != InvalidPid);
+
+			QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+			signalPids[count] = pid;
+			signalProcnos[count] = i;
+			count++;
+		}</code></pre>
+          <p>
+            An idle listener on another channel sits exactly at <code>queueHeadBeforeWrite</code> when the sender starts, which
+            passes the first test. The sender moves its cursor past what it just wrote, under the lock, and never signals it. This
+            is what the global lock of §03 buys a second time: only one writer at a time, so the written range is exact. The sender
+            still walks every listener on every commit; 19 removes wake-ups, not the scan (<code>:2266</code>, <code>:2327</code>)
+            <span class="src">from the code</span>. Figure {{fig-p2-f3}} draws both rules on the same listeners.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-f3">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One NOTIFY on channel hot, the same listeners, two versions</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 400" role="img" aria-label="Left, PostgreSQL 18.7: the publisher signals the hot listener and every idle listener in the same database; a listener in another database close to the head is not signalled. Right, PostgreSQL 19.0: the publisher signals only the hot listener and moves the cursors of the idle listeners and of the other-database listener without a signal. Measured with 1,000 idle bystanders: about 54 ms of server CPU per NOTIFY on 18.7 against about 68 microseconds on 19.0.">
+                <defs>
+                  <marker id="fig-p2-f3-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-f3-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">POSTGRESQL 18.7</text>
+                <text x="520" y="24" class="svg-lane">POSTGRESQL 19.0</text>
+                <line x1="500" y1="10" x2="500" y2="330" stroke="#deded9" stroke-width="1"/>
+                <rect x="20" y="130" width="140" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="30" y="150" class="svg-step">publisher</text>
+                <text x="30" y="167" class="svg-sub">NOTIFY hot</text>
+                <rect x="300" y="44" width="180" height="36" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="310" y="67" class="svg-step">LISTEN hot</text>
+                <rect x="300" y="94" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="310" y="117" class="svg-sub">LISTEN idle_1</text>
+                <rect x="300" y="144" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="310" y="167" class="svg-sub">LISTEN idle_2</text>
+                <rect x="300" y="194" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="310" y="217" class="svg-sub">… idle_1000</text>
+                <rect x="300" y="244" width="180" height="36" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="310" y="267" class="svg-sub">other database</text>
+                <line x1="160" y1="146" x2="296" y2="62" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <line x1="160" y1="150" x2="296" y2="112" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <line x1="160" y1="156" x2="296" y2="162" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <line x1="160" y1="162" x2="296" y2="210" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <text x="186" y="252" class="svg-sub">no signal:</text>
+                <text x="186" y="267" class="svg-sub">&lt; 4 pages behind</text>
+                <rect x="520" y="130" width="140" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="530" y="150" class="svg-step">publisher</text>
+                <text x="530" y="167" class="svg-sub">NOTIFY hot</text>
+                <rect x="800" y="44" width="180" height="36" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="810" y="67" class="svg-step">LISTEN hot</text>
+                <rect x="800" y="94" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="810" y="117" class="svg-sub">LISTEN idle_1</text>
+                <rect x="800" y="144" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="810" y="167" class="svg-sub">LISTEN idle_2</text>
+                <rect x="800" y="194" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="810" y="217" class="svg-sub">… idle_1000</text>
+                <rect x="800" y="244" width="180" height="36" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="810" y="267" class="svg-sub">other database</text>
+                <line x1="660" y1="146" x2="796" y2="62" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <line x1="660" y1="154" x2="796" y2="112" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f3-st)"/>
+                <line x1="660" y1="158" x2="796" y2="162" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f3-st)"/>
+                <line x1="660" y1="162" x2="796" y2="210" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f3-st)"/>
+                <line x1="660" y1="166" x2="796" y2="258" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f3-st)"/>
+                <text x="566" y="262" class="svg-sub" fill="#765b98">cursor moved</text>
+                <text x="566" y="278" class="svg-sub" fill="#765b98">by the sender</text>
+                <text x="20" y="318" class="svg-step">≈ 54 ms server CPU per NOTIFY · 36/s</text>
+                <text x="20" y="336" class="svg-sub">~1,021 bystander context switches per NOTIFY</text>
+                <text x="520" y="318" class="svg-step">≈ 68 µs server CPU per NOTIFY · ~12,000/s</text>
+                <text x="520" y="336" class="svg-sub">0 bystander context switches</text>
+                <text x="20" y="378" class="svg-note">Thick black: a SIGUSR1. Dashed purple: a cursor write, no wake-up. Numbers: 1 hot listener + 1,000 idle bystanders, loopback, relative.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              18.7 wakes every listener in the sender's database to tell most of them nothing. 19.0 wakes only the interested one and
+              walks the rest forward itself. Rules from the code; costs measured on this box with schedstat, relative only.
+            </p>
+          </figure>
+
+          <h3>Measured: bystanders</h3>
+          <p>
+            The harness: one listener on <code>hot</code>, N listeners each on its own channel <code>idle_i</code>, one publisher
+            sending <code>NOTIFY hot</code> and waiting for each reply. CPU per process comes from <code>/proc/&lt;pid&gt;/schedstat</code>,
+            three reps, both versions built with the same flags and <code>max_connections=1100</code>, so every NOTIFY is a
+            WAL-flushed commit (<code>r2lab.py wake 18|19</code>). One line per version at N = 1000 <span class="recon">measured here</span>:
+          </p>
+<pre><code>wake pg18 N_idle=1000 rep=0 notifies=  108 wall=3.01s rate=     36/s | per NOTIFY us: server= 52904.3 publisher= 8733.3 hot=  88.9 idle_sum= 44046.9 other=  35.3 | idle ctxsw/NOTIFY=1021.40 (vol  996.93)
+wake pg19 N_idle=1000 rep=0 notifies=20000 wall=1.62s rate=  12377/s | per NOTIFY us: server=    65.7 publisher=   45.8 hot=  19.6 idle_sum=     0.0 other=   0.2 | idle ctxsw/NOTIFY=   0.00 (vol    0.00)</code></pre>
+          <p>
+            On 19.0 the idle listeners used zero CPU and made zero context switches across 20,000 NOTIFYs at every N up to 1,000:
+            server CPU per NOTIFY stayed 60–77 µs. On 18.7 every NOTIFY woke every idle listener once, and server CPU per NOTIFY grew
+            442 µs, then 4.7–4.9 ms, then 52.9–54.2 ms for N = 10, 100, 1000; the rate fell to 3,600–3,800, 347–380 and 35–36 per
+            second. At 1,000 bystanders that is about 800 times the server CPU and about 340 times the rate. The commit message
+            promised "integer multiples" when many listen and few are interested; for this shape that understates it. At N = 10 the
+            gap is about 7 times in CPU. Each 18.7 bystander wake-up cost 27–45 µs, and the publisher about 9 µs per signal, so
+            the total is linear in N. The 19.0 sender's walk over 1,000 uninterested listeners was within run-to-run noise. All
+            loopback on 2 vCPU, relative only <span class="recon">measured here</span>. The register has it as
+            <a href="../no-broker/#D91">D91</a>, class E.
+          </p>
+
+          <figure class="figure" id="fig-p2-f8">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Server CPU per NOTIFY, 18.7 vs 19.0, by number of idle bystanders (log scale)</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 480" role="img" aria-label="Log-scale bars of server CPU per NOTIFY. With 10, 100 and 1,000 idle bystanders, 18.7 used 442 microseconds, 4,855 microseconds and 52,904 microseconds; 19.0 used 60, 67 and 66 microseconds. Most of 18.7's cost is in the idle bystanders. A second panel with every listener interested at N equals 1,000 shows 76 to 81 microseconds per delivery on 18.7 and 72 to 74 on 19.0.">
+                <text x="20" y="22" class="svg-lane">1 HOT LISTENER + N IDLE BYSTANDERS · µs PER NOTIFY</text>
+                <line x1="290" y1="40" x2="290" y2="330" stroke="#b8b8b1" stroke-width="1"/>
+                <line x1="440" y1="40" x2="440" y2="330" stroke="#deded9" stroke-width="1"/>
+                <line x1="590" y1="40" x2="590" y2="330" stroke="#deded9" stroke-width="1"/>
+                <line x1="740" y1="40" x2="740" y2="330" stroke="#deded9" stroke-width="1"/>
+                <line x1="890" y1="40" x2="890" y2="330" stroke="#deded9" stroke-width="1"/>
+                <text x="290" y="44" class="svg-sub" text-anchor="middle">10</text>
+                <text x="440" y="44" class="svg-sub" text-anchor="middle">100</text>
+                <text x="590" y="44" class="svg-sub" text-anchor="middle">1,000</text>
+                <text x="740" y="44" class="svg-sub" text-anchor="middle">10,000</text>
+                <text x="890" y="44" class="svg-sub" text-anchor="middle">100,000</text>
+                <text x="20" y="69" class="svg-step">N = 10 · 18.7</text>
+                <text x="20" y="85" class="svg-sub">pub 133 · hot 33 · idle 277</text>
+                <rect x="290" y="56" width="247" height="18" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="543" y="70" class="svg-num">442</text>
+                <text x="20" y="109" class="svg-step">N = 10 · 19.0</text>
+                <text x="20" y="125" class="svg-sub">pub 42 · hot 18 · idle 0</text>
+                <rect x="290" y="96" width="117" height="18" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="413" y="110" class="svg-num">60</text>
+                <text x="20" y="165" class="svg-step">N = 100 · 18.7</text>
+                <text x="20" y="181" class="svg-sub">pub 913 · hot 58 · idle 3,880</text>
+                <rect x="290" y="152" width="403" height="18" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="699" y="166" class="svg-num">4,855</text>
+                <text x="20" y="205" class="svg-step">N = 100 · 19.0</text>
+                <text x="20" y="221" class="svg-sub">pub 46 · hot 21 · idle 0</text>
+                <rect x="290" y="192" width="124" height="18" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="420" y="206" class="svg-num">67</text>
+                <text x="20" y="261" class="svg-step">N = 1,000 · 18.7</text>
+                <text x="20" y="277" class="svg-sub">pub 8,733 · hot 89 · idle 44,047</text>
+                <rect x="290" y="248" width="559" height="18" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="855" y="262" class="svg-num">52,904</text>
+                <text x="20" y="301" class="svg-step">N = 1,000 · 19.0</text>
+                <text x="20" y="317" class="svg-sub">pub 46 · hot 20 · idle 0</text>
+                <rect x="290" y="288" width="123" height="18" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="419" y="302" class="svg-num">66</text>
+                <text x="20" y="366" class="svg-lane">EVERY LISTENER INTERESTED · N = 1,000 · µs PER DELIVERY</text>
+                <line x1="290" y1="376" x2="290" y2="440" stroke="#b8b8b1" stroke-width="1"/>
+                <text x="20" y="395" class="svg-step">18.7 · 3 reps</text>
+                <rect x="290" y="382" width="132" height="18" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="428" y="396" class="svg-num">76–81</text>
+                <text x="20" y="429" class="svg-step">19.0 · 3 reps</text>
+                <rect x="290" y="416" width="129" height="18" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="425" y="430" class="svg-num">72–74</text>
+                <text x="20" y="468" class="svg-note">Same log axis in both panels. Top: rep 0 of 3 (reps agree within ~15%). schedstat CPU, loopback, 2 vCPU: relative only.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Bystanders cost 18.7 almost all of its CPU and cost 19.0 nothing. When every listener wants every message there is
+              nothing to skip, and the two versions land within about 5 to 10 percent of each other. N = 0 was not run.
+            </p>
+          </figure>
+
+          <h3>Measured: when everyone listens</h3>
+          <p>
+            The commit message says there is "no improvement for the simplest case where every listener reads every message", and
+            the lab agrees: with N = 1000 interested listeners, 18.7 and 19.0 cost 76–81 and 72–74 µs per delivery. That case has
+            its own shape. In the collection's cross-system harness the Postgres cost per delivery fell from N = 1 to N = 100 and
+            then rose sharply at 1000, unlike Redis and NATS. Round 2 took it apart with schedstat. The cost per delivery is
+            wake-ups per delivery times CPU per wake-up, plus about 9–12 µs of publisher CPU per signal. At N = 100 the harness
+            pipelined 200 NOTIFYs ahead and listeners woke only 0.14–0.18 times per delivery, reading several entries per wake-up.
+            At N = 1000 they woke 0.94–0.96 times. CPU per wake-up rose only from 56–57 to 66–69 µs <span class="recon">measured here</span>.
+          </p>
+          <p>
+            So the jump is lost batching, not dearer wake-ups. Forcing the same depth of 20 at N = 100 put cost per delivery at
+            39–42 µs, and no depth restored batching at 1,000: with 200 queued, listeners still woke 0.96–0.98 times per delivery.
+            On two vCPUs with 1,000 runnable listeners the publisher's next commit seems to come only after they drain the
+            previous one, which is inference; there is no scheduler trace (<a href="../no-broker/#D95">D95</a>). What remains, about
+            1.2 to 1.3 times dearer per wake-up at 1,000, is not isolated, and the cross-system harness's 25.8 ms p99 at 1,000
+            listeners is unexplained. One method note travels with these numbers: <code>/proc/&lt;pid&gt;/stat</code> tick sums
+            misattributed CPU when 1,000 processes each ran tens of microseconds, giving 0.95 to 6.6 s for runs that used about
+            5.7 s (<a href="../no-broker/#D96">D96</a>).
+          </p>
+          <p>
+            Two follow-up fixes to the new design shipped before <code>REL_19_0</code>: <code>0f24332aeb</code> made staged LISTENs
+            wakeup targets, and <code>1db74dc0ec</code> cleared a stuck <code>isAdvancing</code> flag on abort, which otherwise froze
+            the queue tail. With a November 2025 fix for CLOG truncation under unread notifications, back-patched to 14, the register files these as <a href="../no-broker/#D35">D35</a>, class E: fixed before the pin, relevant to readers on older minors. And the
+            documentation still says a listener in a long transaction blocks cleanup; in 19 an uninterested one is advanced past
+            and does not (<a href="../no-broker/#D25">D25</a>, §06).
+          </p>

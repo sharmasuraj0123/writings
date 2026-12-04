@@ -1,0 +1,139 @@
+          <h2 id="p5-costs"><span class="secnum">{{S}}</span>Fewer copies, longer paths</h2>
+          <p>
+            The forward decision is <code>rpcs</code> in <code>gossipsub.go:1352-1406</code>. It first puts the message in the
+            cache, then builds a target set. With flood publishing on and the message published by this node, the set is
+            every topic peer that is direct or scores at or above the publish threshold. Otherwise it is direct peers in
+            the topic, floodsub peers above the threshold, and the mesh, or the fanout set if we have not joined. Mesh and
+            fanout peers that sent IDONTWANT for this ID are skipped, and the message never goes back to the peer it came
+            from or to its author <span class="src">from the code</span>.
+          </p>
+          <p>
+            One <code>RPC</code> value is built per forward and handed to every chosen peer's queue. Each peer's writer
+            goroutine then encodes it on its own. <code>go-libp2p-pubsub/comm.go:220-229</code>:
+          </p>
+<pre><code>	writeRpc := func(rpc *RPC) error {
+		size := uint64(proto.Size(&amp;rpc.RPC))
+
+		buf := pool.Get(varint.UvarintSize(size) + int(size))
+		defer pool.Put(buf)
+
+		n := binary.PutUvarint(buf, size)
+		out, err := proto.MarshalOptions{}.MarshalAppend(buf[:n], &amp;rpc.RPC)
+		if err != nil {
+			return err
+		}</code></pre>
+          <p>
+            So the protobuf encoding and framing are done once per recipient, not once per publish
+            (<a href="#D81">D81</a>, class D). With D around 6 to 8 that is 6 to 8 encodings of the same bytes per hop, on
+            every hop. Redis also copies per subscriber, but the bytes are formatted once
+            (<a href="../one-publish/#p1-redis-publish">Part 1</a>).
+          </p>
+
+          <h3>What goes on the wire</h3>
+          <p>
+            The whole protocol is one proto2 <code>RPC</code>: subscriptions, published messages and control. A
+            <code>Message</code> has six optional fields, <code>from</code>, <code>data</code>, <code>seqno</code>, <code>topic</code>,
+            <code>signature</code> and <code>key</code>, and nothing else: no timestamp, no TTL, no hop count, no priority
+            <span class="src">from the code</span>. A real node talking to a hand-rolled peer sent three frames. The first
+            is the hello, 15 bytes including the varint length prefix:
+          </p>
+<pre><code>0000  0e 0a 0c 08 01 12 04 64 65 6d 6f 18 00 20 00
+decoded: subscriptions: {
+  subscribe: true
+  topicid: "demo"
+  requestsPartial: false
+  supportsSendingPartial: false
+}</code></pre>
+          <p>
+            The last four bytes, <code>18 00 20 00</code>, are two explicit <code>false</code> flags for the v1.3
+            partial-messages extension. Go sends them in every SubOpts, even to v1.0 and v1.1 peers
+            (<a href="#D83">D83</a>, class D). The hand-rolled peer's own hello for the same topic was 11 bytes. The second
+            frame was a heartbeat GRAFT, 11 bytes. The third carried a 15-byte payload, <code>hello gossipsub</code>, as a
+            144-byte frame: a <code>8e 01</code> varint for a 142-byte RPC, a 38-byte <code>from</code>, an 8-byte seqno, the
+            topic and a 64-byte signature. There was no <code>key</code> field: the Ed25519 public key is inlined in the
+            peer ID (identity multihash prefix <code>00 24</code>), so receivers recover it from <code>from</code>
+            <span class="recon">measured here</span>. A 15-byte message carries over 100 bytes of author, sequence number and signature.
+            Control messages are lighter but not free. Message IDs in IHAVE, IWANT and IDONTWANT are declared
+            <code>string</code> in the Go proto, with a comment telling other implementations to use <code>bytes</code>
+            because Go emits invalid UTF-8 there. A default ID is the 38-byte author plus the 8-byte seqno, so each
+            IDONTWANT for one message is a control RPC carrying a 46-byte ID, sent to every mesh peer
+            <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Copies against hops</h3>
+          <p>
+            The routers were compared on loopback with 40 and 50 hosts in one process, 30 messages each, one seed per size.
+            At 40 hosts with about 11 connections each, both delivered 1,170 of 1,170. Floodsub sent 10.1 payload copies
+            per delivery, gossipsub 7.1, with a median mesh size of 8. At 50 hosts with about 27 connections each, floodsub
+            rose to 26.5 copies per delivery while gossipsub stayed at 7.0 (Figure {{p5-f1}}). Gossipsub's median latency
+            was about half of floodsub's there, 4.25 ms against 9.07 ms <span class="recon">measured here</span>. On a
+            CPU-bound box, fewer copies plausibly means less queueing <span class="recon">reconstruction</span>. That is relative behaviour on 2 vCPUs, not a latency claim.
+          </p>
+          <p>
+            The price is path length. Figure {{p5-f2}} counts, for each delivery in the dense run, how many hops the first
+            copy to arrive had travelled.
+          </p>
+
+          <figure class="figure" id="p5-f2">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Hop depth of the first copy to arrive, floodsub vs gossipsub, 1,470 deliveries each</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 940 360" role="img" aria-label="Grouped bars. One hop: floodsub 50 percent (739), gossipsub 16 percent (230). Two hops: floodsub 46 percent (669), gossipsub 52 percent (757). Three hops: floodsub 4 percent (62), gossipsub 30 percent (444). Four hops: floodsub 0, gossipsub 3 percent (39).">
+                <text x="90" y="24" class="svg-lane">50 HOSTS · ~27 LINKS EACH · 256 B · LOOPBACK, ONE SEED</text>
+                <rect x="560" y="40" width="14" height="14" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="580" y="52" class="svg-sub">floodsub</text>
+                <rect x="680" y="40" width="14" height="14" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="700" y="52" class="svg-sub">gossipsub</text>
+                <line x1="90" y1="280" x2="900" y2="280" stroke="#deded9"/>
+                <text x="80" y="284" class="svg-sub" text-anchor="end">0%</text>
+                <line x1="90" y1="200" x2="900" y2="200" stroke="#deded9"/>
+                <text x="80" y="204" class="svg-sub" text-anchor="end">20%</text>
+                <line x1="90" y1="120" x2="900" y2="120" stroke="#deded9"/>
+                <text x="80" y="124" class="svg-sub" text-anchor="end">40%</text>
+                <line x1="90" y1="40" x2="900" y2="40" stroke="#deded9"/>
+                <text x="80" y="44" class="svg-sub" text-anchor="end">60%</text>
+                <rect x="140" y="78.9" width="56" height="201.1" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="168" y="71" class="svg-sub" text-anchor="middle">50%</text>
+                <text x="168" y="298" class="svg-sub" text-anchor="middle">739</text>
+                <rect x="206" y="217.4" width="56" height="62.6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="234" y="209" class="svg-sub" text-anchor="middle">16%</text>
+                <text x="234" y="298" class="svg-sub" text-anchor="middle">230</text>
+                <text x="201" y="322" class="svg-step" text-anchor="middle">1 hop</text>
+                <rect x="330" y="98.0" width="56" height="182.0" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="358" y="90" class="svg-sub" text-anchor="middle">46%</text>
+                <text x="358" y="298" class="svg-sub" text-anchor="middle">669</text>
+                <rect x="396" y="74.0" width="56" height="206.0" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="424" y="66" class="svg-sub" text-anchor="middle">51%</text>
+                <text x="424" y="298" class="svg-sub" text-anchor="middle">757</text>
+                <text x="391" y="322" class="svg-step" text-anchor="middle">2 hops</text>
+                <rect x="520" y="263.1" width="56" height="16.9" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="548" y="255" class="svg-sub" text-anchor="middle">4%</text>
+                <text x="548" y="298" class="svg-sub" text-anchor="middle">62</text>
+                <rect x="586" y="159.2" width="56" height="120.8" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="614" y="151" class="svg-sub" text-anchor="middle">30%</text>
+                <text x="614" y="298" class="svg-sub" text-anchor="middle">444</text>
+                <text x="581" y="322" class="svg-step" text-anchor="middle">3 hops</text>
+                <rect x="710" y="280.0" width="56" height="0.0" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="738" y="272" class="svg-sub" text-anchor="middle">0%</text>
+                <text x="738" y="298" class="svg-sub" text-anchor="middle">0</text>
+                <rect x="776" y="269.4" width="56" height="10.6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="804" y="261" class="svg-sub" text-anchor="middle">3%</text>
+                <text x="804" y="298" class="svg-sub" text-anchor="middle">39</text>
+                <text x="771" y="322" class="svg-step" text-anchor="middle">4 hops</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Floodsub reaches half of all receivers directly, because the publisher sends to every neighbour. Gossipsub
+              reaches 16% in one hop and pushes a third of receivers to three hops or more. Both delivered everything.
+              Counts from <code>lab/results/gossipsub/sims.txt</code>; relative only.
+            </p>
+          </figure>
+
+          <p>
+            The two numbers are one trade. Gossipsub bounds the copies each node sends by the mesh degree, so the total
+            no longer grows with how many links the network has; the cost is that a message now walks a sparse random graph
+            instead of every edge, and the tree is deeper <span class="recon">reconstruction</span>. Flood publishing, off by
+            default in Go, would put the first hop back for messages a node publishes itself (§06).
+          </p>

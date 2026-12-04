@@ -1,0 +1,109 @@
+          <h2 id="p5-no-backpressure"><span class="secnum">{{S}}</span>Nothing pushes back</h2>
+          <p>
+            Redis cuts a slow subscriber, NATS core first slows the publisher, Postgres fails the publisher's commit
+            (<a href="../one-publish/#p1-slow">Part 1</a>, <a href="../inside-the-transaction/#p2-full-queue">Part 2</a>). Gossipsub
+            does none of these. Every queue on the path is a fixed size, every push into it is non-blocking, and a full
+            queue means the item is dropped for that one recipient. The network keeps forwarding.
+          </p>
+          <p>
+            Local delivery is the last step of Figure {{p5-f5}}. <code>go-libp2p-pubsub/pubsub.go:1427-1443</code>:
+          </p>
+<pre><code>func (p *PubSub) notifySubs(msg *Message) {
+	p.tracer.DeliverMessage(msg)
+
+	topic := msg.GetTopic()
+	subs := p.mySubs[topic]
+	for f := range subs {
+		if f.filter != nil &amp;&amp; !f.filter(msg) {
+			continue
+		}
+		select {
+		case f.ch &lt;- msg:
+		default:
+			p.tracer.UndeliverableMessage(msg)
+			p.logger.Info("Can't deliver message to subscription for topic; subscriber too slow", "topic", topic)
+		}
+	}
+}</code></pre>
+          <p>
+            The channel has 32 slots by default (<code>topic.go:172</code>). A subscription 32 messages behind loses the
+            next one with an Info log line and a tracer event, nothing more (<a href="#D80">D80</a>, class D). The application
+            reading <code>Subscription.Next</code> is not told that it missed anything <span class="src">from the code</span>.
+          </p>
+          <p>
+            Remote peers get the same treatment. Each has a 32-RPC outbound queue. <code>go-libp2p-pubsub/gossipsub.go:1595-1617</code>:
+          </p>
+<pre><code>func (gs *GossipSubRouter) doDropRPC(rpc *RPC, p peer.ID, reason string) {
+	gs.logger.Debug("dropping message to peer", "peer", p, "reason", reason)
+	gs.tracer.DropRPC(rpc, p)
+	// push control messages that need to be retried
+	ctl := rpc.GetControl()
+	if ctl != nil {
+		gs.pushControl(p, ctl)
+	}
+}
+
+func (gs *GossipSubRouter) doSendRPC(rpc *RPC, p peer.ID, q *rpcQueue, urgent bool) {
+	var err error
+	if urgent {
+		err = q.UrgentPush(rpc, false)
+	} else {
+		err = q.Push(rpc, false)
+	}
+	if err != nil {
+		gs.doDropRPC(rpc, p, "queue full")
+		return
+	}
+	gs.tracer.SendRPC(rpc, p)
+}</code></pre>
+          <p>
+            <code>pushControl</code> keeps only GRAFT and PRUNE for a retry. IHAVE, IWANT and IDONTWANT are never retried,
+            and the message itself is simply not sent to that peer. Before that, the 32-slot validation queue drops with
+            <code>RejectValidationQueueFull</code>, and asynchronous validators are bounded by a global throttle of 8,192 and
+            a per-topic throttle of 1,024 <span class="src">from the code</span>.
+          </p>
+
+          <h3>One stalled peer, one stalled reader</h3>
+          <p>
+            The lab grafted a hand-rolled peer that never read its stream, published 1,000 messages of 64 KiB, and left one
+            local subscription unread. From <code>lab/results/gossipsub/slow.txt</code>:
+          </p>
+<pre><code>published 1000 x 65536 B in 1.567s (publisher never blocked on the stalled peer)
+payload RPCs enqueued to B (SendRPC)=36  RPCs dropped for B (DropRPC, queue full)=964
+local subscription never read: undeliverable (UndeliverableMessage)=968 of 1000</code></pre>
+          <p>
+            The publisher was unaffected. The stalled peer got 36 RPCs into its queue and lost 964. The subscription kept
+            its 32 buffered messages and lost 968 <span class="recon">measured here</span> (single run, loopback). The only liveness signal on the
+            outbound stream is the 30 s write deadline per RPC and a goroutine blocked in a one-byte <code>Read</code> that
+            the remote never writes to; any return resets the stream. Only queue overflow was observed here; whether
+            anything faster exists was not tested.
+          </p>
+
+          <h3>Scoring is opt-in</h3>
+          <p>
+            Peer scoring is the defence the design relies on: a weighted sum of time in mesh, first deliveries, mesh
+            delivery deficit, invalid messages, an application score, IP colocation and behaviour penalties. But without
+            <code>WithPeerScore</code> the score object is nil, <code>Score</code> returns 0 for everyone and every threshold
+            stays 0. The "negative score" checks never fire and the graylist never applies <span class="src">from the code</span>.
+            Every lab run here had scoring off. The peer gater, a circuit breaker for validation overload, acts only when
+            throttled over validated messages reached 0.33 in the last minute.
+            With scoring on, a validator Reject raises the invalid-message counter for the forwarder and for every peer
+            that had already delivered the same message; Ignore and throttled validation are free. Duplicates from mesh
+            peers still earn delivery credit if they arrive before validation finishes or shortly after, so near-simultaneous
+            forwarders are not punished as under-deliverers. <code>AcceptFrom</code> lets direct peers through
+            unconditionally and drops every RPC from a peer below the graylist threshold. All of this protects the mesh
+            from bad peers. None of it slows a good publisher down for a slow reader.
+          </p>
+          <p>
+            In the terms of this collection, the slow subscriber or the slow peer pays, silently, with an Info or Debug
+            log line on the node that dropped. The publisher never learns. That puts gossipsub beside Redis on who pays,
+            with one difference: Redis disconnects the subscriber and frees its 32 MiB buffer; gossipsub keeps the
+            subscriber connected, keeps its 32 slots full, and keeps dropping.
+          </p>
+          <p>
+            What a node does promise is narrow. A message reaches each local subscription at most once per 120 to 180 s
+            seen window, if its channel has room; it is forwarded to each mesh peer once, if that peer's queue has room.
+            There is no ack, no retry of payloads, and no ordering: a later message can overtake an earlier one on a
+            shorter path <span class="recon">reconstruction</span>. A message a validator rejected stays "seen" for the window, so a corrected resend under the
+            same ID is dropped as a duplicate (<a href="#D78">D78</a>, class D).
+          </p>

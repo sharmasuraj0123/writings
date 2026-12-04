@@ -1,0 +1,61 @@
+          <h2 id="p3-direct-get"><span class="secnum">{{S}}</span>Reading from followers</h2>
+          <p>
+            Consumers are not the only way to read a stream. A client can fetch one message by sequence or by last-per-subject,
+            and with <code>allow_direct</code> any replica may answer. Every replica serves <code>$JS.API.DIRECT.GET.&lt;stream&gt;</code>
+            through a queue subscription in a shared <code>_sys_</code> group; the leader subscribes when the stream starts, and
+            followers are added by <code>monitorStream</code> (<code>stream.go:5365-5370</code>, <code>:5350-5356</code>)
+            <span class="src">from the code</span>. The rule for adding a follower is in <code>jetstream_cluster.go:4892-4901</code>:
+          </p>
+<pre><code>			if !current {
+				const syncThreshold = 90.0
+				// We are not current, but current means exactly caught up. Under heavy publish
+				// loads we may never reach this, so check if we are within 90% caught up.
+				_, c, a := mset.node.Progress()
+				if c == 0 {
+					mset.mu.Unlock()
+					continue
+				}
+				if p := float64(a) / float64(c) * 100.0; p &lt; syncThreshold {</code></pre>
+          <p>
+            A follower joins once it has applied 90% of the commit index. Nothing removes it when it later falls behind:
+            <code>unsubscribeToDirect</code> is called only when <code>allow_direct</code> is turned off or the stream stops
+            (<code>stream.go:2914-2920</code>, <code>:5489-5492</code>). Which replica answers is a weighted random pick over local
+            and routed queue subscribers, so a reader connected to the leader is not promised the leader's answer
+            (<code>client.go:5804-5815</code>) <span class="src">from the code</span>. 90% is a ratio of indexes, so on a long-lived
+            stream the absolute gap it allows can be large; whether snapshots reset that base was not traced.
+          </p>
+
+          <h3>Measured: rare when healthy, stale when paused</h3>
+          <p>
+            Round 2 measured three regimes on an R3 stream (<code>e3_follower_lag.py</code>, <code>e3b_stopped_follower.py</code>)
+            <span class="recon">measured here</span>. Healthy: sequential publishes, each followed at once by a direct get of the
+            just-acked sequence, returned 404 "Message Not Found" 3 times in 2,000 with the reader on a follower and 4 in 2,000 with
+            it on the leader. Followers usually apply within a millisecond, because the RAFT leader sends a heartbeat right after a
+            commit when nothing else is queued (<code>raft.go:5527-5532</code>); in 50 of 50 trials both followers already held the
+            acked sequence on the first <code>/jsz</code> poll. Flooded: 100,000 publishes with up to 500 in flight; followers trailed
+            by a median of 0 messages and up to 1,000–1,943 at the tail.
+          </p>
+          <p>
+            Paused: a SIGSTOPped follower stays in the queue group, because its route stays open. 6 of 29 last-by-subject reads
+            timed out at 0.5 s during a 3 s stop, while publishes kept being acked by the other two. Then a follower was left
+            30,000 messages behind and resumed. A direct get from a connection on that follower returned value 100 when the newest
+            was 30,100, then 5,310, then 12,179, as it caught up. Stale replies lasted 42 ms, 5 of 6,801 reads; it was current at
+            64 ms. All of it on loopback, relative only. The lag was observed with <code>/jsz?streams=true</code>, which reports each
+            server's own replica state (<code>monitor.go:3205-3209</code>): the one place to watch follower apply progress without
+            going through the queue-group lottery.
+          </p>
+          <p>
+            None of this contradicts the design. ADR-31 says direct get "does not assure read-after-write coherency as responders
+            may be non-leader stream servers" <span class="src">from the docs</span>. The nats.docs streams page says only that each
+            replica "will respond to <em>direct get</em> requests", and is silent on staleness (<a href="../no-broker/#D88">D88</a>). An ack bounds nothing about
+            follower state. For read-after-write, use the leader-answered <code>STREAM.MSG.GET</code> path.
+          </p>
+          <p>
+            Against Part 1's <a href="../one-publish/#p1-six-questions">six questions</a>: a stream captures NATS subjects as one more
+            internal subscriber, and consumers filter and read by sequence; publish is at-least-once with acks and effectively-once
+            inside the <code>Nats-Msg-Id</code> window, consume at-least-once up to <code>max_deliver</code> unless the policy is
+            AckNone; order is total per stream, with redeliveries jumping ahead; a slow consumer is absorbed by the log, and
+            <code>max_ack_pending</code> (1,000) stops new deliveries; fan-out is one stored copy per replica and one store read per
+            consumer; distribution is a RAFT group per stream. <a href="../leases-and-acks/">Part 4</a> takes the same promises to a
+            managed service, Google Cloud Pub/Sub, where every delivery is a lease.
+          </p>

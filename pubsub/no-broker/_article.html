@@ -1,0 +1,1470 @@
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              <span class="src">from the code</span> marks a fact read from the pinned source, cited as
+              <code>repo/path:lines</code>: go-libp2p-pubsub v0.19.0 (<code>go-libp2p-pubsub@c2780c04</code>, the same commit as
+              upstream master when checked on 4 December 2026). Paths are relative to the checkout, so
+              <code>go-libp2p-pubsub/gossipsub.go</code>; the specs are libp2p/specs at master.
+              <span class="recon">measured here</span> marks output from 40 to 50 gossipsub hosts in one process on loopback, on a
+              shared machine with 2 vCPUs: relative behaviour, never capacity, one seed per size. IDONTWANT numbers under link
+              latency come from go-libp2p's simulated network in virtual time; they are a simulation, and the 0 ms cell is an
+              artefact of it. Numbers from different harnesses are never set side by side as a speed comparison.
+              <span class="recon">reconstruction</span> marks a mechanism worked out from the sources rather than read in one place.
+              Register ids such as D82 point at the findings register at the end of this part; nothing was reported upstream.
+            </p>
+            <p>
+              This is Part 5 of 5 of <a href="../">Pub/sub, taken apart</a>. <a href="../one-publish/">Part 1</a> follows one publish
+              through Redis and NATS core; <a href="../inside-the-transaction/">Part 2</a> puts pub/sub inside a database with Postgres
+              LISTEN/NOTIFY; <a href="../keeping-the-messages/">Part 3</a> keeps the messages with NATS JetStream;
+              <a href="../leases-and-acks/">Part 4</a> reads Google Cloud Pub/Sub's leases and acks against the client's fake. This part
+              removes the broker, then compares all six systems and ends with the findings register.
+            </p>
+          </div>
+
+          <h2 id="p5-every-subscriber-routes"><span class="secnum">01</span>Every subscriber is a router</h2>
+          <p class="lede">
+            Every pub/sub system in this collection is defined by where it puts the buffer and who pays when a subscriber
+            falls behind. Four parts have read systems with a broker in the middle. This one takes the broker away. In
+            gossipsub every subscriber is also a router: a message travels hop by hop through nodes that want it
+            themselves. A per-topic mesh of about six peers trades fewer copies for longer paths. There is no ordering
+            and no back-pressure. When a subscriber falls behind, gossipsub drops at a 32-slot queue. The part reads
+            go-libp2p-pubsub v0.19.0, then sets all six systems side by side and closes with the collection's findings
+            register.
+          </p>
+          <p>
+            The library is one <code>PubSub</code> object with a pluggable <code>PubSubRouter</code>. The core calls
+            <code>AcceptFrom</code> on every incoming RPC, <code>Preprocess</code> before validation, <code>HandleRPC</code>
+            for control messages, <code>Publish</code> to forward a validated message, and <code>Join</code>/<code>Leave</code>
+            when topic interest changes <span class="src">from the code</span>. The gossipsub router speaks four protocol IDs,
+            <code>/meshsub/1.0.0</code> to <code>/meshsub/1.3.0</code>, and falls back to <code>/floodsub/1.0.0</code>. A feature
+            table gates the mesh, peer exchange, IDONTWANT and extensions on the version negotiated with each peer.
+          </p>
+          <p>
+            All router and topic state is changed from one goroutine, <code>processLoop</code>
+            (<code>go-libp2p-pubsub/pubsub.go:962-1087</code>). It selects over channels: new peers, incoming RPCs, locally
+            validated messages, and <code>eval</code> thunks. Even the router's heartbeat runs as a thunk pushed into
+            <code>p.eval</code>. Each connected peer gets one outbound libp2p stream, fed by an <code>rpcQueue</code> of 32
+            RPCs and drained by its own writer goroutine. On the wire an RPC is an unsigned-varint length and a protobuf,
+            at most 1 MiB, with a hard-coded 30 s write deadline per RPC.
+          </p>
+
+          <h3>Interest goes one hop</h3>
+          <p>
+            Subscribing is announced to every connected peer as an RPC <code>SubOpts</code>: a topic and a subscribe flag.
+            The first RPC on a new stream is a "hello" listing all our subscriptions. If a peer's queue is full the
+            announcement is dropped and retried after a random 1 to 1,000 ms sleep. Each node builds <code>topics</code>, a
+            map from topic to peer, purely from the SubOpts it has received. That map is the interest table every routing
+            decision consults <span class="src">from the code</span>.
+          </p>
+          <p>
+            Nothing re-advertises interest further. NATS core sends <code>RS+</code> across one route hop and then re-advertises
+            to gateways and leaf nodes (<a href="../one-publish/#p1-across-nodes">Part 1</a>). Gossipsub knows only what its
+            direct neighbours want. A message therefore reaches a distant subscriber only through intermediate nodes that
+            subscribe to the topic themselves. Each of them receives it, checks it, delivers it locally and forwards it.
+          </p>
+
+          <h3>The receive path</h3>
+          <p>
+            Figure 1 follows one incoming message. The core first records any subscription changes in the RPC. It then
+            asks the router's <code>AcceptFrom</code>: a peer below the graylist threshold is dropped entirely, a throttled
+            peer has only its control part processed. Messages for topics we neither subscribe to nor relay are discarded,
+            and <code>Preprocess</code> runs on the batch. Then a message is dropped if it comes from a blacklisted peer,
+            breaks the signing policy, claims our own peer ID as author while arriving from elsewhere, or has an ID already
+            in the seen cache.
+          </p>
+
+          <figure class="figure" id="p5-f5">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">One incoming message, from RPC to local delivery and forwarding, inside one node</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 420" role="img" aria-label="Receive pipeline in go-libp2p-pubsub. Row one: RPC arrives, AcceptFrom, Preprocess, pushMsg checks, validation queue of 32 slots. Row two, right to left: signature verify, markSeen, user validators, markDelivered. Row three: notifySubs into a 32-slot channel that drops when full, and router Publish into a 32-RPC queue per peer that drops when full.">
+                <defs><marker id="p5-f5-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <g fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.2">
+                  <rect x="20" y="40" width="168" height="84" rx="6"/>
+                  <rect x="215" y="40" width="168" height="84" rx="6"/>
+                  <rect x="410" y="40" width="168" height="84" rx="6"/>
+                  <rect x="605" y="40" width="168" height="84" rx="6"/>
+                  <rect x="800" y="40" width="180" height="84" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                  <rect x="800" y="180" width="180" height="84" rx="6"/>
+                  <rect x="605" y="180" width="168" height="84" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                  <rect x="410" y="180" width="168" height="84" rx="6"/>
+                  <rect x="215" y="180" width="168" height="84" rx="6"/>
+                  <rect x="20" y="320" width="380" height="84" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                  <rect x="440" y="320" width="540" height="84" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                </g>
+                <g class="svg-num">
+                  <text x="30" y="32">1</text><text x="225" y="32">2</text><text x="420" y="32">3</text><text x="615" y="32">4</text><text x="810" y="32">5</text>
+                  <text x="810" y="172">6</text><text x="615" y="172">7</text><text x="420" y="172">8</text><text x="225" y="172">9</text>
+                  <text x="30" y="312">10</text><text x="450" y="312">11</text>
+                </g>
+                <g class="svg-step">
+                  <text x="32" y="66">RPC arrives</text>
+                  <text x="227" y="66">AcceptFrom</text>
+                  <text x="422" y="66">Preprocess</text>
+                  <text x="617" y="66">pushMsg checks</text>
+                  <text x="812" y="66">Validation queue</text>
+                  <text x="812" y="206">Signature</text>
+                  <text x="617" y="206">markSeen</text>
+                  <text x="422" y="206">Validators</text>
+                  <text x="227" y="206">markDelivered</text>
+                  <text x="32" y="346">notifySubs: local subscribers</text>
+                  <text x="452" y="346">router.Publish: forward to peers</text>
+                </g>
+                <g class="svg-sub">
+                  <text x="32" y="88">varint + protobuf</text>
+                  <text x="32" y="106">SubOpts first</text>
+                  <text x="227" y="88">graylist: drop all</text>
+                  <text x="227" y="106">throttled: control</text>
+                  <text x="422" y="88">topic filter;</text>
+                  <text x="422" y="106">IDONTWANT &#8805; 1 KiB</text>
+                  <text x="617" y="88">blacklist, policy,</text>
+                  <text x="617" y="106">self-origin, seen?</text>
+                  <text x="812" y="88">32 slots, NumCPU</text>
+                  <text x="812" y="106">workers; full: drop</text>
+                  <text x="812" y="228">StrictSign: every</text>
+                  <text x="812" y="246">hop verifies</text>
+                  <text x="617" y="228">before validators</text>
+                  <text x="617" y="246">TTL 120 s</text>
+                  <text x="422" y="228">Accept/Reject/Ignore</text>
+                  <text x="422" y="246">throttle 8192/1024</text>
+                  <text x="227" y="228">once per seen TTL</text>
+                  <text x="227" y="246">then two branches</text>
+                  <text x="32" y="370">32-slot channel per subscription</text>
+                  <text x="32" y="390">full: dropped, Info log only</text>
+                  <text x="452" y="370">mesh or fanout + direct + floodsub peers</text>
+                  <text x="452" y="390">32-RPC queue per peer; full: RPC dropped</text>
+                </g>
+                <g stroke="#252525" stroke-width="2.2" fill="none" marker-end="url(#p5-f5-ar)">
+                  <line x1="188" y1="82" x2="211" y2="82"/>
+                  <line x1="383" y1="82" x2="406" y2="82"/>
+                  <line x1="578" y1="82" x2="601" y2="82"/>
+                  <line x1="773" y1="82" x2="796" y2="82"/>
+                  <line x1="890" y1="124" x2="890" y2="176"/>
+                  <line x1="800" y1="222" x2="777" y2="222"/>
+                  <line x1="605" y1="222" x2="582" y2="222"/>
+                  <line x1="410" y1="222" x2="387" y2="222"/>
+                  <path d="M260,264 L210,316"/>
+                  <path d="M340,264 L600,316"/>
+                </g>
+                <text x="20" y="150" class="svg-note">the seen check at 4 uses the cache that 7 fills: a rejected message stays "seen"</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Every node runs this for every message it receives, inside one event loop and a pool of validation workers.
+              The two red boxes at the end are where gossipsub loses messages instead of slowing anyone down (§04).
+              Read from <code>pubsub.go</code>, <code>validation.go</code> and <code>gossipsub.go</code> at the pin.
+            </p>
+          </figure>
+
+          <p>
+            A message with no validator and no signature is marked seen and published straight from the event loop.
+            Anything signed, which is the default, goes into a 32-slot validation queue served by
+            <code>runtime.NumCPU()</code> workers, and is dropped with <code>RejectValidationQueueFull</code> when the queue
+            is full. The worker verifies the signature first, marks the message seen, and only then runs user validators.
+            A message a validator later rejects or ignores still occupies the seen cache (<a href="#D78">D78</a>, class D).
+            A second "delivered" cache then makes sure the message reaches local subscribers and the router at most once
+            per seen TTL <span class="src">from the code</span>.
+          </p>
+          <p>
+            The default message ID is the <code>from</code> bytes followed by the <code>seqno</code>, an 8-byte counter seeded
+            from the wall clock in nanoseconds at startup. The seen cache keeps an ID for 120 s, but its lookup never checks
+            expiry. <code>go-libp2p-pubsub/timecache/first_seen_cache.go:41-60</code>:
+          </p>
+<pre><code>func (tc *FirstSeenCache) Has(s string) bool {
+	tc.lk.RLock()
+	defer tc.lk.RUnlock()
+
+	_, ok := tc.m[s]
+	return ok
+}
+
+func (tc *FirstSeenCache) Add(s string) bool {
+	tc.lk.Lock()
+	defer tc.lk.Unlock()
+
+	_, ok := tc.m[s]
+	if ok {
+		return false
+	}
+
+	tc.m[s] = time.Now().Add(tc.ttl)
+	return true
+}</code></pre>
+          <p>
+            Expired IDs leave only when a background sweep runs, once a minute. With defaults the dedup window is
+            therefore 120 to 180 s, not 120 s (<a href="#D77">D77</a>, class D). Delivery is at-most-once per node within
+            that window, and nothing more.
+          </p>
+          <p>
+            The publisher learns very little. <code>go-libp2p-pubsub/topic.go:247-253</code>:
+          </p>
+<pre><code>func (t *Topic) Publish(ctx context.Context, data []byte, opts ...PubOpt) error {
+	msg, err := t.validate(ctx, data, opts...)
+	if err != nil {
+		return err
+	}
+	return t.p.val.sendMsgBlocking(msg)
+}</code></pre>
+          <p>
+            <code>sendMsgBlocking</code> returns nil as soon as the event loop's <code>sendMsg</code> channel accepts the
+            message. A nil error means local signing and synchronous validation passed and the message was handed over.
+            It does not mean any peer or subscriber got it <span class="recon">reconstruction</span>. That is the same
+            shape as Redis's <code>PUBLISH</code> count and NATS's <code>+OK</code> in <a href="../one-publish/#p1-delivered">Part 1</a>,
+            one step earlier.
+          </p>
+
+          <h2 id="p5-mesh"><span class="secnum">02</span>A mesh of six</h2>
+          <p>
+            The simplest router with no broker is flooding. Floodsub, <code>/floodsub/1.0.0</code>, has no mesh, no control
+            messages and no scoring. It forwards every message to every peer known to subscribe to the topic, except the
+            peer it came from and the author. If a peer's queue is full, floodsub drops the message for that peer; the
+            source comment says "The peer is too slow" <span class="src">from the code</span>. Every node pays for every
+            one of its subscribed links, so the cost of one publish grows with how connected the network is.
+          </p>
+          <p>
+            Gossipsub keeps a smaller set per topic: the mesh. Payloads are pushed eagerly only along mesh links, and the
+            other links carry gossip about message IDs (§03). Figure 2 shows the difference on a schematic graph,
+            with the copy counts from the 50-host loopback run in §05.
+          </p>
+
+          <figure class="figure" id="p5-f1">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">One message, two routers: floodsub uses every subscribed link, gossipsub only the mesh</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 940 430" role="img" aria-label="Two copies of the same schematic graph of 18 nodes. Left, floodsub: every link carries the payload. Right, gossipsub: only the mesh links, about three per node in the drawing, carry it; the rest are grey and carry gossip. Below, measured copies per delivery at 50 hosts and about 27 connections each: floodsub 26.5, gossipsub 7.0.">
+                <text x="40" y="26" class="svg-lane">FLOODSUB: EVERY SUBSCRIBED LINK</text>
+                <text x="530" y="26" class="svg-lane">GOSSIPSUB: MESH LINKS ONLY</text>
+                <line x1="351" y1="186" x2="394" y2="235" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="351" y1="186" x2="373" y2="270" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="351" y1="186" x2="203" y2="93" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="351" y1="186" x2="292" y2="104" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="351" y1="186" x2="315" y2="119" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="351" y1="186" x2="390" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="394" y1="235" x2="373" y2="270" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="394" y1="235" x2="321" y2="311" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="394" y1="235" x2="221" y2="309" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="394" y1="235" x2="292" y2="104" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="394" y1="235" x2="390" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="373" y1="270" x2="321" y2="311" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="373" y1="270" x2="239" y2="289" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="373" y1="270" x2="292" y2="104" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="373" y1="270" x2="315" y2="119" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="321" y1="311" x2="239" y2="289" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="321" y1="311" x2="221" y2="309" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="321" y1="311" x2="172" y2="277" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="321" y1="311" x2="390" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="239" y1="289" x2="221" y2="309" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="239" y1="289" x2="129" y2="275" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="239" y1="289" x2="75" y2="253" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="221" y1="309" x2="172" y2="277" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="221" y1="309" x2="129" y2="275" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="221" y1="309" x2="75" y2="253" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="221" y1="309" x2="58" y2="175" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="172" y1="277" x2="129" y2="275" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="172" y1="277" x2="75" y2="253" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="172" y1="277" x2="58" y2="175" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="172" y1="277" x2="130" y2="135" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="129" y1="275" x2="75" y2="253" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="129" y1="275" x2="96" y2="147" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="129" y1="275" x2="159" y2="110" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="75" y1="253" x2="58" y2="175" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="75" y1="253" x2="96" y2="147" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="75" y1="253" x2="130" y2="135" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="58" y1="175" x2="96" y2="147" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="58" y1="175" x2="130" y2="135" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="58" y1="175" x2="203" y2="93" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="96" y1="147" x2="130" y2="135" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="96" y1="147" x2="159" y2="110" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="96" y1="147" x2="203" y2="93" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="96" y1="147" x2="262" y2="50" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="130" y1="135" x2="159" y2="110" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="130" y1="135" x2="203" y2="93" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="130" y1="135" x2="262" y2="50" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="159" y1="110" x2="203" y2="93" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="159" y1="110" x2="262" y2="50" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="159" y1="110" x2="292" y2="104" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="159" y1="110" x2="315" y2="119" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="203" y1="93" x2="262" y2="50" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="203" y1="93" x2="292" y2="104" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="203" y1="93" x2="390" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="262" y1="50" x2="292" y2="104" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="262" y1="50" x2="315" y2="119" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="262" y1="50" x2="390" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="292" y1="104" x2="315" y2="119" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="292" y1="104" x2="390" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="315" y1="119" x2="390" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="351" cy="186" r="9" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <circle cx="394" cy="235" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="373" cy="270" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="321" cy="311" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="239" cy="289" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="221" cy="309" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="172" cy="277" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="129" cy="275" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="75" cy="253" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="58" cy="175" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="96" cy="147" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="130" cy="135" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="159" cy="110" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="203" cy="93" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="262" cy="50" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="292" cy="104" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="315" cy="119" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="390" cy="137" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="841" y1="186" x2="884" y2="235" stroke="#deded9" stroke-width="1"/>
+                <line x1="841" y1="186" x2="863" y2="270" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="841" y1="186" x2="693" y2="93" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="841" y1="186" x2="782" y2="104" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="841" y1="186" x2="805" y2="119" stroke="#deded9" stroke-width="1"/>
+                <line x1="841" y1="186" x2="880" y2="137" stroke="#deded9" stroke-width="1"/>
+                <line x1="884" y1="235" x2="863" y2="270" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="884" y1="235" x2="811" y2="311" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="884" y1="235" x2="711" y2="309" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="884" y1="235" x2="782" y2="104" stroke="#deded9" stroke-width="1"/>
+                <line x1="884" y1="235" x2="880" y2="137" stroke="#deded9" stroke-width="1"/>
+                <line x1="863" y1="270" x2="811" y2="311" stroke="#deded9" stroke-width="1"/>
+                <line x1="863" y1="270" x2="729" y2="289" stroke="#deded9" stroke-width="1"/>
+                <line x1="863" y1="270" x2="782" y2="104" stroke="#deded9" stroke-width="1"/>
+                <line x1="863" y1="270" x2="805" y2="119" stroke="#deded9" stroke-width="1"/>
+                <line x1="811" y1="311" x2="729" y2="289" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="811" y1="311" x2="711" y2="309" stroke="#deded9" stroke-width="1"/>
+                <line x1="811" y1="311" x2="662" y2="277" stroke="#deded9" stroke-width="1"/>
+                <line x1="811" y1="311" x2="880" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="729" y1="289" x2="711" y2="309" stroke="#deded9" stroke-width="1"/>
+                <line x1="729" y1="289" x2="619" y2="275" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="729" y1="289" x2="565" y2="253" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="711" y1="309" x2="662" y2="277" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="711" y1="309" x2="619" y2="275" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="711" y1="309" x2="565" y2="253" stroke="#deded9" stroke-width="1"/>
+                <line x1="711" y1="309" x2="548" y2="175" stroke="#deded9" stroke-width="1"/>
+                <line x1="662" y1="277" x2="619" y2="275" stroke="#deded9" stroke-width="1"/>
+                <line x1="662" y1="277" x2="565" y2="253" stroke="#deded9" stroke-width="1"/>
+                <line x1="662" y1="277" x2="548" y2="175" stroke="#deded9" stroke-width="1"/>
+                <line x1="662" y1="277" x2="620" y2="135" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="619" y1="275" x2="565" y2="253" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="619" y1="275" x2="586" y2="147" stroke="#deded9" stroke-width="1"/>
+                <line x1="619" y1="275" x2="649" y2="110" stroke="#deded9" stroke-width="1"/>
+                <line x1="565" y1="253" x2="548" y2="175" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="565" y1="253" x2="586" y2="147" stroke="#deded9" stroke-width="1"/>
+                <line x1="565" y1="253" x2="620" y2="135" stroke="#deded9" stroke-width="1"/>
+                <line x1="548" y1="175" x2="586" y2="147" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="548" y1="175" x2="620" y2="135" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="548" y1="175" x2="693" y2="93" stroke="#deded9" stroke-width="1"/>
+                <line x1="586" y1="147" x2="620" y2="135" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="586" y1="147" x2="649" y2="110" stroke="#deded9" stroke-width="1"/>
+                <line x1="586" y1="147" x2="693" y2="93" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="586" y1="147" x2="752" y2="50" stroke="#deded9" stroke-width="1"/>
+                <line x1="620" y1="135" x2="649" y2="110" stroke="#deded9" stroke-width="1"/>
+                <line x1="620" y1="135" x2="693" y2="93" stroke="#deded9" stroke-width="1"/>
+                <line x1="620" y1="135" x2="752" y2="50" stroke="#deded9" stroke-width="1"/>
+                <line x1="649" y1="110" x2="693" y2="93" stroke="#deded9" stroke-width="1"/>
+                <line x1="649" y1="110" x2="752" y2="50" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="649" y1="110" x2="782" y2="104" stroke="#deded9" stroke-width="1"/>
+                <line x1="649" y1="110" x2="805" y2="119" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="693" y1="93" x2="752" y2="50" stroke="#deded9" stroke-width="1"/>
+                <line x1="693" y1="93" x2="782" y2="104" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="693" y1="93" x2="880" y2="137" stroke="#deded9" stroke-width="1"/>
+                <line x1="752" y1="50" x2="782" y2="104" stroke="#deded9" stroke-width="1"/>
+                <line x1="752" y1="50" x2="805" y2="119" stroke="#deded9" stroke-width="1"/>
+                <line x1="752" y1="50" x2="880" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="782" y1="104" x2="805" y2="119" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="782" y1="104" x2="880" y2="137" stroke="#deded9" stroke-width="1"/>
+                <line x1="805" y1="119" x2="880" y2="137" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="841" cy="186" r="9" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <circle cx="884" cy="235" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="863" cy="270" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="811" cy="311" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="729" cy="289" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="711" cy="309" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="662" cy="277" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="619" cy="275" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="565" cy="253" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="548" cy="175" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="586" cy="147" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="620" cy="135" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="649" cy="110" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="693" cy="93" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="752" cy="50" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="782" cy="104" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="805" cy="119" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <circle cx="880" cy="137" r="6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <line x1="40" y1="350" x2="900" y2="350" stroke="#deded9"/>
+                <text x="40" y="378" class="svg-step">26.5 copies per delivery</text>
+                <text x="40" y="400" class="svg-sub">grows with connectivity (10.1 at 11 links/host)</text>
+                <text x="530" y="378" class="svg-step">7.0 copies per delivery</text>
+                <text x="530" y="400" class="svg-sub">stays near the mesh degree (7.1 at 11 links)</text>
+                <circle cx="46" cy="420" r="6" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <text x="58" y="424" class="svg-note">publisher. Graph schematic; counts measured, 50 hosts, ~27 links each, loopback, one seed</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Same graph, same publisher. Floodsub sends the payload down every link it has to a subscriber; gossipsub sends
+              it down about D of them per node and lets gossip cover the rest. Both runs delivered 1,470 of 1,470. The
+              price of the right panel, longer paths, is Figure 6.
+            </p>
+          </figure>
+
+          <h3>Six, five and twelve</h3>
+          <p>
+            The degree parameters are package variables. <code>go-libp2p-pubsub/gossipsub.go:52-61</code>:
+          </p>
+<pre><code>var (
+	GossipSubD                                = 6
+	GossipSubDlo                              = 5
+	GossipSubDhi                              = 12
+	GossipSubDscore                           = 4
+	GossipSubDout                             = 2
+	GossipSubHistoryLength                    = 5
+	GossipSubHistoryGossip                    = 3
+	GossipSubDlazy                            = 6
+	GossipSubGossipFactor                     = 0.25</code></pre>
+          <p>
+            D is the target, D_lo and D_hi the band, D_score how many survivors a trim picks by score, D_out how many
+            must be outbound connections, D_lazy how many non-mesh peers get gossip. The heartbeat runs every second after
+            a 100 ms initial delay. A PRUNE backs a peer off for one minute, an unsubscribe for 10 s, and fanout state lives
+            60 s after the last publish <span class="src">from the code</span>. Validation requires D_lo ≤ D ≤ D_hi and D_out
+            strictly below both D_lo and D/2, but lets an all-zero configuration through for bootstrap nodes.
+          </p>
+          <p>
+            Each heartbeat first does housekeeping: backoff GC, IHAVE and IDONTWANT counters, penalties for broken IWANT
+            promises, reconnects to direct peers. Then, for every joined topic, it prunes peers with a negative score,
+            grafts up to D when the mesh is below D_lo, and trims when it is at or above D_hi. Figure 3 draws the
+            band.
+          </p>
+
+          <figure class="figure" id="p5-f3">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">Mesh size per topic, 0 to 16: what one heartbeat does at each size, in Go and in the spec</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 940 300" role="img" aria-label="A number line from 0 to 16 mesh peers. Below 5 (D_lo) the Go heartbeat grafts back up to 6 (D). From 5 to 11 it leaves the mesh alone. At 12 (D_hi) and above it trims back to 6. Ghost markers show the v1.0 spec's suggested D_low of 4 and its prune condition, greater than D_high, which starts at 13. A green marker shows the measured median mesh of 8 on loopback.">
+                <defs><marker id="p5-f3-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <rect x="60" y="110" width="250" height="44" fill="#e0ebf2"/>
+                <rect x="310" y="110" width="350" height="44" fill="#f7f7f5"/>
+                <rect x="660" y="110" width="200" height="44" fill="#f3dfdc"/>
+                <g class="svg-sub" text-anchor="middle">
+                  <text x="60" y="176">0</text><text x="110" y="176">1</text><text x="160" y="176">2</text><text x="210" y="176">3</text>
+                  <text x="260" y="176">4</text><text x="310" y="176">5</text><text x="360" y="176">6</text><text x="410" y="176">7</text>
+                  <text x="460" y="176">8</text><text x="510" y="176">9</text><text x="560" y="176">10</text><text x="610" y="176">11</text>
+                  <text x="660" y="176">12</text><text x="710" y="176">13</text><text x="760" y="176">14</text><text x="810" y="176">15</text>
+                  <text x="860" y="176">16</text>
+                </g>
+                <g stroke="#b8b8b1">
+                  <line x1="60" y1="154" x2="60" y2="162"/><line x1="160" y1="154" x2="160" y2="162"/><line x1="260" y1="154" x2="260" y2="162"/>
+                  <line x1="360" y1="154" x2="360" y2="162"/><line x1="460" y1="154" x2="460" y2="162"/><line x1="560" y1="154" x2="560" y2="162"/>
+                  <line x1="660" y1="154" x2="660" y2="162"/><line x1="760" y1="154" x2="760" y2="162"/><line x1="860" y1="154" x2="860" y2="162"/>
+                </g>
+                <text x="74" y="137" class="svg-step">graft up to D</text>
+                <text x="520" y="137" class="svg-step">left alone</text>
+                <text x="676" y="137" class="svg-step">trim to D</text>
+                <line x1="310" y1="60" x2="310" y2="154" stroke="#252525" stroke-width="2"/>
+                <text x="316" y="72" class="svg-sub">D_lo 5</text>
+                <line x1="360" y1="84" x2="360" y2="154" stroke="#d98226" stroke-width="2.5"/>
+                <text x="366" y="96" class="svg-sub">D 6</text>
+                <line x1="660" y1="60" x2="660" y2="154" stroke="#252525" stroke-width="2"/>
+                <text x="666" y="72" class="svg-sub">D_hi 12, trim at &gt;=</text>
+                <line x1="460" y1="84" x2="460" y2="110" stroke="#367f59" stroke-width="2.5"/>
+                <text x="466" y="96" class="svg-sub" fill="#367f59">measured median 8</text>
+                <g stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3">
+                  <line x1="260" y1="190" x2="260" y2="232"/>
+                  <line x1="710" y1="190" x2="710" y2="232"/>
+                </g>
+                <text x="140" y="250" class="svg-sub">spec v1.0: D_low 4</text>
+                <text x="600" y="250" class="svg-sub">spec: prune only when &gt; D_high</text>
+                <text x="60" y="36" class="svg-lane">ONE HEARTBEAT, ONE TOPIC (GO, v0.19.0)</text>
+                <text x="60" y="284" class="svg-note">dashed purple: where the spec draws the same lines (§06). Also: D_score 4 kept by score on a trim, D_out 2 outbound</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Below five the heartbeat grafts back to six; at twelve it cuts back to six. Between them the mesh drifts as
+              other peers graft onto us; the loopback runs settled at a median of 8 (min 5, max 11), consistent with that. The spec
+              draws both lines one step further out.
+            </p>
+          </figure>
+
+          <p>
+            The trim is in <code>go-libp2p-pubsub/gossipsub.go:1736-1747</code>; note the <code>&gt;=</code>:
+          </p>
+<pre><code>		if len(peers) &gt;= gs.params.Dhi {
+			plst := peerMapToList(peers)
+
+			// sort by score (but shuffle first for the case we don't use the score)
+			shufflePeers(plst)
+			sort.Slice(plst, func(i, j int) bool {
+				return score(plst[i]) &gt; score(plst[j])
+			})
+
+			// We keep the first D_score peers by score and the remaining up to D randomly
+			// under the constraint that we keep D_out peers in the mesh (if we have that many)
+			shufflePeers(plst[gs.params.Dscore:])</code></pre>
+          <p>
+            It keeps the top D_score peers by score, fills the rest of D at random, then rotates outbound peers to the
+            front until at least D_out of the D survivors are outbound; everything past index D is pruned. If the mesh
+            has D_lo peers but fewer than D_out outbound ones, the heartbeat grafts extra outbound peers, so the mesh can
+            briefly exceed D. Every 60 heartbeats an opportunistic graft adds up to 2 peers scoring above the median when
+            the median is low. The heartbeat ends by sending coalesced GRAFT and PRUNE per peer and shifting the message
+            cache <span class="src">from the code</span>. The median of 8 measured on loopback is consistent with this:
+            the band lets peers that graft onto us stay until 12 <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>GRAFT, PRUNE and backoff</h3>
+          <p>
+            A GRAFT for a topic we have not joined is silently ignored. It is answered with PRUNE if the peer is direct,
+            backed off, negatively scored, or if our mesh is already at D_hi and the connection is inbound. Grafting again
+            during backoff costs a behavioural penalty (P7) of 1, plus another 1 if it comes within 10 s of the PRUNE. A
+            received PRUNE removes the peer and obeys the backoff it carries. To v1.1+ peers a PRUNE carries that backoff
+            in whole seconds and, with peer exchange on (<code>WithPeerExchange</code>, off by default), up to 16 other topic
+            peers with signed records <span class="src">from the code</span>.
+          </p>
+          <p>
+            Our own regrafting waits longer than the minute advertised. Backoff entries are garbage-collected only every
+            15 heartbeats, and only once 2 × the package default heartbeat interval past expiry, while our grafting tests
+            mere presence in the map. A pruned peer is in practice not re-grafted for PruneBackoff + 2 s + up to 15
+            heartbeats. An incoming GRAFT, by contrast, is checked against the real expiry (<a href="#D76">D76</a>, class D).
+          </p>
+          <p>
+            Joining a topic turns an existing fanout set into the mesh, tops it up to D and sends GRAFT to every member.
+            A node that publishes to a topic it has not joined uses fanout instead: up to D topic peers, picked once and
+            reused, expired after 60 s without a publish. Every message is signed by default (StrictSign). The signature
+            covers the protobuf encoding of the message with <code>signature</code> and <code>key</code> cleared, prefixed with the
+            ASCII string <code>libp2p-pubsub:</code>, and every hop verifies it before forwarding.
+          </p>
+
+          <h3>Peers outside the mesh rules</h3>
+          <p>
+            Two kinds of peer bypass the band. Direct peers, configured with <code>WithDirectPeers</code>, are kept connected
+            with a reconnect attempt every 300 heartbeats. They receive every valid message unconditionally, are never
+            grafted, never gossiped to, and never graylisted. Floodsub peers, which do not speak the mesh protocol, get
+            every message as long as their own score is at or above the publish threshold <span class="src">from the code</span>.
+            The forward decision in §05 adds both to the mesh set.
+          </p>
+          <p>
+            Peer exchange has its own limits. Accepted PX records are capped at 16 and shuffled. A signed record whose
+            peer ID does not match is rejected. Connect requests go into a 128-slot channel served by 8 connector
+            goroutines with a 30 s dial timeout, and overflow is dropped. A node counts itself ready to publish when its
+            floodsub peers plus mesh peers reach D_lo, or the mesh is at D_hi; floodsub's own threshold is 5 known topic
+            peers. Nothing in this section involves a central party: every node runs the same heartbeat on its own view,
+            and the mesh is the sum of those local decisions <span class="recon">reconstruction</span>.
+          </p>
+
+          <h2 id="p5-gossip"><span class="secnum">03</span>Lazy push: IHAVE, IWANT, IDONTWANT</h2>
+          <p>
+            The mesh pushes payloads. Everything else is gossip about IDs. Each node keeps a message cache: a sliding
+            window of 5 per-heartbeat slots of (ID, topic) entries, plus a map from ID to message. <code>Shift</code> runs
+            once per heartbeat and drops the oldest slot. A message can be fetched by IWANT for 5 heartbeats but is
+            advertised in IHAVE only while it sits in the newest 3 <span class="src">from the code</span>. Figure 4
+            draws the window.
+          </p>
+
+          <figure class="figure" id="p5-f4">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">The message cache: five heartbeat slots, the newest three gossiped, all five served</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 940 250" role="img" aria-label="Five boxes for heartbeat slots, newest on the left: now, minus 1, minus 2, minus 3, minus 4. A bracket over the first three reads advertised in IHAVE, HistoryGossip 3. A bracket under all five reads served on IWANT, HistoryLength 5. An arrow at the right shows the oldest slot dropped by Shift once per heartbeat.">
+                <defs><marker id="p5-f4-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <path d="M40,58 L40,48 L520,48 L520,58" fill="none" stroke="#3c6f97" stroke-width="2"/>
+                <text x="40" y="36" class="svg-step">advertised in IHAVE: newest 3 (HistoryGossip)</text>
+                <g stroke-width="1.5">
+                  <rect x="40" y="70" width="150" height="70" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                  <rect x="205" y="70" width="150" height="70" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                  <rect x="370" y="70" width="150" height="70" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                  <rect x="535" y="70" width="150" height="70" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                  <rect x="700" y="70" width="150" height="70" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                </g>
+                <g class="svg-step">
+                  <text x="56" y="100">this heartbeat</text><text x="221" y="100">heartbeat −1</text><text x="386" y="100">heartbeat −2</text>
+                  <text x="551" y="100">heartbeat −3</text><text x="716" y="100">heartbeat −4</text>
+                </g>
+                <g class="svg-sub">
+                  <text x="56" y="124">(ID, topic) …</text><text x="221" y="124">(ID, topic) …</text><text x="386" y="124">(ID, topic) …</text>
+                  <text x="551" y="124">IWANT only</text><text x="716" y="124">IWANT only</text>
+                </g>
+                <line x1="852" y1="105" x2="910" y2="105" stroke="#252525" stroke-width="2.2" marker-end="url(#p5-f4-ar)"/>
+                <text x="860" y="132" class="svg-sub">Shift drops</text>
+                <text x="860" y="148" class="svg-sub">it each beat</text>
+                <path d="M40,152 L40,162 L850,162 L850,152" fill="none" stroke="#765b98" stroke-width="2" stroke-dasharray="5 3"/>
+                <text x="40" y="186" class="svg-step">served on IWANT: all 5 (HistoryLength), at most 3 times per peer per ID</text>
+                <text x="40" y="216" class="svg-note">1 s heartbeat by default: a message is gossiped for about 3 s and retrievable for about 5 s</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The window is counted in heartbeats, not messages. A peer that hears of a message by IHAVE has about two
+              heartbeats of slack to ask for it before the sender forgets it. From <code>mcache.go</code> and the defaults in
+              <code>gossipsub.go</code>.
+            </p>
+          </figure>
+
+          <p>
+            At each heartbeat, for each topic, the router picks gossip targets among topic peers that are not in the mesh or
+            fanout, not direct, speak gossipsub and score at or above the gossip threshold.
+            <code>go-libp2p-pubsub/gossipsub.go:2056-2067</code>:
+          </p>
+<pre><code>	target := gs.params.Dlazy
+	factor := int(gs.params.GossipFactor * float64(len(peers)))
+	if factor &gt; target {
+		target = factor
+	}
+
+	if target &gt; len(peers) {
+		target = len(peers)
+	} else {
+		shufflePeers(peers)
+	}
+	peers = peers[:target]</code></pre>
+          <p>
+            So gossip goes to max(6, a quarter of the eligible peers). Each gets an IHAVE with the cached IDs, reshuffled
+            and cut to 5,000 per peer. A receiver ignores more than 10 IHAVEs or 5,000 IDs per heartbeat from one peer, and
+            asks for unseen IDs with IWANT in random order. Each IWANT records one promise: one random ID of the set must
+            arrive, from anyone, within 3 s, or the advertiser gets a P7 penalty <span class="src">from the code</span>. The
+            v1.1 spec gives the arithmetic: with a factor of 0.25 and 3 gossip rounds, a peer misses gossip about a fresh
+            message with probability (3/4)³ ≈ 0.42.
+          </p>
+          <p>
+            On a healthy loopback mesh this machinery almost never fires usefully. The dense runs sent 1,500 to 1,800 IHAVEs
+            and 0 IWANTs; the sparse runs 1 to 3 IWANTs <span class="recon">measured here</span>. The mesh had already
+            delivered everything. Gossip is the repair path, for links that drop or peers that join late.
+          </p>
+
+          <h3>IDONTWANT</h3>
+          <p>
+            Gossipsub v1.2 adds the opposite message: "I already have this, don't send it". Go sends it from
+            <code>Preprocess</code>, before validation. <code>go-libp2p-pubsub/gossipsub.go:876-882</code>:
+          </p>
+<pre><code>func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
+	tmids := make(map[string][]string)
+	for _, msg := range msgs {
+		if len(msg.GetData()) &lt; gs.params.IDontWantMessageThreshold {
+			continue
+		}
+		topic := msg.GetTopic()</code></pre>
+          <p>
+            Every not-yet-seen message of at least 1,024 bytes triggers an IDONTWANT to every mesh peer except the
+            sender, on the queue's urgent lane. The IDs are shuffled first. A receiver honours only 10 IDs per IDONTWANT
+            and 1,000 IDONTWANTs per peer per heartbeat, without penalty for the excess, so when a sender batches more
+            than 10, a random subset counts (<a href="#D79">D79</a>, class D). The v1.2 spec leaves the message limit as
+            "???" and the size policy to the implementation.
+          </p>
+          <p>
+            The receiving side decides when it can help. <code>go-libp2p-pubsub/gossipsub.go:1397-1404</code>, inside the
+            forward decision:
+          </p>
+<pre><code>			csum := computeChecksum(gs.p.idGen.ID(msg))
+			for p := range gmap {
+				// Check if it has already received an IDONTWANT for the message.
+				// If so, don't send it to the peer
+				if _, ok := gs.unwanted[p][csum]; ok {
+					continue
+				}
+				tosend[p] = struct{}{}</code></pre>
+          <p>
+            That is the only place, apart from serving IWANT, where an IDONTWANT is consulted. Nothing removes a copy
+            already queued for that peer, and "urgent" only overtakes copies queued at the sender, not copies on the wire.
+            IDONTWANT from X suppresses Y's copy to X only if it reaches Y before Y forwards (<a href="#D113">D113</a>,
+            class D) <span class="src">from the code</span>.
+          </p>
+          <p>
+            On loopback in round 1, with 4 KiB payloads, duplicates per delivery barely moved: 6.14 to 5.87 at 40 hosts
+            (−4.4%), 5.96 to 6.05 at 50 hosts, one seed each <span class="recon">measured here</span>. Round 2 put the same
+            library on go-libp2p's simulated network, which runs in virtual time with per-link latency and bandwidth. It is
+            already a dependency of the pinned module; its own tests build hosts with
+            <code>simlibp2p.SimpleLibp2pNetwork</code>. The "off" arm raised the size threshold above every message, which
+            switches IDONTWANT off and nothing else. A received ID is stored per peer as a fixed-size checksum for 3
+            heartbeats. As a method check, the traced duplicate count equalled copies received minus deliveries in every
+            run, every run delivered every message, and with 256-byte messages no IDONTWANT was sent at all. Figure
+            5 shows the result.
+          </p>
+
+          <figure class="figure" id="p5-f10">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">Duplicates per delivery, IDONTWANT off vs on, in simulated virtual time and on loopback</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 940 450" role="img" aria-label="Paired bars of duplicates per delivery, off then on. Simulated: 0 ms uniform 6.30 to 3.73, greyed as an artefact; 10 ms uniform 6.44 to 5.13, minus 20 percent; 50 ms uniform 6.08 to 5.11, minus 16 percent; 50 ms uniform on the denser graph 6.24 to 5.10, minus 18 percent; 10 ms with plus or minus 50 percent per pair 6.26 to 5.93, minus 5 percent; 50 ms with spread 6.35 to 6.08, minus 4 percent. Loopback round 1: 6.14 to 5.87, minus 4.4 percent; 5.96 to 6.05, plus 1.5 percent.">
+                <text x="20" y="24" class="svg-lane">SIMNET, VIRTUAL TIME · 4 KIB MESSAGES · MEAN OF 5 SEEDS</text>
+                <text x="300" y="44" class="svg-sub">duplicates per delivery</text>
+                <g class="svg-sub" text-anchor="middle"><text x="300" y="56">0</text><text x="375" y="56">1</text><text x="450" y="56">2</text><text x="525" y="56">3</text><text x="600" y="56">4</text><text x="675" y="56">5</text><text x="750" y="56">6</text><text x="825" y="56">7</text></g>
+                <line x1="300" y1="62" x2="300" y2="432" stroke="#deded9"/>
+                <line x1="375" y1="62" x2="375" y2="432" stroke="#deded9"/>
+                <line x1="450" y1="62" x2="450" y2="432" stroke="#deded9"/>
+                <line x1="525" y1="62" x2="525" y2="432" stroke="#deded9"/>
+                <line x1="600" y1="62" x2="600" y2="432" stroke="#deded9"/>
+                <line x1="675" y1="62" x2="675" y2="432" stroke="#deded9"/>
+                <line x1="750" y1="62" x2="750" y2="432" stroke="#deded9"/>
+                <line x1="825" y1="62" x2="825" y2="432" stroke="#deded9"/>
+                <g opacity="0.4"><text x="20" y="81" class="svg-step">0 ms, uniform</text><text x="20" y="99" class="svg-sub">100 Mbit/s, 40 hosts</text>
+                <rect x="300" y="70" width="472" height="15" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="300" y="88" width="280" height="15" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="778" y="82" class="svg-sub">6.30 off</text>
+                <text x="586" y="100" class="svg-sub">3.73 on</text>
+                <text x="880" y="92" class="svg-step" text-anchor="end">−41%</text></g>
+                <text x="640" y="100" class="svg-note">artefact, not a prediction</text>
+                <g><text x="20" y="127" class="svg-step">10 ms, uniform</text><text x="20" y="145" class="svg-sub">100 Mbit/s, 40 hosts</text>
+                <rect x="300" y="116" width="483" height="15" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="300" y="134" width="385" height="15" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="789" y="128" class="svg-sub">6.44 off</text>
+                <text x="691" y="146" class="svg-sub">5.13 on</text>
+                <text x="880" y="138" class="svg-step" text-anchor="end">−20%</text></g>
+                <g><text x="20" y="173" class="svg-step">50 ms, uniform</text><text x="20" y="191" class="svg-sub">100 Mbit/s, 40 hosts</text>
+                <rect x="300" y="162" width="456" height="15" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="300" y="180" width="383" height="15" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="762" y="174" class="svg-sub">6.08 off</text>
+                <text x="689" y="192" class="svg-sub">5.11 on</text>
+                <text x="880" y="184" class="svg-step" text-anchor="end">−16%</text></g>
+                <g><text x="20" y="219" class="svg-step">50 ms, uniform</text><text x="20" y="237" class="svg-sub">denser: 50 hosts × 15 dials</text>
+                <rect x="300" y="208" width="468" height="15" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="300" y="226" width="382" height="15" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="774" y="220" class="svg-sub">6.24 off</text>
+                <text x="688" y="238" class="svg-sub">5.10 on</text>
+                <text x="880" y="230" class="svg-step" text-anchor="end">−18%</text></g>
+                <g><text x="20" y="265" class="svg-step">10 ms, ±50% per pair</text><text x="20" y="283" class="svg-sub">100 Mbit/s, 40 hosts</text>
+                <rect x="300" y="254" width="470" height="15" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="300" y="272" width="445" height="15" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="776" y="266" class="svg-sub">6.26 off</text>
+                <text x="751" y="284" class="svg-sub">5.93 on</text>
+                <text x="880" y="276" class="svg-step" text-anchor="end">−5%</text></g>
+                <g><text x="20" y="311" class="svg-step">50 ms, ±50% per pair</text><text x="20" y="329" class="svg-sub">100 Mbit/s, 40 hosts</text>
+                <rect x="300" y="300" width="476" height="15" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="300" y="318" width="456" height="15" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="782" y="312" class="svg-sub">6.35 off</text>
+                <text x="762" y="330" class="svg-sub">6.08 on</text>
+                <text x="880" y="322" class="svg-step" text-anchor="end">−4%</text></g>
+                <line x1="20" y1="340" x2="920" y2="340" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+                <g><text x="20" y="357" class="svg-step">loopback, round 1</text><text x="20" y="375" class="svg-sub">n=40, one seed</text>
+                <rect x="300" y="346" width="460" height="15" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="300" y="364" width="440" height="15" fill="#dfede5" stroke="#367f59"/>
+                <text x="766" y="358" class="svg-sub">6.14 off</text>
+                <text x="746" y="376" class="svg-sub">5.87 on</text>
+                <text x="880" y="368" class="svg-step" text-anchor="end">−4.4%</text></g>
+                <g><text x="20" y="403" class="svg-step">loopback, round 1</text><text x="20" y="421" class="svg-sub">n=50 dense, one seed</text>
+                <rect x="300" y="392" width="447" height="15" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="300" y="410" width="454" height="15" fill="#dfede5" stroke="#367f59"/>
+                <text x="753" y="404" class="svg-sub">5.96 off</text>
+                <text x="760" y="422" class="svg-sub">6.05 on</text>
+                <text x="880" y="414" class="svg-step" text-anchor="end">+1.5%</text></g>
+                <text x="20" y="444" class="svg-note">grey: off · blue: on (simulated) · green: on (loopback, real CPU queueing) · simulation, relative only</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              With uniform link latency IDONTWANT removed 16 to 20% of duplicates, and the off and on ranges did not
+              overlap. With each pair's latency spread ±50% the saving fell to 4 to 5%, inside the noise, which is what
+              loopback showed. The 0 ms row is a property of the simulator: every event shares one virtual instant and
+              goroutine order decides. Measured in simulation, 40 hosts unless noted.
+            </p>
+          </figure>
+
+          <p>
+            Bandwidth did not change it: at 10 ms the saving was −18.5% at 20 Mbit/s and −20.4% at 100 Mbit/s. Delivery
+            latency did not change either: p50 24.4 to 24.6 ms on versus 24.3 to 24.4 ms off at 10 ms. The cost was about
+            8,255 to 8,527 IDONTWANT RPCs per 30-message run, one single-ID control RPC per mesh peer per large message.
+            At 10 ms they saved about 1,300 payload copies per run, roughly 5.4 MB of 4 KiB payloads
+            <span class="recon">measured here</span> (in simulation; the byte figure is computed).
+          </p>
+          <p>
+            Why uniformity matters is a hypothesis, consistent with the code but not traced per message
+            <span class="recon">reconstruction</span>. Under uniform latency, X's IDONTWANT and Y's own first copy leave at
+            about the same instant, so Y usually has the IDONTWANT when it decides whom to forward to. Spread latencies
+            break that alignment. One caveat cuts the other way: in the simulator signature checks and validation take zero
+            time, so the window in which a late IDONTWANT can still win is zero. On real hardware validation widens it, and
+            savings under uneven latency should be higher than 4 to 5%, by an amount not measured
+            (<a href="#D82">D82</a>, class D).
+          </p>
+
+          <h2 id="p5-no-backpressure"><span class="secnum">04</span>Nothing pushes back</h2>
+          <p>
+            Redis cuts a slow subscriber, NATS core first slows the publisher, Postgres fails the publisher's commit
+            (<a href="../one-publish/#p1-slow">Part 1</a>, <a href="../inside-the-transaction/#p2-full-queue">Part 2</a>). Gossipsub
+            does none of these. Every queue on the path is a fixed size, every push into it is non-blocking, and a full
+            queue means the item is dropped for that one recipient. The network keeps forwarding.
+          </p>
+          <p>
+            Local delivery is the last step of Figure 1. <code>go-libp2p-pubsub/pubsub.go:1427-1443</code>:
+          </p>
+<pre><code>func (p *PubSub) notifySubs(msg *Message) {
+	p.tracer.DeliverMessage(msg)
+
+	topic := msg.GetTopic()
+	subs := p.mySubs[topic]
+	for f := range subs {
+		if f.filter != nil &amp;&amp; !f.filter(msg) {
+			continue
+		}
+		select {
+		case f.ch &lt;- msg:
+		default:
+			p.tracer.UndeliverableMessage(msg)
+			p.logger.Info("Can't deliver message to subscription for topic; subscriber too slow", "topic", topic)
+		}
+	}
+}</code></pre>
+          <p>
+            The channel has 32 slots by default (<code>topic.go:172</code>). A subscription 32 messages behind loses the
+            next one with an Info log line and a tracer event, nothing more (<a href="#D80">D80</a>, class D). The application
+            reading <code>Subscription.Next</code> is not told that it missed anything <span class="src">from the code</span>.
+          </p>
+          <p>
+            Remote peers get the same treatment. Each has a 32-RPC outbound queue. <code>go-libp2p-pubsub/gossipsub.go:1595-1617</code>:
+          </p>
+<pre><code>func (gs *GossipSubRouter) doDropRPC(rpc *RPC, p peer.ID, reason string) {
+	gs.logger.Debug("dropping message to peer", "peer", p, "reason", reason)
+	gs.tracer.DropRPC(rpc, p)
+	// push control messages that need to be retried
+	ctl := rpc.GetControl()
+	if ctl != nil {
+		gs.pushControl(p, ctl)
+	}
+}
+
+func (gs *GossipSubRouter) doSendRPC(rpc *RPC, p peer.ID, q *rpcQueue, urgent bool) {
+	var err error
+	if urgent {
+		err = q.UrgentPush(rpc, false)
+	} else {
+		err = q.Push(rpc, false)
+	}
+	if err != nil {
+		gs.doDropRPC(rpc, p, "queue full")
+		return
+	}
+	gs.tracer.SendRPC(rpc, p)
+}</code></pre>
+          <p>
+            <code>pushControl</code> keeps only GRAFT and PRUNE for a retry. IHAVE, IWANT and IDONTWANT are never retried,
+            and the message itself is simply not sent to that peer. Before that, the 32-slot validation queue drops with
+            <code>RejectValidationQueueFull</code>, and asynchronous validators are bounded by a global throttle of 8,192 and
+            a per-topic throttle of 1,024 <span class="src">from the code</span>.
+          </p>
+
+          <h3>One stalled peer, one stalled reader</h3>
+          <p>
+            The lab grafted a hand-rolled peer that never read its stream, published 1,000 messages of 64 KiB, and left one
+            local subscription unread. From <code>lab/results/gossipsub/slow.txt</code>:
+          </p>
+<pre><code>published 1000 x 65536 B in 1.567s (publisher never blocked on the stalled peer)
+payload RPCs enqueued to B (SendRPC)=36  RPCs dropped for B (DropRPC, queue full)=964
+local subscription never read: undeliverable (UndeliverableMessage)=968 of 1000</code></pre>
+          <p>
+            The publisher was unaffected. The stalled peer got 36 RPCs into its queue and lost 964. The subscription kept
+            its 32 buffered messages and lost 968 <span class="recon">measured here</span> (single run, loopback). The only liveness signal on the
+            outbound stream is the 30 s write deadline per RPC and a goroutine blocked in a one-byte <code>Read</code> that
+            the remote never writes to; any return resets the stream. Only queue overflow was observed here; whether
+            anything faster exists was not tested.
+          </p>
+
+          <h3>Scoring is opt-in</h3>
+          <p>
+            Peer scoring is the defence the design relies on: a weighted sum of time in mesh, first deliveries, mesh
+            delivery deficit, invalid messages, an application score, IP colocation and behaviour penalties. But without
+            <code>WithPeerScore</code> the score object is nil, <code>Score</code> returns 0 for everyone and every threshold
+            stays 0. The "negative score" checks never fire and the graylist never applies <span class="src">from the code</span>.
+            Every lab run here had scoring off. The peer gater, a circuit breaker for validation overload, acts only when
+            throttled over validated messages reached 0.33 in the last minute.
+            With scoring on, a validator Reject raises the invalid-message counter for the forwarder and for every peer
+            that had already delivered the same message; Ignore and throttled validation are free. Duplicates from mesh
+            peers still earn delivery credit if they arrive before validation finishes or shortly after, so near-simultaneous
+            forwarders are not punished as under-deliverers. <code>AcceptFrom</code> lets direct peers through
+            unconditionally and drops every RPC from a peer below the graylist threshold. All of this protects the mesh
+            from bad peers. None of it slows a good publisher down for a slow reader.
+          </p>
+          <p>
+            In the terms of this collection, the slow subscriber or the slow peer pays, silently, with an Info or Debug
+            log line on the node that dropped. The publisher never learns. That puts gossipsub beside Redis on who pays,
+            with one difference: Redis disconnects the subscriber and frees its 32 MiB buffer; gossipsub keeps the
+            subscriber connected, keeps its 32 slots full, and keeps dropping.
+          </p>
+          <p>
+            What a node does promise is narrow. A message reaches each local subscription at most once per 120 to 180 s
+            seen window, if its channel has room; it is forwarded to each mesh peer once, if that peer's queue has room.
+            There is no ack, no retry of payloads, and no ordering: a later message can overtake an earlier one on a
+            shorter path <span class="recon">reconstruction</span>. A message a validator rejected stays "seen" for the window, so a corrected resend under the
+            same ID is dropped as a duplicate (<a href="#D78">D78</a>, class D).
+          </p>
+
+          <h2 id="p5-costs"><span class="secnum">05</span>Fewer copies, longer paths</h2>
+          <p>
+            The forward decision is <code>rpcs</code> in <code>gossipsub.go:1352-1406</code>. It first puts the message in the
+            cache, then builds a target set. With flood publishing on and the message published by this node, the set is
+            every topic peer that is direct or scores at or above the publish threshold. Otherwise it is direct peers in
+            the topic, floodsub peers above the threshold, and the mesh, or the fanout set if we have not joined. Mesh and
+            fanout peers that sent IDONTWANT for this ID are skipped, and the message never goes back to the peer it came
+            from or to its author <span class="src">from the code</span>.
+          </p>
+          <p>
+            One <code>RPC</code> value is built per forward and handed to every chosen peer's queue. Each peer's writer
+            goroutine then encodes it on its own. <code>go-libp2p-pubsub/comm.go:220-229</code>:
+          </p>
+<pre><code>	writeRpc := func(rpc *RPC) error {
+		size := uint64(proto.Size(&amp;rpc.RPC))
+
+		buf := pool.Get(varint.UvarintSize(size) + int(size))
+		defer pool.Put(buf)
+
+		n := binary.PutUvarint(buf, size)
+		out, err := proto.MarshalOptions{}.MarshalAppend(buf[:n], &amp;rpc.RPC)
+		if err != nil {
+			return err
+		}</code></pre>
+          <p>
+            So the protobuf encoding and framing are done once per recipient, not once per publish
+            (<a href="#D81">D81</a>, class D). With D around 6 to 8 that is 6 to 8 encodings of the same bytes per hop, on
+            every hop. Redis also copies per subscriber, but the bytes are formatted once
+            (<a href="../one-publish/#p1-redis-publish">Part 1</a>).
+          </p>
+
+          <h3>What goes on the wire</h3>
+          <p>
+            The whole protocol is one proto2 <code>RPC</code>: subscriptions, published messages and control. A
+            <code>Message</code> has six optional fields, <code>from</code>, <code>data</code>, <code>seqno</code>, <code>topic</code>,
+            <code>signature</code> and <code>key</code>, and nothing else: no timestamp, no TTL, no hop count, no priority
+            <span class="src">from the code</span>. A real node talking to a hand-rolled peer sent three frames. The first
+            is the hello, 15 bytes including the varint length prefix:
+          </p>
+<pre><code>0000  0e 0a 0c 08 01 12 04 64 65 6d 6f 18 00 20 00
+decoded: subscriptions: {
+  subscribe: true
+  topicid: "demo"
+  requestsPartial: false
+  supportsSendingPartial: false
+}</code></pre>
+          <p>
+            The last four bytes, <code>18 00 20 00</code>, are two explicit <code>false</code> flags for the v1.3
+            partial-messages extension. Go sends them in every SubOpts, even to v1.0 and v1.1 peers
+            (<a href="#D83">D83</a>, class D). The hand-rolled peer's own hello for the same topic was 11 bytes. The second
+            frame was a heartbeat GRAFT, 11 bytes. The third carried a 15-byte payload, <code>hello gossipsub</code>, as a
+            144-byte frame: a <code>8e 01</code> varint for a 142-byte RPC, a 38-byte <code>from</code>, an 8-byte seqno, the
+            topic and a 64-byte signature. There was no <code>key</code> field: the Ed25519 public key is inlined in the
+            peer ID (identity multihash prefix <code>00 24</code>), so receivers recover it from <code>from</code>
+            <span class="recon">measured here</span>. A 15-byte message carries over 100 bytes of author, sequence number and signature.
+            Control messages are lighter but not free. Message IDs in IHAVE, IWANT and IDONTWANT are declared
+            <code>string</code> in the Go proto, with a comment telling other implementations to use <code>bytes</code>
+            because Go emits invalid UTF-8 there. A default ID is the 38-byte author plus the 8-byte seqno, so each
+            IDONTWANT for one message is a control RPC carrying a 46-byte ID, sent to every mesh peer
+            <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Copies against hops</h3>
+          <p>
+            The routers were compared on loopback with 40 and 50 hosts in one process, 30 messages each, one seed per size.
+            At 40 hosts with about 11 connections each, both delivered 1,170 of 1,170. Floodsub sent 10.1 payload copies
+            per delivery, gossipsub 7.1, with a median mesh size of 8. At 50 hosts with about 27 connections each, floodsub
+            rose to 26.5 copies per delivery while gossipsub stayed at 7.0 (Figure 2). Gossipsub's median latency
+            was about half of floodsub's there, 4.25 ms against 9.07 ms <span class="recon">measured here</span>. On a
+            CPU-bound box, fewer copies plausibly means less queueing <span class="recon">reconstruction</span>. That is relative behaviour on 2 vCPUs, not a latency claim.
+          </p>
+          <p>
+            The price is path length. Figure 6 counts, for each delivery in the dense run, how many hops the first
+            copy to arrive had travelled.
+          </p>
+
+          <figure class="figure" id="p5-f2">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">Hop depth of the first copy to arrive, floodsub vs gossipsub, 1,470 deliveries each</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 940 360" role="img" aria-label="Grouped bars. One hop: floodsub 50 percent (739), gossipsub 16 percent (230). Two hops: floodsub 46 percent (669), gossipsub 52 percent (757). Three hops: floodsub 4 percent (62), gossipsub 30 percent (444). Four hops: floodsub 0, gossipsub 3 percent (39).">
+                <text x="90" y="24" class="svg-lane">50 HOSTS · ~27 LINKS EACH · 256 B · LOOPBACK, ONE SEED</text>
+                <rect x="560" y="40" width="14" height="14" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="580" y="52" class="svg-sub">floodsub</text>
+                <rect x="680" y="40" width="14" height="14" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="700" y="52" class="svg-sub">gossipsub</text>
+                <line x1="90" y1="280" x2="900" y2="280" stroke="#deded9"/>
+                <text x="80" y="284" class="svg-sub" text-anchor="end">0%</text>
+                <line x1="90" y1="200" x2="900" y2="200" stroke="#deded9"/>
+                <text x="80" y="204" class="svg-sub" text-anchor="end">20%</text>
+                <line x1="90" y1="120" x2="900" y2="120" stroke="#deded9"/>
+                <text x="80" y="124" class="svg-sub" text-anchor="end">40%</text>
+                <line x1="90" y1="40" x2="900" y2="40" stroke="#deded9"/>
+                <text x="80" y="44" class="svg-sub" text-anchor="end">60%</text>
+                <rect x="140" y="78.9" width="56" height="201.1" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="168" y="71" class="svg-sub" text-anchor="middle">50%</text>
+                <text x="168" y="298" class="svg-sub" text-anchor="middle">739</text>
+                <rect x="206" y="217.4" width="56" height="62.6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="234" y="209" class="svg-sub" text-anchor="middle">16%</text>
+                <text x="234" y="298" class="svg-sub" text-anchor="middle">230</text>
+                <text x="201" y="322" class="svg-step" text-anchor="middle">1 hop</text>
+                <rect x="330" y="98.0" width="56" height="182.0" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="358" y="90" class="svg-sub" text-anchor="middle">46%</text>
+                <text x="358" y="298" class="svg-sub" text-anchor="middle">669</text>
+                <rect x="396" y="74.0" width="56" height="206.0" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="424" y="66" class="svg-sub" text-anchor="middle">51%</text>
+                <text x="424" y="298" class="svg-sub" text-anchor="middle">757</text>
+                <text x="391" y="322" class="svg-step" text-anchor="middle">2 hops</text>
+                <rect x="520" y="263.1" width="56" height="16.9" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="548" y="255" class="svg-sub" text-anchor="middle">4%</text>
+                <text x="548" y="298" class="svg-sub" text-anchor="middle">62</text>
+                <rect x="586" y="159.2" width="56" height="120.8" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="614" y="151" class="svg-sub" text-anchor="middle">30%</text>
+                <text x="614" y="298" class="svg-sub" text-anchor="middle">444</text>
+                <text x="581" y="322" class="svg-step" text-anchor="middle">3 hops</text>
+                <rect x="710" y="280.0" width="56" height="0.0" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.4"/>
+                <text x="738" y="272" class="svg-sub" text-anchor="middle">0%</text>
+                <text x="738" y="298" class="svg-sub" text-anchor="middle">0</text>
+                <rect x="776" y="269.4" width="56" height="10.6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="804" y="261" class="svg-sub" text-anchor="middle">3%</text>
+                <text x="804" y="298" class="svg-sub" text-anchor="middle">39</text>
+                <text x="771" y="322" class="svg-step" text-anchor="middle">4 hops</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Floodsub reaches half of all receivers directly, because the publisher sends to every neighbour. Gossipsub
+              reaches 16% in one hop and pushes a third of receivers to three hops or more. Both delivered everything.
+              Counts from <code>lab/results/gossipsub/sims.txt</code>; relative only.
+            </p>
+          </figure>
+
+          <p>
+            The two numbers are one trade. Gossipsub bounds the copies each node sends by the mesh degree, so the total
+            no longer grows with how many links the network has; the cost is that a message now walks a sparse random graph
+            instead of every edge, and the tree is deeper <span class="recon">reconstruction</span>. Flood publishing, off by
+            default in Go, would put the first hop back for messages a node publishes itself (§06).
+          </p>
+
+          <h2 id="p5-spec-vs-code"><span class="secnum">06</span>Where the Go router departs from the spec</h2>
+          <p>
+            Gossipsub is a protocol with several implementations, specified in libp2p/specs (read at master,
+            <code>dbb98ec</code>, 2026-12-03). The Go router follows it closely where peers must agree on the wire, and
+            departs from it on six defaults and checks that each node applies to itself. None of these breaks
+            interoperability on its own. All matter for anyone reasoning about a mixed network from the spec. Every row
+            below is unchanged on go-libp2p-pubsub master, which equals the pin <span class="src">from the code</span>.
+          </p>
+
+          <table>
+            <thead><tr><th>Item</th><th>Spec</th><th>Go v0.19.0</th><th>Id</th></tr></thead>
+            <tbody>
+              <tr><td>Flood publishing</td><td>v1.1 table: <code>FloodPublish</code>, reasonable default <code>true</code></td><td>off unless <code>WithFloodPublish(true)</code>, every tag v0.3.0 to v0.19.0</td><td><a href="#D69">D69</a> C</td></tr>
+              <tr><td>D_lo</td><td>v1.0: reasonable default 4</td><td>5</td><td><a href="#D70">D70</a> C</td></tr>
+              <tr><td>Trim trigger</td><td>prune when mesh &gt; D_high</td><td>trim when mesh &gt;= D_hi</td><td><a href="#D71">D71</a> C</td></tr>
+              <tr><td>D_out bound</td><td>less than D_lo and "at most D/2"</td><td>strictly less than D/2</td><td><a href="#D72">D72</a> C</td></tr>
+              <tr><td>Score thresholds</td><td>GossipThreshold &lt; 0; Graylist &lt; Publish</td><td>accepts 0 and equality</td><td><a href="#D73">D73</a> C</td></tr>
+              <tr><td>Score on disconnect</td><td>retained, so good peers keep their status</td><td>only non-positive scores retained</td><td><a href="#D74">D74</a> C</td></tr>
+              <tr><td>Extensions proto</td><td>registers <code>spread</code></td><td>no <code>spread</code> field</td><td><a href="#D84">D84</a> C</td></tr>
+            </tbody>
+          </table>
+
+          <p>
+            The flood-publish default is the one with visible effect. The v1.1 spec lists <code>FloodPublish</code> with a
+            reasonable default of <code>true</code>, while its prose calls publishing "(optionally)" flooded; it is a
+            recommendation, not a MUST. In Go, <code>floodPublish</code> is a plain bool never set in
+            <code>DefaultGossipSubRouter</code> (<code>gossipsub.go:411-424</code>). With it on, a node's own messages would go
+            to every topic peer at or above the publish threshold, which restores floodsub's first hop for the publisher
+            (Figure 6). No commit message explains the Go choice; that question is open.
+          </p>
+          <p>
+            The band is drawn one step tighter on both sides. A Go mesh of 4 grafts back to 6 where the spec's suggested
+            D_low would leave it; a mesh of exactly 12 is cut back to 6 in Go and left alone by the spec's
+            <code>&gt; D_high</code>. The D_out check rejects D=6 with D_out=3, which the spec's "at most D/2" allows; Go's
+            own struct comment says "must not exceed D / 2", and the code tightens it (Figure 3).
+          </p>
+          <p>
+            The score rule contradicts the router's own comment too. <code>go-libp2p-pubsub/score.go:626-632</code>:
+          </p>
+<pre><code>	// decide whether to retain the score; this currently only retains non-positive scores
+	// to dissuade attacks on the score function.
+	if ps.score(p) &gt; 0 {
+		ps.removeIPs(p, pstats.ips)
+		delete(ps.peerStats, p)
+		return
+	}</code></pre>
+          <p>
+            The v1.1 spec retains scores so that "well behaving peers don't lose their status because of a disconnection",
+            and <code>refreshScores</code> in the same file says "a well behaved peer does not lose its score by getting
+            disconnected" (<code>score.go:524-527</code>). The code forgets positive scores at once and keeps only penalties.
+            It matters only with scoring on, which is off by default (§04).
+          </p>
+          <p>
+            Elsewhere the code matches. The v1.3 rule that Extensions must come in the first message, at most once, matches
+            Go's first-RPC capture and its P7 penalty of 10. The spec's two unidirectional streams per peer are exactly Go's
+            writer goroutine and reader loop. The v1.2 spec leaves the IDONTWANT message limit as "???"; Go picks 1,000 per
+            heartbeat and 1 KiB. Two looser fits: the base spec calls <code>seqno</code> a "linearly increasing number", and
+            Go seeds it from the boot-time nanosecond clock, so it is monotonic per process, not from zero; its suggested
+            ~1 MiB limit applies in Go to the whole RPC. One finding is a code smell, not drift: a failed type assertion in
+            <code>checkPubAddrsOnSignedPeerRecord</code> logs and then dereferences, unreachable through the package API
+            (<a href="#D75">D75</a>, class D after verification). rust-libp2p and js-libp2p were not read, so how they set
+            these defaults is open.
+          </p>
+
+          <h2 id="p5-comparison"><span class="secnum">07</span>Six systems, six questions</h2>
+          <p>
+            <a href="../one-publish/#p1-six-questions">Part 1</a> set six questions for any pub/sub system. Figure 7
+            answers them for all six systems, with two companion rows: who pays for a slow subscriber, and what the publisher's
+            reply means. Each cell is condensed from the part that tells it.
+          </p>
+
+          <figure class="figure wide" id="p5-f6">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">Six questions, six systems, plus who pays and what the reply means</p>
+            </div>
+            <div class="figure-body" style="overflow-x: auto">
+              <table style="font-size: 12px; line-height: 1.42; min-width: 900px">
+                <thead><tr><th></th><th>Redis 8.12</th><th>NATS core 2.15.3</th><th>JetStream 2.15.3</th><th>Postgres 19 NOTIFY</th><th>Google Cloud Pub/Sub</th><th>gossipsub (Go 0.19.0)</th></tr></thead>
+                <tbody>
+                  <tr><th>Addressing</th><td>exact channel, glob pattern, or slot-hashed shard channel</td><td><code>.</code>-token subjects, <code>*</code> and <code>&gt;</code>; queue groups</td><td>stream captures subjects; consumers filter, read by sequence</td><td>exact channel per database</td><td>subscription bound to one topic; optional attribute filter</td><td>exact topic; interest known only from direct peers</td></tr>
+                  <tr><th>Delivery promise</th><td>at-most-once: appended to the subscriber's buffer</td><td>at-most-once: copied into the outbound buffer</td><td>at-least-once with acks; Msg-Id dedup window, bounded by restart</td><td>at-most-once, to sessions connected at commit, if it commits</td><td>at-least-once; exactly-once per subscription and ID, one region, pull only</td><td>best effort, at-most-once per node per 120–180 s</td></tr>
+                  <tr><th>Ordering</th><td>one total order per node</td><td>FIFO per publisher connection</td><td>total order per stream; redeliveries jump ahead</td><td>total commit order per instance</td><td>none by default; per ordering key per region</td><td>none</td></tr>
+                  <tr><th>Slow subscriber</th><td>disconnect at 32 MiB, or 8 MiB for 60 s</td><td>throttle client publishers from 75% of <code>max_pending</code>; close at 64 MiB or <code>write_deadline</code></td><td>the log absorbs it; 1,000 unacked stops new deliveries</td><td>shared queue fills; publisher's COMMIT fails, 54000</td><td>backlog up to 7 days; leases, limits, dead-letter</td><td>dropped at a 32-slot channel or 32-RPC peer queue</td></tr>
+                  <tr><th>Who pays</th><td style="background: var(--red-soft)">subscriber, silently</td><td style="background: var(--orange-soft)">publisher, then subscriber</td><td style="background: var(--green-soft)">consumer waits</td><td style="background: var(--orange-soft)">every publisher in the instance</td><td style="background: var(--green-soft)">subscriber: backlog ages</td><td style="background: var(--red-soft)">slow subscriber or peer, silently</td></tr>
+                  <tr><th>Fan-out cost</th><td>lookup + full copy per subscriber on the main thread + pattern scan</td><td>cached match + copy per subscriber on the publisher's goroutine</td><td>one stored copy per replica; a store read per consumer</td><td>payload once; per listener a signal and a wake-up per batch; commits serialised</td><td>stored once on a quorum, tracked per subscription (docs)</td><td>~D copies per hop, encoded per recipient, verified every hop</td></tr>
+                  <tr><th>Distribution</th><td>classic PUBLISH broadcast to every cluster node; shard channels stay in shard</td><td>interest one route hop; gateways interest-only; leaf nodes</td><td>RAFT group per stream; ack after quorum</td><td>none: one instance; standbys refuse</td><td>managed, global; regional storage (docs)</td><td>no broker: per-topic meshes plus gossip</td></tr>
+                  <tr><th>Reply means</th><td>count of buffer appends on this node</td><td><code>+OK</code>: parsed and accepted</td><td>PubAck: stored at seq N in page cache or an unsynced majority</td><td>COMMIT: queued in commit order, listeners signalled</td><td>message ID: stored (per Google's docs)</td><td>nil: handed to the event loop</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Read down a column for one system, across a row for one question. The Who-pays row is the collection's claim:
+              red where the reader silently loses, orange where a publisher is slowed or refused, green where storage
+              absorbs it. Google cells are documentation or client code; every Google measurement in Part 4 ran against
+              the client's <code>pstest</code> fake.
+            </p>
+          </figure>
+
+          <p>
+            Read across, the questions separate the systems cleanly. Addressing barely does: all six are subject-based in
+            the 1993 sense, and only Google adds a server-side content filter, on attributes, not payloads. Ordering splits
+            by architecture: one thread (Redis), one connection (NATS), one leader (JetStream), one lock (Postgres), one key
+            (Google), nothing (gossipsub). The slow-subscriber row is where the designs part. Redis drops the subscriber and
+            protects the publisher. NATS slows the publisher, then drops the subscriber, and keeps slowing the publisher
+            until <code>write_deadline</code> (<a href="#D1">D1</a>). Postgres keeps the subscriber whole and refuses the
+            publisher, on every channel, because the queue is shared (<a href="#D27">D27</a>). JetStream and Google put a
+            store in between and let it grow. Gossipsub drops per hop.
+          </p>
+          <p>
+            Eugster's three decouplings sort the same way <span class="recon">reconstruction</span>. Space decoupling, neither
+            side knowing the other, holds everywhere. Time decoupling holds only where there is a log or a backlog: JetStream
+            and Cloud Pub/Sub, whose subscription keeps unacknowledged messages for 7 days by default, between 10 minutes and
+            31 days. Synchronisation decoupling holds for Redis and gossipsub publishers, which never wait; only partly for
+            NATS, whose publisher can be stalled; and not for Postgres, whose commit can fail because of a listener.
+          </p>
+          <p>
+            "Delivered" is a local event at the last component each system controls: an output-buffer append in Redis and
+            NATS, a NotificationResponse written into a backend's buffer in Postgres, a hand-off to a 32-slot channel in
+            gossipsub. None of the four at-most-once systems tells the publisher when the subscriber later loses what was
+            buffered.
+          </p>
+
+          <h3>One harness across three brokers</h3>
+          <p>
+            Only one harness may be read across systems. A single Python script drove Redis, NATS and Postgres with
+            hand-written protocol bytes, 128-byte payloads and 1 to 1,000 subscribers. Figure 8 plots server CPU per
+            publish. Per-system harnesses elsewhere in the collection are never set beside these.
+          </p>
+
+          <figure class="figure" id="p5-f7">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">Server CPU per publish against subscriber count, one harness, three brokers (log–log)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 940 380" role="img" aria-label="Log-log chart of server CPU per publish in microseconds against N subscribers 1, 10, 100, 1000. Redis 1.2, 3.4, 34.6, 916. NATS core 1.7, 9.1, 86, 2,450. Postgres NOTIFY 38, 225, 1,100, 73,000.">
+                <text x="130" y="30" class="svg-lane">µS SERVER CPU PER PUBLISH · LOOPBACK, 2 VCPU · RELATIVE ONLY · SINGLE RUN</text>
+                <line x1="130" y1="330" x2="760" y2="330" stroke="#deded9"/>
+                <text x="120" y="334" class="svg-sub" text-anchor="end">1</text>
+                <line x1="130" y1="274" x2="760" y2="274" stroke="#deded9"/>
+                <text x="120" y="278" class="svg-sub" text-anchor="end">10</text>
+                <line x1="130" y1="218" x2="760" y2="218" stroke="#deded9"/>
+                <text x="120" y="222" class="svg-sub" text-anchor="end">100</text>
+                <line x1="130" y1="162" x2="760" y2="162" stroke="#deded9"/>
+                <text x="120" y="166" class="svg-sub" text-anchor="end">1 ms</text>
+                <line x1="130" y1="106" x2="760" y2="106" stroke="#deded9"/>
+                <text x="120" y="110" class="svg-sub" text-anchor="end">10 ms</text>
+                <line x1="130" y1="50" x2="760" y2="50" stroke="#deded9"/>
+                <text x="120" y="54" class="svg-sub" text-anchor="end">100 ms</text>
+                <text x="130" y="352" class="svg-sub" text-anchor="middle">N = 1</text>
+                <text x="340" y="352" class="svg-sub" text-anchor="middle">N = 10</text>
+                <text x="550" y="352" class="svg-sub" text-anchor="middle">N = 100</text>
+                <text x="760" y="352" class="svg-sub" text-anchor="middle">N = 1000</text>
+                <polyline points="130,326 340,300 550,244 760,164" fill="none" stroke="#ad4b43" stroke-width="2.2"/>
+                <circle cx="130" cy="326" r="4" fill="#ffffff" stroke="#ad4b43" stroke-width="2"/>
+                <circle cx="340" cy="300" r="4" fill="#ffffff" stroke="#ad4b43" stroke-width="2"/>
+                <circle cx="550" cy="244" r="4" fill="#ffffff" stroke="#ad4b43" stroke-width="2"/>
+                <circle cx="760" cy="164" r="4" fill="#ffffff" stroke="#ad4b43" stroke-width="2"/>
+                <text x="772" y="178" class="svg-step" fill="#ad4b43">Redis</text>
+                <text x="772" y="194" class="svg-sub">916 µs</text>
+                <polyline points="130,317 340,276 550,222 760,140" fill="none" stroke="#3c6f97" stroke-width="2.2"/>
+                <circle cx="130" cy="317" r="4" fill="#ffffff" stroke="#3c6f97" stroke-width="2"/>
+                <circle cx="340" cy="276" r="4" fill="#ffffff" stroke="#3c6f97" stroke-width="2"/>
+                <circle cx="550" cy="222" r="4" fill="#ffffff" stroke="#3c6f97" stroke-width="2"/>
+                <circle cx="760" cy="140" r="4" fill="#ffffff" stroke="#3c6f97" stroke-width="2"/>
+                <text x="772" y="134" class="svg-step" fill="#3c6f97">NATS core</text>
+                <text x="772" y="150" class="svg-sub">2,450 µs</text>
+                <polyline points="130,242 340,198 550,160 760,58" fill="none" stroke="#367f59" stroke-width="2.2"/>
+                <circle cx="130" cy="242" r="4" fill="#ffffff" stroke="#367f59" stroke-width="2"/>
+                <circle cx="340" cy="198" r="4" fill="#ffffff" stroke="#367f59" stroke-width="2"/>
+                <circle cx="550" cy="160" r="4" fill="#ffffff" stroke="#367f59" stroke-width="2"/>
+                <circle cx="760" cy="58" r="4" fill="#ffffff" stroke="#367f59" stroke-width="2"/>
+                <text x="772" y="62" class="svg-step" fill="#367f59">Postgres NOTIFY</text>
+                <text x="772" y="78" class="svg-sub">73 ms</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Redis and NATS grow roughly linearly with subscribers, about 1 µs and 2.6 µs per added subscriber from 100 to
+              1,000. Postgres is a commit per NOTIFY and climbs to 73 ms at 1,000 listeners (reproduced at 72–74 ms with
+              <code>schedstat</code>), because wake-ups stop batching. Harness differences travel with these numbers:
+              (1) Redis ran with persistence off, Postgres with default fsync, so every NOTIFY flushed WAL; (2) Redis and
+              Postgres publishers waited for replies inside the burst, NATS had none; (3) Postgres CPU includes checkpointer,
+              walwriter and bgwriter; (4) bursts stopped at 3 s or 400,000 publishes; (5) the Postgres stall run used the
+              minimum queue size.
+            </p>
+          </figure>
+
+          <h3>Exactly once, and where the line is drawn</h3>
+          <p>
+            The end-to-end argument (Saltzer, Reed and Clark, 1984) says a function like duplicate-free delivery can be
+            completed only with "the application standing at the end points of the communication system". Every
+            exactly-once claim read in this collection agrees with it: it is at-least-once delivery plus dedup by an
+            identifier, inside a stated perimeter (<a href="#D85">D85</a>). Figure 9 draws the three perimeters.
+          </p>
+
+          <figure class="figure" id="p5-f8">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">Three exactly-once perimeters; the publisher's retry and the consumer's side effect fall outside all of them</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 940 300" role="img" aria-label="Three dashed boxes. Kafka: transactional producer to read-committed consumer, idempotent writes. JetStream: Msg-Id window on publish plus double ack on consume, both bounded by restart. Google: one subscription, one region, pull only, per message ID. On the left of each, a publisher resend with new content gets a new ID and passes outside. On the right, the consumer's side effect is outside.">
+                <g fill="none" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4">
+                  <rect x="160" y="30" width="620" height="66" rx="8"/>
+                  <rect x="160" y="116" width="620" height="66" rx="8"/>
+                  <rect x="160" y="202" width="620" height="66" rx="8"/>
+                </g>
+                <g class="svg-step">
+                  <text x="176" y="56">Kafka transaction</text>
+                  <text x="176" y="142">JetStream</text>
+                  <text x="176" y="228">Google subscription</text>
+                </g>
+                <g class="svg-sub">
+                  <text x="176" y="78">transactional producer → read-committed consumer</text>
+                  <text x="176" y="164">Msg-Id window on publish + double ack; both bounded by restart</text>
+                  <text x="176" y="250">one subscription, one region, pull only, per message ID</text>
+                </g>
+                <g class="svg-lane">
+                  <text x="20" y="20">OUTSIDE</text><text x="800" y="20">OUTSIDE</text>
+                </g>
+                <g class="svg-sub">
+                  <text x="20" y="60">publisher</text><text x="20" y="76">resend</text>
+                  <text x="20" y="146">publisher</text><text x="20" y="162">resend</text>
+                  <text x="20" y="232">publisher</text><text x="20" y="248">resend, new ID</text>
+                  <text x="800" y="60">consumer's</text><text x="800" y="76">side effect</text>
+                  <text x="800" y="146">consumer's</text><text x="800" y="162">side effect</text>
+                  <text x="800" y="232">consumer's</text><text x="800" y="248">side effect</text>
+                </g>
+                <text x="20" y="292" class="svg-note">dashed purple: the state each system dedups against. Kafka from its design docs; the other two read in Parts 3 and 4</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Each box is real and each is narrow. The JetStream window forgets removed messages once the replica leading at
+              retry time has restarted (<a href="../keeping-the-messages/#p3-dedup">Part 3</a>); Google excludes publisher
+              duplicates by its own proto comment (<a href="../leases-and-acks/#p4-exactly-once">Part 4</a>). Outside the
+              boxes, idempotence is the application's job.
+            </p>
+          </figure>
+
+          <p>
+            The impossibility usually quoted goes back to Akkoyunlu, Ekanadham and Huber at SOSP '75: no protocol over an
+            unreliable channel leaves both sides certain of the outcome. "Exactly-once delivery", taken literally, is a
+            statement about where the boundary is drawn, not about the network. That closes the collection's claim. Pub/sub
+            is one idea; each system is defined by where it puts the buffer and who pays when a subscriber falls behind, and
+            the rest of its behaviour follows from that choice.
+          </p>
+
+          <h2 id="p5-findings"><span class="secnum">08</span>The findings register</h2>
+          <p>
+            Every part of this collection points here by number. The register holds 113 findings: A 6, B 5, C 25, D 70,
+            E 7. A is a latent bug. B was fixed upstream after the pin. C is doc drift, where text and code disagree. D is a
+            gotcha: behaviour that is correct or defensible and still surprises. E is a behaviour change, including one fixed
+            before the pin. A row with two classes is counted under its first.
+          </p>
+          <p>
+            <strong>Nothing here was reported upstream</strong>, and nothing here is a discovery claim. Each row carries the
+            class a separate verification pass left it with, after re-reading the code and re-running scenarios. Several were
+            demoted on the way: the gossipsub nil dereference is <a href="#D75">D75</a>, a dead branch; the Postgres
+            "stale <code>transaction_timeout</code> flag" became <a href="#D92">D92</a>, a timeout enforced late; "hedging
+            creates duplicates" became "can create" in <a href="#D104">D104</a>; the IDONTWANT result was refined, not
+            overturned, in <a href="#D82">D82</a>.
+          </p>
+          <p>
+            The bugs are few. Four of the six class A rows are in Google's <code>pstest</code> fake
+            (<a href="#D60">D60</a>, <a href="#D62">D62</a>, <a href="#D63">D63</a>, <a href="#D110">D110</a>), one is a minor
+            bookkeeping leak in the Go client read in code (<a href="#D109">D109</a>), and one is in a production path:
+            JetStream's reported and persisted ack floor (<a href="#D86">D86</a>), still on main. The five class B rows
+            were fixed after the pins: <a href="#D47">D47</a> in untagged NATS commits, <a href="#D87">D87</a> first tagged in
+            v2.15.4-RC.1, and <a href="#D51">D51</a>, <a href="#D57">D57</a> and <a href="#D61">D61</a> in Go client releases
+            after the round-1 pin.
+          </p>
+          <p>
+            The status column says what was checked on 4 December 2026. "Master = pin" means upstream had no newer commit;
+            "unchanged on main" means a verifier re-read the cited lines there. "Not checked" means nobody did. Every
+            timing behind a row is loopback on a shared 2-vCPU box, every Google measurement ran against the fake, and the
+            IDONTWANT numbers are simulated. Claims are condensed; evidence and reproduction commands stay in the dossier.
+            Rows run by id; the last column links to the part that tells each one.
+          </p>
+
+          <figure class="figure wide" id="p5-f9">
+            <div class="figure-head">
+              <span class="figure-label">Figure 10</span>
+              <p class="figure-title">The findings register: 113 findings across all five parts</p>
+            </div>
+            <div class="figure-body" style="overflow-x: auto">
+              <table style="font-size: 12px; line-height: 1.42; min-width: 760px">
+                <thead><tr><th>Id</th><th>Class</th><th>Claim</th><th>Upstream status</th><th>Part</th></tr></thead>
+                <tbody>
+                  <tr id="D1"><td><a href="#D1">D1</a></td><td>D</td><td>A NATS subscriber condemned at <code>max_pending</code> keeps throttling client publishers until <code>write_deadline</code>; N publishers weaken the brake ~N×</td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D2"><td><a href="#D2">D2</a></td><td style="background: var(--purple-soft)">C (+B part)</td><td><code>/varz slow_consumers</code> says "disconnected" but counts events of every kind; one client counted twice</td><td>route over-count fixed in cbea9a1594 (untagged); rest unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D3"><td><a href="#D3">D3</a></td><td>D</td><td>pedantic <code>-ERR 'Invalid Publish Subject'</code> does not stop a wildcard publish being delivered</td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D4"><td><a href="#D4">D4</a></td><td>D</td><td><code>CONNECT {}</code> means verbose, pedantic and echo on; docs call the fields required</td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D5"><td><a href="#D5">D5</a></td><td>D</td><td>a publish to a wildcard subject is accepted without pedantic and matches as literal tokens</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D6"><td><a href="#D6">D6</a></td><td style="background: var(--purple-soft)">C</td><td>protocol page gives <code>max_control_line</code> 1024; code and config page say 4096</td><td>docs unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D7"><td><a href="#D7">D7</a></td><td style="background: var(--purple-soft)">C</td><td>config docs say a <code>write_deadline</code> miss closes; since v2.14.0 routes, gateways and leaves retry</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D8"><td><a href="#D8">D8</a></td><td style="background: var(--purple-soft)">C</td><td>gateway comment calls Optimistic "the default mode"; Interest-Only is forced since v2.9.0</td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D9"><td><a href="#D9">D9</a></td><td>D</td><td>no local preference for queue members inside a cluster: picks are weighted-uniform across servers</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D10"><td><a href="#D10">D10</a></td><td>D</td><td>a consumer closed for pending bytes lingers in <code>/connz</code> open list until its write times out</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D11"><td><a href="#D11">D11</a></td><td>D</td><td>interest is not summarised: literal subs under <code>x.&gt;</code> each send their own <code>RS+</code></td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D12"><td><a href="#D12">D12</a></td><td>D</td><td>any subscribe or unsubscribe in an account resets every publisher's L1 cache</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D13"><td><a href="#D13">D13</a></td><td style="background: var(--purple-soft)">C</td><td>redis.io says send SPUBLISH to the slot owner; a replica of the owner accepts it</td><td>unchanged on <code>unstable</code></td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D14"><td><a href="#D14">D14</a></td><td style="background: var(--purple-soft)">C</td><td><code>PUBSUB NUMPAT</code> help says subscriptions; it returns distinct patterns</td><td>unchanged on <code>unstable</code></td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D15"><td><a href="#D15">D15</a></td><td>D</td><td>a classic cluster PUBLISH costs N−1 bus frames of 2,264 + channel + payload bytes, even with no subscribers</td><td>"future work" comment still on <code>unstable</code>; Valkey differs</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D16"><td><a href="#D16">D16</a></td><td>D</td><td>PUBLISH's integer counts local buffer appends only, duplicates included</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D17"><td><a href="#D17">D17</a></td><td>D</td><td>non-cluster PUBLISH rides the replication backlog; replica subscribers get late messages after a resync</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D18"><td><a href="#D18">D18</a></td><td>D</td><td>every payload byte is copied per subscriber, and pub/sub clients are main-thread-only</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D19"><td><a href="#D19">D19</a></td><td>D</td><td>every distinct pattern taxes every PUBLISH; patterns past 1,000 nesting levels never match</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D20"><td><a href="#D20">D20</a></td><td>D</td><td>the slow-subscriber cut is silent and loses the buffer; the soft limit fires after more than N seconds</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D21"><td><a href="#D21">D21</a></td><td>D</td><td>slot moves drop shard subscriptions; clients must resubscribe at the new owner</td><td>unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D22"><td><a href="#D22">D22</a></td><td>D</td><td>a client on <code>news</code> and <code>n*</code> gets both messages, both counted</td><td>documented</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D23"><td><a href="#D23">D23</a></td><td style="background: var(--blue-soft)">E</td><td>Redis 8.12 refuses to start a cluster node without TLS unless bus protected mode is off</td><td>8.12 behaviour</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D24"><td><a href="#D24">D24</a></td><td style="background: var(--purple-soft)">C</td><td>comment typo in <code>pubsubUnsubscribeChannel</code>; cosmetic</td><td>still on <code>unstable</code></td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D25"><td><a href="#D25">D25</a></td><td style="background: var(--purple-soft)">C, E</td><td>NOTIFY docs say a long-transaction listener blocks cleanup; in 19 an uninterested one is advanced directly</td><td>docs unchanged on master</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D26"><td><a href="#D26">D26</a></td><td>D</td><td>a listener whose client stops reading looks idle but pins the queue; the WARNING and HINT mislead in both regimes</td><td>wording unchanged on master</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D27"><td><a href="#D27">D27</a></td><td>D</td><td>one stuck listener on a notified channel makes every NOTIFY in the instance fail at COMMIT</td><td>unchanged on master</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D28"><td><a href="#D28">D28</a></td><td>D</td><td>the notify lock is held across WAL flush: every NOTIFYing commit serialises</td><td>unchanged on master</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D29"><td><a href="#D29">D29</a></td><td>D</td><td><code>NOTIFY MixedCase</code> folds case, <code>pg_notify</code> does not; LISTEN truncates at 63 bytes</td><td>unchanged</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D30"><td><a href="#D30">D30</a></td><td>D</td><td>no access control on channels: any session in the database can LISTEN</td><td>documented</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D31"><td><a href="#D31">D31</a></td><td>D</td><td>unusable on standbys and through transaction-mode PgBouncer</td><td>unchanged</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D32"><td><a href="#D32">D32</a></td><td>D</td><td>libpq buffers notifications without bound until <code>PQnotifies</code></td><td>unchanged</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D33"><td><a href="#D33">D33</a></td><td>D</td><td>identical NOTIFYs in one transaction arrive once</td><td>documented</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D34"><td><a href="#D34">D34</a></td><td>D</td><td>PREPARE TRANSACTION after NOTIFY is refused, behind another error on a default server</td><td>unchanged</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D35"><td><a href="#D35">D35</a></td><td style="background: var(--blue-soft)">E</td><td>CLOG truncation vs unread notifications and two pre-release 19 bugs, fixed before REL_19_0</td><td>fixed before pin</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D36"><td><a href="#D36">D36</a></td><td>D</td><td>a <code>SERIALIZABLE READ ONLY DEFERRABLE</code> listener waits for a safe snapshot to read notifications</td><td>fixed on master only (6e9e5681b8), not back-patched</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D37"><td><a href="#D37">D37</a></td><td>D</td><td>JetStream dedup forgets removed messages once the replica leading at retry time restarted</td><td>unchanged on main</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D38"><td><a href="#D38">D38</a></td><td>D</td><td>an interest stream with no consumers acks publishes it does not store</td><td>unchanged</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D39"><td><a href="#D39">D39</a></td><td>D</td><td>a work-queue job that exhausts <code>max_deliver</code> stays in the stream, undeliverable</td><td>documented</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D40"><td><a href="#D40">D40</a></td><td>D</td><td>an ack means page cache (R1) or an unsynced majority (R3)</td><td>documented; unchanged on main</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D41"><td><a href="#D41">D41</a></td><td>D</td><td>an R1 crash inside the ≤100 ms flush window replays unflushed acks as first deliveries</td><td>unchanged</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D42"><td><a href="#D42">D42</a></td><td>D</td><td>redeliveries bypass <code>max_ack_pending</code>; under churn a consumer at its limit makes no progress</td><td>unchanged</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D43"><td><a href="#D43">D43</a></td><td>D</td><td>at 10,000 queued <code>$JS.API</code> requests the whole queue is dropped (code only)</td><td>unchanged</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D44"><td><a href="#D44">D44</a></td><td>D</td><td>stream ingest overflow is a 429 only if the publish has a reply subject</td><td>unchanged</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D45"><td><a href="#D45">D45</a></td><td style="background: var(--purple-soft)">C</td><td><code>JsAckWaitDefault</code> comment says explicit ack only; AckAll gets it too</td><td>unchanged</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D46"><td><a href="#D46">D46</a></td><td style="background: var(--blue-soft)">E</td><td>v2.14.0 put a v2 <code>$JS.ACK</code> format behind a flag; token parsers break when it flips</td><td>flag still off</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D47"><td><a href="#D47">D47</a></td><td style="background: var(--green-soft)">B</td><td>the work-queue non-overlap rule was not enforced on a consumer update that clears filters</td><td>fixed in 24b64fec / 8c05b1dd (untagged)</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D48"><td><a href="#D48">D48</a></td><td>D</td><td>Go client: a receipt modack and a nack race on separate tickers; against the pin-era fake, ~10 s redelivery</td><td>race unchanged in v2.9.0; real service unverified</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D49"><td><a href="#D49">D49</a></td><td style="background: var(--purple-soft)">C</td><td><code>PublishScheduler.Pause</code> comment says it stops new messages; <code>Add</code> never checks</td><td>unchanged in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D50"><td><a href="#D50">D50</a></td><td>D</td><td>a local flow-control refusal pauses an ordering key though nothing reached the server</td><td>still in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D51"><td><a href="#D51">D51</a></td><td style="background: var(--green-soft)">B</td><td>a <code>scheduler.Add</code> error kept the message's flow-control credit</td><td>fixed in pubsub/v2.6.1</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D52"><td><a href="#D52">D52</a></td><td>D</td><td>publisher flow-control limits ≤0, documented "disabled", become 1,000</td><td>unchanged in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D53"><td><a href="#D53">D53</a></td><td style="background: var(--purple-soft)">C</td><td>"Publish never blocks" is false under <code>FlowControlBlock</code></td><td>unchanged in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D54"><td><a href="#D54">D54</a></td><td>D</td><td>without exactly-once, <code>AckWithResult</code> returns success before the ack is sent</td><td>unchanged in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D55"><td><a href="#D55">D55</a></td><td>D</td><td>subscriber flow control counts only <code>Data</code> and releases on callback return, not ack</td><td>unchanged in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D56"><td><a href="#D56">D56</a></td><td style="background: var(--purple-soft)">C</td><td>modack retry comment says 3 times; the code allows four</td><td>unchanged in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D57"><td><a href="#D57">D57</a></td><td style="background: var(--green-soft)">B</td><td><code>maxToPull</code> was passed but never set or read</td><td>removed in pubsub/v2.5.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D58"><td><a href="#D58">D58</a></td><td style="background: var(--purple-soft)">C</td><td>docs say RESOURCE_EXHAUSTED is retried; on an open stream it ends <code>Receive</code></td><td>unchanged in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D59"><td><a href="#D59">D59</a></td><td>D</td><td>the stream ack deadline the client sends is 60 s, not the subscription's</td><td>unchanged in v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D60"><td><a href="#D60">D60</a></td><td style="background: var(--red-soft)">A (pstest)</td><td>pstest seek-to-time resurrects nil-payload messages; the delivery loop then panics</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D61"><td><a href="#D61">D61</a></td><td style="background: var(--green-soft)">B (pstest)</td><td>pstest ModifyAckDeadline on an unknown ack ID crashed the fake</td><td>fixed in pubsub/v2.6.1</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D62"><td><a href="#D62">D62</a></td><td style="background: var(--red-soft)">A (pstest)</td><td>pstest delivery counts are shared across subscriptions</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D63"><td><a href="#D63">D63</a></td><td style="background: var(--red-soft)">A (pstest)</td><td>pstest dead-letters at once when <code>max_delivery_attempts</code> is 0 (proto: 0 means 5)</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D64"><td><a href="#D64">D64</a></td><td style="background: var(--purple-soft)">C (fake)</td><td>pstest differs from the service: retention, expiry, deadlines, no snapshots or dead-letter attributes</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D65"><td><a href="#D65">D65</a></td><td>D</td><td>the round-1 pin was seven minors stale under the new tag scheme</td><td>resolved: re-pinned to pubsub/v2.9.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D66"><td><a href="#D66">D66</a></td><td>D</td><td>exactly-once is same region, pull only, per message ID; publish duplicates still delivered</td><td>documented</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D67"><td><a href="#D67">D67</a></td><td>D</td><td>a redelivery on an ordered key replays later messages, even acked ones</td><td>documented</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D68"><td><a href="#D68">D68</a></td><td style="background: var(--blue-soft)">E</td><td>from v2.5.0 the client pings every 30 s and half-closes the stream after 15 s of silence</td><td>after pin (v2.5.0); still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D69"><td><a href="#D69">D69</a></td><td style="background: var(--purple-soft)">C</td><td>spec's recommended <code>FloodPublish</code> is <code>true</code>; Go never sets it</td><td>master = pin</td><td><a href="#p5-spec-vs-code">5</a></td></tr>
+                  <tr id="D70"><td><a href="#D70">D70</a></td><td style="background: var(--purple-soft)">C</td><td>spec v1.0 suggests D_lo 4; Go uses 5</td><td>master = pin</td><td><a href="#p5-spec-vs-code">5</a></td></tr>
+                  <tr id="D71"><td><a href="#D71">D71</a></td><td style="background: var(--purple-soft)">C</td><td>spec prunes when <code>&gt; D_high</code>; Go trims at <code>&gt;= D_hi</code></td><td>master = pin</td><td><a href="#p5-spec-vs-code">5</a></td></tr>
+                  <tr id="D72"><td><a href="#D72">D72</a></td><td style="background: var(--purple-soft)">C</td><td>D_out: spec "at most D/2"; Go requires strictly less</td><td>master = pin</td><td><a href="#p5-spec-vs-code">5</a></td></tr>
+                  <tr id="D73"><td><a href="#D73">D73</a></td><td style="background: var(--purple-soft)">C</td><td>spec requires GossipThreshold &lt; 0 and Graylist &lt; Publish; Go allows 0 and equality</td><td>master = pin</td><td><a href="#p5-spec-vs-code">5</a></td></tr>
+                  <tr id="D74"><td><a href="#D74">D74</a></td><td style="background: var(--purple-soft)">C</td><td>spec and the router's own comment keep a good peer's score on disconnect; Go deletes it</td><td>master = pin</td><td><a href="#p5-spec-vs-code">5</a></td></tr>
+                  <tr id="D75"><td><a href="#D75">D75</a></td><td>D</td><td>dead defensive branch: a failed type assertion logs then dereferences; unreachable</td><td>master = pin</td><td><a href="#p5-spec-vs-code">5</a></td></tr>
+                  <tr id="D76"><td><a href="#D76">D76</a></td><td>D</td><td>our own regrafting backs off longer than advertised; incoming GRAFT checks real expiry</td><td>master = pin</td><td><a href="#p5-mesh">5</a></td></tr>
+                  <tr id="D77"><td><a href="#D77">D77</a></td><td>D</td><td>seen-cache TTL is effectively 120–180 s, not 120 s</td><td>master = pin</td><td><a href="#p5-every-subscriber-routes">5</a></td></tr>
+                  <tr id="D78"><td><a href="#D78">D78</a></td><td>D</td><td>rejected or ignored messages poison their ID for the seen TTL</td><td>master = pin</td><td><a href="#p5-every-subscriber-routes">5</a></td></tr>
+                  <tr id="D79"><td><a href="#D79">D79</a></td><td>D</td><td>IDONTWANT sender batches all IDs; receiver honours a random 10 per RPC</td><td>master = pin</td><td><a href="#p5-gossip">5</a></td></tr>
+                  <tr id="D80"><td><a href="#D80">D80</a></td><td>D</td><td>a subscription 32 messages behind loses messages with only an Info log</td><td>master = pin</td><td><a href="#p5-no-backpressure">5</a></td></tr>
+                  <tr id="D81"><td><a href="#D81">D81</a></td><td>D</td><td>fan-out encodes the same message once per recipient</td><td>master = pin</td><td><a href="#p5-costs">5</a></td></tr>
+                  <tr id="D82"><td><a href="#D82">D82</a></td><td>D</td><td>IDONTWANT saves 16–20% at uniform simulated latency, ~4–5% with spread; 0 ms cell an artefact</td><td>master = pin</td><td><a href="#p5-gossip">5</a></td></tr>
+                  <tr id="D83"><td><a href="#D83">D83</a></td><td>D</td><td>every SubOpts carries two explicit <code>false</code> partial-message flags</td><td>master = pin</td><td><a href="#p5-costs">5</a></td></tr>
+                  <tr id="D84"><td><a href="#D84">D84</a></td><td style="background: var(--purple-soft)">C</td><td>spec <code>extensions.proto</code> lists <code>spread</code>; the Go proto does not</td><td>master = pin</td><td><a href="#p5-spec-vs-code">5</a></td></tr>
+                  <tr id="D85"><td><a href="#D85">D85</a></td><td>D</td><td>exactly-once perimeters exclude the publisher and the consumer's side effects</td><td>documented</td><td><a href="#p5-comparison">5</a></td></tr>
+                  <tr id="D86"><td><a href="#D86">D86</a></td><td style="background: var(--red-soft)">A</td><td>JetStream's reported and persisted ack floor never skips a max-deliver-exhausted message</td><td>still on main 6fd14f6d</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D87"><td><a href="#D87">D87</a></td><td style="background: var(--green-soft)">B</td><td>at v2.15.3 an exhausted message retired only on the next pull request</td><td>fixed in de9cc1a1a8, first tag v2.15.4-RC.1</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D88"><td><a href="#D88">D88</a></td><td>D</td><td>direct-get followers join at 90% of commit index and are never evicted; a stalled one hangs or serves stale reads</td><td>still on main</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D89"><td><a href="#D89">D89</a></td><td>D</td><td><code>checkPending</code> walks the whole pending map every <code>ack_wait</code></td><td>unchanged on main</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D90"><td><a href="#D90">D90</a></td><td>D</td><td>a preferred-placement stepdown can say success and elect another node (not investigated)</td><td>not checked</td><td><a href="../keeping-the-messages/">3</a></td></tr>
+                  <tr id="D91"><td><a href="#D91">D91</a></td><td style="background: var(--blue-soft)">E</td><td>PostgreSQL 19 stops waking bystander listeners: ~800× less CPU with 1,000 idle listeners</td><td>REL_19_0; master unchanged</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D92"><td><a href="#D92">D92</a></td><td>D</td><td>no session timeout frees a listener blocked on a non-reading client; only termination does</td><td>unchanged on master</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D93"><td><a href="#D93">D93</a></td><td>D</td><td><code>idle_session_timeout</code> kills healthy LISTEN-only sessions</td><td>unchanged; docs silent</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D94"><td><a href="#D94">D94</a></td><td style="background: var(--purple-soft)">C</td><td><code>transaction_timeout</code> docs omit the notify-delivery transaction it also covers</td><td>docs unchanged on master</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D95"><td><a href="#D95">D95</a></td><td>D</td><td>the "superlinear" 100→1000 fan-out cost is lost batching of wake-ups</td><td>n/a (behaviour)</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D96"><td><a href="#D96">D96</a></td><td>D</td><td>measurement: <code>/proc/&lt;pid&gt;/stat</code> misattributes CPU across ~1,000 short-running processes</td><td>n/a</td><td><a href="../inside-the-transaction/">2</a></td></tr>
+                  <tr id="D97"><td><a href="#D97">D97</a></td><td>D (possible A)</td><td>a NATS leaf-node loop can disconnect a leaf that is not on the loop (4 of 20 trials)</td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D98"><td><a href="#D98">D98</a></td><td>D</td><td>a leaf-node loop is detected in ms but never resolved: links cut again every ~31 s</td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D99"><td><a href="#D99">D99</a></td><td>D</td><td><code>no_fast_producer_stall</code> makes a slow consumer a silent black hole until <code>write_deadline</code></td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D100"><td><a href="#D100">D100</a></td><td style="background: var(--purple-soft)">C</td><td>docs describe <code>no_fast_producer_stall</code> without its consequences</td><td>docs unchanged</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D101"><td><a href="#D101">D101</a></td><td>D</td><td><code>out_msgs</code> keeps counting for a condemned or dropping subscriber</td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D102"><td><a href="#D102">D102</a></td><td>D</td><td>gateways carry queue interest with weight 1; cross-cluster queue choice follows RTT</td><td>unchanged on main</td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D103"><td><a href="#D103">D103</a></td><td>D</td><td>Redis <code>io-threads</code> does not offload pub/sub fan-out; on this box it got slower</td><td>unchanged on <code>unstable</code></td><td><a href="../one-publish/">1</a></td></tr>
+                  <tr id="D104"><td><a href="#D104">D104</a></td><td>D</td><td>opt-in publish hedging can store a batch twice under distinct IDs</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D105"><td><a href="#D105">D105</a></td><td>D</td><td>the v2.5.0 stream monitor churns idle streams against servers without protocol-1 pings</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D106"><td><a href="#D106">D106</a></td><td style="background: var(--purple-soft)">C</td><td>proto's <code>publish_start_time</code> is call time; the client sends bundle send time</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D107"><td><a href="#D107">D107</a></td><td style="background: var(--purple-soft)">C</td><td>stale "2500 ackIDs" comment and a misplaced protocol-version comment</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D108"><td><a href="#D108">D108</a></td><td>D</td><td>per-stream flow control is off by default; each stream asks for the full quota</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D109"><td><a href="#D109">D109</a></td><td style="background: var(--red-soft)">A (minor)</td><td>a failed <code>Add</code> on a fresh ordering key leaks a bundler (code-read)</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D110"><td><a href="#D110">D110</a></td><td style="background: var(--red-soft)">A (pstest)</td><td>pstest answers a ping under a server-wide mutex and can stall every subscription (code-read)</td><td>still on main</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D111"><td><a href="#D111">D111</a></td><td style="background: var(--blue-soft)">E</td><td>v2.4.0: exactly-once acks after a NackImmediately shutdown fail locally</td><td>pubsub/v2.4.0</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D112"><td><a href="#D112">D112</a></td><td style="background: var(--blue-soft)">E</td><td>v2.5.0 sends <code>protocol_version = 1</code>; v2.6.2 splits ack RPCs at 1,000 IDs</td><td>v2.5.0, v2.6.2</td><td><a href="../leases-and-acks/">4</a></td></tr>
+                  <tr id="D113"><td><a href="#D113">D113</a></td><td>D</td><td>IDONTWANT cannot recall a copy already queued or on the wire</td><td>master = pin</td><td><a href="#p5-gossip">5</a></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Class tints: red A, green B, purple C, blue E; D untinted. Each row's id is its anchor, so
+              <code>#D26</code> links straight to a row. Upstream status as checked on 4 December 2026; re-read the code at
+              your own version before acting on any row.
+            </p>
+          </figure>
+
+          <h2 id="p5-sources"><span class="secnum">09</span>Sources</h2>
+          <ul>
+            <li><a href="https://github.com/libp2p/go-libp2p-pubsub/tree/v0.19.0">libp2p/go-libp2p-pubsub v0.19.0</a> (<code>c2780c04</code>): <code>gossipsub.go</code>, <code>pubsub.go</code>, <code>validation.go</code>, <code>comm.go</code>, <code>mcache.go</code>, <code>score.go</code>, <code>floodsub.go</code>, <code>timecache/</code>, <code>pb/rpc.proto</code>.</li>
+            <li><a href="https://github.com/libp2p/specs/tree/master/pubsub">libp2p/specs pubsub</a> at master (<code>dbb98ec</code>): gossipsub v1.0 to v1.3 and <code>extensions.proto</code>.</li>
+            <li>Vyzovitis et al., "GossipSub: Attack-Resilient Message Propagation in the Filecoin and ETH2.0 Networks", arXiv 2007.02754 (2020).</li>
+            <li>Saltzer, Reed and Clark, "End-to-End Arguments in System Design", ACM TOCS 2(4), 1984; Akkoyunlu, Ekanadham and Huber, SOSP '75; Kafka design docs.</li>
+            <li>Comparison and register: Parts 1 to 4 and their pins; lab output under <code>~/pubsub-ref/lab/results/</code>.</li>
+          </ul>
+          <p>Re-running the lab, and checks this box could not make (the last two were not run):</p>
+<pre><code>flock ~/pubsub-ref/lab/.cpu.lock ./run_sims.sh                  # floodsub vs gossipsub, T16
+./gslab -mode slow -port 20690                                 # stalled peer, D80
+flock ~/pubsub-ref/lab/.cpu.lock lab/results/r2-edges/gsim.sh static   # IDONTWANT, T23
+flock ~/pubsub-ref/lab/.cpu.lock python xlab.py fanout redis   # also nats, pg
+# IDONTWANT with a validator sleeping ~100-300 us (D113)
+# xlab.py fanout with matched persistence on bigger hardware</code></pre>
+          <p class="footnote">
+            <strong>Provenance.</strong> Paths, lines and excerpts were re-read from the pinned checkout. Loopback counts
+            are real output from 40 to 50 in-process hosts on a shared 2-vCPU box, one seed per size: relative, never
+            capacity. IDONTWANT numbers under latency are simulated in virtual time; the 0 ms cell is an artefact, and
+            validation there took zero time. The receive pipeline, why the mesh settled at 8 and why uniformity helps
+            IDONTWANT are reconstructions. Not verified: why Go defaults flood publishing off; rust-libp2p and js-libp2p
+            defaults; mesh stability with real scoring parameters (all runs had scoring off); validation-queue drops on
+            busy nodes; any liveness signal faster than the 30 s write deadline; per-message tracing of the IDONTWANT
+            race. Nothing was reported upstream.
+          </p>
+        </section>
+      </article>

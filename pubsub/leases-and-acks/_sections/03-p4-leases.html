@@ -1,0 +1,143 @@
+          <h2 id="p4-leases"><span class="secnum">{{S}}</span>Delivery is a lease</h2>
+          <p>
+            A pulled message is not handed over. It is lent. Between delivery and ack the proto calls it "outstanding", and during
+            that time it is, best-effort, not redelivered. The window is the ack deadline: 10 s by default, 10 to 600 s if set, and
+            for push the HTTP request timeout as well (<code>pubsub.proto:1552-1568</code>) <span class="src">from the code</span>.
+            When the deadline lapses without an ack, the message goes back into the subscription. There is no separate nack RPC.
+            A nack is <code>ModifyAckDeadline</code> with 0 seconds, which "might immediately" make the message available to
+            another subscriber; the maximum per request is 600 s (<code>pubsub.proto:2365-2374</code>).
+          </p>
+          <p>
+            Without a client library, that is all there is. The lab pulled with raw unary <code>Pull</code> on a subscription with a
+            2 s deadline and never acked <span class="recon">measured here</span>, against the pin-era fake:
+          </p>
+<pre><code>[expiry]  27.448s Pull #1 (no ack, deadline 2s): [msg=m1 ack_id=m1]
+[expiry]  29.150s Pull #2 (no ack, deadline 2s): []
+[expiry]  30.352s Pull #3 (no ack, deadline 2s): [msg=m1 ack_id=m1]
+[expiry]  32.055s Pull #4 (no ack, deadline 2s): []</code></pre>
+          <p>
+            The message came back about 2.9 s after the first pull. The ack ID repeated because the pin-era fake used the message ID
+            as the ack ID; the v2.9.0 fake issues <code>m1:1</code>, <code>m1:2</code>, one per delivery.
+          </p>
+
+          <h3>What the server does with a slow subscriber</h3>
+          <p>
+            Nothing is dropped and no one is disconnected. Per Google's docs the default promise is at-least-once with no ordering,
+            and the service may redeliver even after an ack returned success; ack deadlines themselves are honoured only with
+            exactly-once enabled <span class="src">from the docs</span>. The pressure is all in the subscription's settings, read
+            <span class="src">from the code</span>:
+          </p>
+          <ul>
+            <li><strong>Server flow control.</strong> <code>max_outstanding_messages</code> and <code>max_outstanding_bytes</code>, set
+              on the first StreamingPull request, make the server stop sending while that many are unacked
+              (<code>pubsub.proto:2453-2473</code>).</li>
+            <li><strong>Retry backoff.</strong> A <code>RetryPolicy</code> spaces redeliveries after nacks and expiries, 10 s to 600 s by
+              default, best-effort; without one they are retried "as soon as possible" (<code>pubsub.proto:1696-1717</code>).</li>
+            <li><strong>Dead-lettering.</strong> After <code>max_delivery_attempts</code> (5 to 100, default 5), where attempts are
+              1 + nacks + expiries, the message is forwarded to another topic. It is best-effort, may happen more than once, and a
+              dead-letter topic without a subscription loses the messages (<code>pubsub.proto:1720-1753</code>).</li>
+          </ul>
+          <p>
+            Because client libraries extend deadlines, a message a handler is still holding never counts as an expiry, and
+            <code>delivery_attempt</code> is approximate and 0 unless a dead-letter policy exists (<code>pubsub.proto:1747-1748</code>,
+            <code>:2219-2223</code>). The backlog simply ages, for up to 7 days by default.
+          </p>
+
+          <h3>The client renews the lease</h3>
+          <p>
+            The Go subscriber's defaults are in <code>subscriber.go:167-174</code>: extend each lease for up to 60 minutes
+            (<code>MaxExtension</code>), allow 1,000 outstanding messages and 1 GB, open one StreamingPull stream. The lease
+            arithmetic is in <code>iterator.go</code>: extend 5 s before the deadline (<code>gracePeriod</code>, <code>:46</code>);
+            each extension between 10 s and 10 min, with a 60 s floor when exactly-once is on; exactly-once ack retries give up after
+            600 s (<code>:62-75</code>) <span class="src">from the code</span>. How long to ask for is adaptive,
+            <code>iterator.go:1190-1196</code>:
+          </p>
+<pre><code>func (it *messageIterator) ackDeadline() time.Duration {
+	pt := time.Duration(it.ackTimeDist.Percentile(.99)) * time.Second
+	it.eoMu.RLock()
+	enableExactlyOnce := it.enableExactlyOnceDelivery
+	it.eoMu.RUnlock()
+	return boundedDuration(pt, it.po.minExtensionPeriod, it.po.maxExtensionPeriod, enableExactlyOnce)
+}</code></pre>
+          <p>
+            The client asks for the 99th percentile of its own receive-to-ack times, in whole seconds, each sample clamped to 10 to
+            600 s. The distribution is a fixed 601-bucket histogram, one bucket per second, that only accumulates for the life of
+            the iterator. Nothing decays (<code>distribution.go:60-78</code>). One slow hour early in a process's life keeps its
+            leases long for the rest of it <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            Every received message enters <code>keepAliveDeadlines</code> with now + <code>MaxExtension</code>. The keep-alive tick
+            re-modacks every live entry, silently drops expired ones so the server redelivers them, and reschedules itself at
+            deadline − 5 s (<code>iterator.go:563-588</code>). The first tick fires at 5 s, half the 10 s minimum. Figure
+            {{fig-p4-f3}} is a 27-second callback on a 10-second subscription, timed at the fake.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f3">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One message held 27 s on a 10 s subscription (measured against the fake)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 230" role="img" aria-label="Time axis from 0 to 28 seconds. The callback receives m0 at 0 and holds it until 27 seconds, then acks. The server sees a receipt modack of 10 seconds at plus 0.09 seconds, then modacks of 10 seconds at 4.99, 9.99, 14.99, 19.99 and 24.99 seconds. Each modack extends the lease 10 seconds, so the lease never lapses. The message is delivered once.">
+                <defs>
+                  <marker id="fig-p4-f3-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">CALLBACK</text>
+                <rect x="100" y="34" width="837" height="30" fill="#dfede5" stroke="#367f59"/>
+                <text x="112" y="54" class="svg-sub">holding m0 · callback runs 27 s</text>
+                <text x="944" y="54" class="svg-step">Ack</text>
+                <text x="20" y="96" class="svg-lane">MODACKS</text>
+                <line x1="103" y1="78" x2="103" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="255" y1="78" x2="255" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="410" y1="78" x2="410" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="565" y1="78" x2="565" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="720" y1="78" x2="720" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <line x1="875" y1="78" x2="875" y2="112" stroke="#252525" stroke-width="2.5"/>
+                <text x="108" y="128" class="svg-num">+0.09</text>
+                <text x="260" y="128" class="svg-num">+4.99</text>
+                <text x="415" y="128" class="svg-num">+9.99</text>
+                <text x="570" y="128" class="svg-num">+14.99</text>
+                <text x="725" y="128" class="svg-num">+19.99</text>
+                <text x="880" y="128" class="svg-num">+24.99</text>
+                <text x="20" y="160" class="svg-lane">LEASE</text>
+                <rect x="103" y="146" width="310" height="10" fill="#ece6f3" stroke="#765b98" stroke-dasharray="4 3"/>
+                <rect x="255" y="162" width="310" height="10" fill="#ece6f3" stroke="#765b98" stroke-dasharray="4 3"/>
+                <rect x="410" y="178" width="310" height="10" fill="#ece6f3" stroke="#765b98" stroke-dasharray="4 3"/>
+                <text x="740" y="186" class="svg-note">each modack: 10 s from now</text>
+                <line x1="100" y1="208" x2="960" y2="208" stroke="#252525" stroke-width="1"/>
+                <text x="100" y="224" class="svg-sub">0 s</text>
+                <text x="404" y="224" class="svg-sub">10 s</text>
+                <text x="714" y="224" class="svg-sub">20 s</text>
+                <text x="928" y="224" class="svg-sub">27 s</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>lease.txt</code> (v2.2.1) and <code>lease29.txt</code> (v2.9.0), identical. A receipt modack, then one
+              every deadline − 5 s. The lease is always 5 s ahead of expiry; the message was delivered once. The timing is the
+              client's, the honouring is the fake's.
+            </p>
+          </figure>
+
+          <p>
+            Two details are easy to miss. The stream itself is opened with <code>stream_ack_deadline_seconds</code> set from
+            <code>MaxDurationPerAckExtension</code>, which defaults to 0, so the client sends 60 s, not the subscription's configured
+            deadline (<code>pullstream.go:72-77</code>, <a href="../no-broker/#D59">D59</a>) <span class="src">from the code</span>. And the client's flow control
+            is not the lease. Flow control is enforced twice: the limits go to the server on the first request, and
+            <code>Receive</code> runs its own blocking controller too (<code>subscriber.go:270-279</code>). The client's controller
+            counts only <code>len(msg.Data)</code>, not attributes, and releases a slot when the callback returns, not when the ack
+            is sent. A callback that returns without acking frees its slot while the message stays leased (<a href="../no-broker/#D55">D55</a>). With
+            <code>NumGoroutines</code> above 1, each stream asks the server for the full quota the client admits once; the package
+            docs say to turn on the v2.5.0 <code>EnablePerStreamFlowControl</code>, which "will default to true in the next major
+            version" (<a href="../no-broker/#D108">D108</a>).
+          </p>
+          <p>
+            The client surfaces the attempt count as a nil-able <code>*int</code>, set only when the server reports a positive value,
+            which means only when a dead-letter policy exists (<code>message.go:84-94</code>) <span class="src">from the code</span>.
+            A handler that wants to know "is this a redelivery?" gets nil on a plain subscription. The lease, renewed or not, says
+            nothing about how many times the message has been lent before.
+          </p>
+          <p>
+            When the flow-control wait is cancelled, the rest of the pulled batch is nacked at once
+            (<code>subscriber.go:381-388</code>). A lease, then, ends three ways: an ack, a nack, or silence. The next section
+            follows the first two out of the process.
+          </p>

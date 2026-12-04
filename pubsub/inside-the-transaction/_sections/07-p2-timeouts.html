@@ -1,0 +1,104 @@
+          <h2 id="p2-timeouts"><span class="secnum">{{S}}</span>No timeout frees a blocked listener</h2>
+          <p>
+            An operator's first thought for a stuck session is a timeout. Postgres has three that sound right:
+            <code>transaction_timeout</code>, <code>idle_in_transaction_session_timeout</code> and
+            <code>idle_session_timeout</code>. None of them frees a listener blocked on a client that does not read. The reason is
+            one function. A blocked socket write, when its latch is set, calls <code>ProcessClientWriteInterrupt(true)</code> and
+            retries (<code>be-secure.c:347-368</code>). That function acts on one thing only. <code>postgres.c:564-575</code>:
+          </p>
+<pre><code>	if (ProcDiePending)
+	{
+		/*
+		 * We're dying.  If it's not possible to write, then we should handle
+		 * that immediately, else a stuck client could indefinitely delay our
+		 * response to the signal.  If we haven't tried to write yet, make
+		 * sure the process latch is set, so that if the write would block
+		 * then we'll come back here and die.  If we're done writing, also
+		 * make sure the process latch is set, as we might've undesirably
+		 * cleared it while writing.
+		 */
+		if (blocked)</code></pre>
+          <p>
+            <code>ProcDiePending</code> is SIGTERM, which is what <code>pg_terminate_backend</code> sends. Query cancel and all
+            three timeouts only set a pending flag and the latch; the FATAL is raised later, by <code>ProcessInterrupts</code>,
+            which a blocked write never calls (<code>postinit.c:1419-1424</code>, <code>postgres.c:3570-3580</code>)
+            <span class="src">from the code</span>. Each timeout has a second reason of its own:
+          </p>
+          <ul>
+            <li><code>idle_in_transaction_session_timeout</code> is armed only when the main loop is about to send
+              ReadyForQuery inside a transaction block (<code>postgres.c:4675-4687</code>). An idle listener is outside one, and the
+              server's delivery transaction starts later, from inside the client read. It never arms.</li>
+            <li><code>transaction_timeout</code> is armed by <code>StartTransaction</code> for every transaction
+              (<code>xact.c:2272-2274</code>), so it covers regime A's delivery pass, which the documentation's wording, explicit
+              transactions and single statements, does not mention (<a href="../no-broker/#D94">D94</a>, class C). In
+              regime B the pass has already committed. Nothing is pending.</li>
+            <li><code>idle_session_timeout</code> is armed when an idle session sends ReadyForQuery and disarmed only after the
+              next client message is read (<code>postgres.c:4733-4739</code>, <code>:4795-4796</code>). Receiving notifications
+              does not touch it.</li>
+          </ul>
+          <p>
+            Round 2 set each one to 2 s on the listener session only and ran both regimes on 19.0 and 18.7
+            (<code>r2lab.py regime 19|18</code>) <span class="recon">measured here</span>. Figure {{fig-p2-f9}} is the result.
+          </p>
+
+          <figure class="figure" id="fig-p2-f9">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">What frees a listener blocked on a client that does not read (2 s settings, 19.0 and 18.7 alike)</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead>
+                  <tr><th>Setting or action</th><th>A, blocked</th><th>A, after drain</th><th>B, blocked</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>idle_<wbr/>in_<wbr/>transaction_<wbr/>session_<wbr/>timeout</td>
+                    <td style="background: var(--red-soft)">never fires</td>
+                    <td style="background: var(--red-soft)">never fires</td>
+                    <td style="background: var(--red-soft)">never fires, nor on a later NOTIFY</td></tr>
+                  <tr><td>transaction_<wbr/>timeout</td>
+                    <td style="background: var(--red-soft)">not for 8.6 s blocked</td>
+                    <td style="background: var(--orange-soft)">FATAL 25P04, 2.0 s after the drain began, while idle</td>
+                    <td style="background: var(--red-soft)">never fires; survives the drain</td></tr>
+                  <tr><td>idle_<wbr/>session_<wbr/>timeout</td>
+                    <td style="background: var(--red-soft)">not while blocked</td>
+                    <td style="background: var(--orange-soft)">alive 14.7 s later; 57P05 only on a later NOTIFY</td>
+                    <td style="background: var(--orange-soft)">killed at 2.0 s, before it got stuck</td></tr>
+                  <tr><td>pg_<wbr/>terminate_<wbr/>backend</td>
+                    <td style="background: var(--green-soft)">frees it in 0.1 s</td>
+                    <td>not needed</td>
+                    <td style="background: var(--green-soft)">frees it in 0.1 s</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              A and B are the two regimes of §06. Red: no effect. Orange: the timeout acts, late or at the wrong session. Green: frees the stuck listener, and queue
+              usage returns to 0. Only termination works while the client is not reading. <code>statement_timeout</code> was not
+              tested.
+            </p>
+          </figure>
+
+          <p>
+            The <code>transaction_timeout</code> case looks like a stale flag but is not one. Sampling the drain every 0.25 s, the
+            regime-A listener was back in <code>ClientRead</code> with no transaction 0.26 s into the drain, and was terminated
+            "due to transaction timeout" 2.0 s after the drain began. The delivery transaction really had run past 2 s; the flag
+            was set then, and nothing acted on it until a later SIGALRM set the latch. <code>timeout.c</code> leaves the kernel
+            interval timer armed when a timeout is disabled, and its handler always ends <code>timeout.c:374-377</code>:
+          </p>
+<pre><code>	 * SIGALRM is always cause for waking anything waiting on the process
+	 * latch.
+	 */
+	SetLatch(MyLatch);</code></pre>
+          <p>
+            A re-run with 3.5 s killed the listener 3.53 s after the drain, which ties the delay to the timer armed by the next
+            delivery pass <span class="recon">measured here</span>. The timeout was real; its enforcement was late. The register
+            files the whole row as <a href="../no-broker/#D92">D92</a>, class D, unchanged on master as of 2026-12-04.
+          </p>
+          <p>
+            <code>idle_session_timeout</code> has the opposite problem. Its documentation defines idle as "waiting for a client
+            query", which a LISTEN-only session always is. A healthy listener that read one notification every 0.5 s and sent no
+            query was killed at exactly 2.0 s with 57P05 on both versions; the other two timeouts left it alive for 6 s
+            (<code>r2lab.py idlectl 19|18</code>) <span class="recon">measured here</span>. Neither that setting's entry nor the
+            LISTEN page warns about it (<a href="../no-broker/#D93">D93</a>). The practical answer is monitoring: a
+            listener in <code>ClientWrite</code> while usage climbs, then <code>pg_terminate_backend</code>.
+          </p>

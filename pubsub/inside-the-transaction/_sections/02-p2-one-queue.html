@@ -1,0 +1,186 @@
+          <h2 id="p2-one-queue"><span class="secnum">{{S}}</span>One queue for the whole instance</h2>
+          <p>
+            At commit the pending list goes into the queue. There is exactly one. The header of <code>async.c</code> says so in its
+            second rule (<code>async.c:21-25</code>):
+          </p>
+<pre><code> * 2. There is one central queue in disk-based storage (directory pg_notify/),
+ *	  with actively-used pages mapped into shared memory by the slru.c module.
+ *	  All notification messages are placed in the queue and later read out
+ *	  by listening backends.  The single queue allows us to guarantee that
+ *	  notifications are received in commit order.</code></pre>
+          <p>
+            One queue serves every database in the instance. Notifications are database-local only by filtering: each entry
+            carries the sender's database OID, and listeners in other databases skip it (<code>async.c:27-30</code>). So all
+            databases share one capacity. Matching is done by readers too. Every listening backend scans every entry, compares the
+            database OID, then its own channel list, and skips what does not match (<code>async.c:38-44</code>)
+            <span class="src">from the code</span>. The writer never decides who gets an entry; it decides only whom to wake,
+            which is §04.
+          </p>
+          <p>
+            The queue is an SLRU: pages handled by <code>slru.c</code>, Postgres's simple least-recently-used page cache module. It is
+            registered as <code>notify</code> in directory <code>pg_notify</code> with <code>notify_buffers</code> slots and
+            <code>SYNC_HANDLER_NONE</code> (<code>async.c:811-820</code>). Nothing is fsync'd and nothing is WAL-logged. At every
+            start, shared-memory init deletes the directory's contents: <code>SlruScanDirectory(NotifyCtl,
+            SlruScanDirCbDeleteAll, NULL)</code> (<code>async.c:852</code>). The header gives the reason in one line:
+            notifications "are not expected to survive database crashes" (<code>async.c:34-36</code>)
+            <span class="src">from the code</span>. No crash test was run here; none is needed to know the queue is gone after one.
+          </p>
+
+          <h3>An entry</h3>
+          <p>
+            An entry is a 16-byte header followed by two C strings. <code>async.c:216-223</code>:
+          </p>
+<pre><code>typedef struct AsyncQueueEntry
+{
+	int			length;			/* total allocated length of entry */
+	Oid			dboid;			/* sender's database OID */
+	TransactionId xid;			/* sender's XID */
+	int32		srcPid;			/* sender's PID */
+	char		data[NAMEDATALEN + NOTIFY_PAYLOAD_MAX_LENGTH];
+} AsyncQueueEntry;</code></pre>
+          <p>
+            The struct is declared at its maximum size, but entries are written at their real length:
+            <code>AsyncQueueEntryEmptySize</code> plus channel plus payload, rounded up to 4 bytes
+            (<code>async.c:2000-2005</code>). The XID is the top-level transaction's, which is why PreCommit_Notify assigns one if
+            the transaction had none. A reader needs it to decide whether the sender committed. There is no message id, no
+            sequence number and no timestamp.
+          </p>
+          <p>
+            Pages are filled to the last byte. When the next entry will not fit, the writer pads the rest of the page with a
+            dummy entry whose database is <code>InvalidOid</code>, so every reader skips it (<code>async.c:2012-2016</code>).
+            Since November 2025 the dummy also carries <code>InvalidTransactionId</code>, so VACUUM's XID freezer has nothing to
+            do with it (<code>async.c:2084-2093</code>) <span class="src">from the code</span>. The payload limit follows from the
+            page. <code>async.c:194-202</code>:
+          </p>
+<pre><code>/*
+ * Maximum size of a NOTIFY payload, including terminating NULL.  This
+ * must be kept small enough so that a notification message fits on one
+ * SLRU page.  The magic fudge factor here is noncritical as long as it's
+ * more than AsyncQueueEntryEmptySize --- we make it significantly bigger
+ * than that, so changes in that data structure won't affect user-visible
+ * restrictions.
+ */
+#define NOTIFY_PAYLOAD_MAX_LENGTH	(BLCKSZ - NAMEDATALEN - 128)</code></pre>
+          <p>
+            With 8,192-byte blocks and <code>NAMEDATALEN</code> 64, that is 8,000 bytes including the NUL, so the longest payload
+            is 7,999. The lab agreed: <code>payload 7999 bytes: OK</code>, <code>payload 8000 bytes: 22023 payload string too
+            long</code> <span class="recon">measured here</span>. A notification never spans two pages.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-f1">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The one queue: SLRU pages from tail to head, entries from two databases, and a cursor per listener</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 420" role="img" aria-label="Five queue pages from tail to head. Entries from database app are blue, from database reports green, and grey dummy entries pad the ends of pages. Three listener cursors sit below: listener A in database app, behind on page 12; listeners B and C at the head on page 16. The tail is the minimum cursor, at listener A. Below, one entry is expanded: length, dboid, xid and srcPid, four bytes each, then the channel and payload strings and padding to four bytes.">
+                <defs><marker id="fig-p2-f1-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker></defs>
+                <text x="40" y="22" class="svg-lane">PG_NOTIFY: ONE SLRU QUEUE FOR EVERY DATABASE IN THE INSTANCE</text>
+                <text x="40" y="58" class="svg-sub">page 12</text>
+                <text x="224" y="58" class="svg-sub">page 13</text>
+                <text x="408" y="58" class="svg-sub">page 14</text>
+                <text x="592" y="58" class="svg-sub">page 15</text>
+                <text x="776" y="58" class="svg-sub">page 16</text>
+                <rect x="40" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="224" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="408" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="592" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="776" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="44" y="84" width="54" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="49" y="108" class="svg-sub">orders</text>
+                <rect x="102" y="84" width="46" height="40" fill="#dfede5" stroke="#367f59"/>
+                <text x="107" y="108" class="svg-sub">sales</text>
+                <rect x="152" y="84" width="46" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="159" y="108" class="svg-sub">jobs</text>
+                <rect x="201" y="84" width="12" height="40" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <rect x="228" y="84" width="92" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="235" y="108" class="svg-sub">orders</text>
+                <rect x="324" y="84" width="72" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="331" y="108" class="svg-sub">orders</text>
+                <rect x="412" y="84" width="56" height="40" fill="#dfede5" stroke="#367f59"/>
+                <text x="419" y="108" class="svg-sub">sales</text>
+                <rect x="472" y="84" width="50" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="481" y="108" class="svg-sub">jobs</text>
+                <rect x="526" y="84" width="54" height="40" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="531" y="108" class="svg-sub">dummy</text>
+                <rect x="596" y="84" width="128" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="603" y="102" class="svg-sub">orders</text>
+                <text x="603" y="117" class="svg-sub">7,999-byte payload</text>
+                <rect x="728" y="84" width="36" height="40" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <rect x="780" y="84" width="46" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="787" y="108" class="svg-sub">jobs</text>
+                <rect x="830" y="84" width="54" height="40" fill="#dfede5" stroke="#367f59"/>
+                <text x="836" y="108" class="svg-sub">sales</text>
+                <text x="896" y="108" class="svg-sub">zeroed</text>
+                <line x1="150" y1="30" x2="150" y2="150" stroke="#d98226" stroke-width="2"/>
+                <text x="156" y="40" class="svg-step" fill="#d98226">TAIL = min(cursors)</text>
+                <line x1="888" y1="30" x2="888" y2="150" stroke="#d98226" stroke-width="2"/>
+                <text x="882" y="40" class="svg-step" fill="#d98226" text-anchor="end">HEAD</text>
+                <line x1="150" y1="196" x2="150" y2="152" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f1-st)"/>
+                <text x="40" y="214" class="svg-step">A · db app · LISTEN jobs</text>
+                <text x="40" y="230" class="svg-sub">in an open transaction: not reading</text>
+                <line x1="884" y1="196" x2="884" y2="152" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f1-st)"/>
+                <line x1="892" y1="196" x2="892" y2="152" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f1-st)"/>
+                <text x="960" y="214" class="svg-step" text-anchor="end">B · db app · LISTEN orders</text>
+                <text x="960" y="230" class="svg-step" text-anchor="end">C · db reports · LISTEN sales</text>
+                <text x="960" y="246" class="svg-sub" text-anchor="end">caught up: at the head</text>
+                <text x="40" y="284" class="svg-lane">ONE ENTRY, WRITTEN AT ITS REAL LENGTH (ROUNDED TO 4 BYTES)</text>
+                <rect x="40" y="298" width="96" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="50" y="318" class="svg-step">length</text>
+                <text x="50" y="336" class="svg-sub">int · 4 B</text>
+                <rect x="136" y="298" width="96" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="146" y="318" class="svg-step">dboid</text>
+                <text x="146" y="336" class="svg-sub">Oid · 4 B</text>
+                <rect x="232" y="298" width="96" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="242" y="318" class="svg-step">xid</text>
+                <text x="242" y="336" class="svg-sub">top-level · 4 B</text>
+                <rect x="328" y="298" width="96" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="338" y="318" class="svg-step">srcPid</text>
+                <text x="338" y="336" class="svg-sub">int32 · 4 B</text>
+                <rect x="424" y="298" width="170" height="48" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="434" y="318" class="svg-step">channel\0</text>
+                <text x="434" y="336" class="svg-sub">at most 63 bytes + NUL</text>
+                <rect x="594" y="298" width="290" height="48" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="604" y="318" class="svg-step">payload\0</text>
+                <text x="604" y="336" class="svg-sub">at most 7,999 bytes + NUL</text>
+                <rect x="884" y="298" width="68" height="48" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="892" y="326" class="svg-sub">pad</text>
+                <text x="40" y="364" class="svg-sub">16-byte header</text>
+                <line x1="40" y1="352" x2="424" y2="352" stroke="#d98226" stroke-width="1"/>
+                <text x="40" y="400" class="svg-note">Schematic: entry widths are not to scale. Grey dashed boxes are dummy entries (InvalidOid) that pad a page's end.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Every database writes into the same pages, and every reader filters by database and channel. The tail is the
+              smallest cursor, so the one listener that stopped reading decides how much of the queue must be kept. Layout from
+              the code; widths schematic.
+            </p>
+          </figure>
+
+          <h3>How full is full</h3>
+          <p>
+            Fullness is counted in pages. <code>asyncQueueIsFull</code> subtracts the tail page from the head page and compares
+            with <code>max_notify_queue_pages</code> (<code>async.c:1944-1948</code>). The default is 1,048,576 pages: 8 GB at
+            8 KB. The minimum is 64, and the setting is postmaster-only, fixed at start (<code>guc_parameters.dat:2039-2044</code>).
+            PG 17 introduced the setting, with a default equal to the old fixed 8 GB limit, and switched to 64-bit page numbers,
+            so the wraparound handling of older releases is gone (commit <code>2cdf131c46</code>). <code>notify_buffers</code>
+            sets how many pages are cached in shared memory: default 16, which the lab's server reported as <code>128kB</code>
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The tail is a cursor, not a page. When a page fills, the writer zero-fills the next one and, when that page's number is a multiple
+            of <code>QUEUE_CLEANUP_DELAY</code> (4), sets <code>tryAdvanceTail</code> (<code>async.c:2097-2131</code>).
+            Advancing it, one backend at a time, sets the logical tail to the minimum read position over all listeners and
+            truncates files only at an SLRU segment boundary (<code>async.c:2875-2920</code>).
+            <code>pg_notification_queue_usage()</code> first tries that advance, then returns occupied pages over the cap
+            (<code>async.c:2155-2185</code>). The same constant of 4 pages is also the distance an uninterested listener must
+            fall behind before a sender wakes it, and the comment asks that it stay below <code>notify_buffers</code>, so lagging
+            readers catch up before their pages leave the cache (<code>async.c:271-283</code>).
+          </p>
+          <p>
+            The writer is careful about failure. It holds <code>NotifyQueueLock</code> and the SLRU bank lock while it copies,
+            works on a local copy of the head so that a failed page allocation, out of disk for example, never advances the shared
+            head, and simply forgets what it wrote if it fails, because its transaction rolls back (<code>async.c:2036-2057</code>)
+            <span class="src">from the code</span>. Figure {{fig-p2-f1}} puts it together: one listener behind the head holds every
+            page after it, whichever database wrote them. §06 is what happens when that reaches the cap.
+          </p>

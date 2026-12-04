@@ -1,0 +1,216 @@
+          <h2 id="p2-reading"><span class="secnum">{{S}}</span>A listener reads only when idle</h2>
+          <p>
+            The signal does not deliver anything. It marks work to do. The handler for <code>PROCSIG_NOTIFY_INTERRUPT</code> sets
+            one flag, <code>notifyInterruptPending</code>; the generic SIGUSR1 handler sets the process latch; the real work waits
+            for a safe point (<code>async.c:2552-2559</code>). The safe point is checked first thing.
+            <code>async.c:2577-2581</code>:
+          </p>
+<pre><code>void
+ProcessNotifyInterrupt(bool flush)
+{
+	if (IsTransactionOrTransactionBlock())
+		return;					/* not really idle */</code></pre>
+          <p>
+            A listener inside a transaction, or busy running a query, receives nothing until it is idle again
+            <span class="src">from the code</span>. There are two idle points. Just before <code>ReadyForQuery</code> at the end of
+            a command, <code>PostgresMain</code> delivers pending notifications without an extra flush, so the client sees them
+            before it sees the command finish (<code>postgres.c:4692-4701</code>). And while the backend is blocked reading the
+            next command, the latch interrupts the read and <code>ProcessClientReadInterrupt</code> calls
+            <code>ProcessNotifyInterrupt(true)</code> (<code>postgres.c:518-529</code>). That second path is the one an idle
+            listener lives on. The documentation states the same contract from the other side: a listener inside a transaction
+            gets notifications only after its own transaction ends, so keep transactions short
+            <span class="src">from the docs</span>.
+          </p>
+
+          <h3>The read is a transaction</h3>
+          <p>
+            Reading the queue starts its own transaction, sets the process title to <code>notify interrupt</code>, reads, commits,
+            and only then flushes the socket, and only on the idle-read path (<code>async.c:3067-3084</code>). Inside,
+            <code>asyncQueueReadAllNotifications</code> takes <code>NotifyQueueLock</code> shared just long enough to clear its
+            wakeup-pending flag, record the current head as its stop point and set <code>isAdvancing</code>, which tells senders not
+            to move its cursor. Then it lets go and reads with no queue lock at all; any later head movement brings a later signal
+            (<code>async.c:2605-2620</code>). 18.7 has neither field <span class="src">from the code</span>.
+          </p>
+          <p>
+            Whether a sender committed is decided against a snapshot, registered once for the whole pass with
+            <code>RegisterSnapshot(GetLatestSnapshot())</code> (<code>async.c:2661</code>). Each entry from another database is
+            skipped. For the rest, an entry from a transaction still in progress according to the snapshot
+            (<code>XidInMVCCSnapshot</code>, <code>async.c:2770</code>) stops the scan, and the cursor backs up so the entry is
+            re-read next time. Otherwise the sender's fate decides. <code>async.c:2810-2821</code>:
+          </p>
+<pre><code>			if (TransactionIdDidCommit(qe-&gt;xid))
+			{
+				memcpy(local_buf_end, qe, qe-&gt;length);
+				local_buf_end += qe-&gt;length;
+			}
+			else
+			{
+				/*
+				 * The source transaction aborted or crashed, so we just
+				 * ignore its notifications.
+				 */
+			}</code></pre>
+          <p>
+            The order matters: the snapshot test runs before
+            <code>TransactionIdDidCommit</code>, so a reader never returns a message from a transaction its snapshot cannot see yet.
+            An entry from a transaction still committing stops the scan. Because the global lock of §03 is held until after
+            commit, such an entry can only sit at the head <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            Each page is handled in two steps. Matching-database committed entries are copied into an 8 KB stack buffer while the
+            SLRU bank lock is held, read-only; the lock is released; then each copy is checked with <code>IsListeningOn</code> and
+            sent (<code>async.c:2739-2748</code>, <code>:2827-2848</code>). The network write never happens under an SLRU lock.
+            The listener's shared read position is published once, at the end of the whole pass, and the snapshot is released only
+            then (<code>async.c:2700-2716</code>) <span class="src">from the code</span>. Both facts come back in §06.
+          </p>
+          <p>
+            Two guarantees, and one warning, are written into this function. If sending to the client raises any ERROR, an
+            encoding failure for example, <code>ExitOnAnyError</code> turns it into FATAL and closes the connection, rather than
+            dropping one notification or resending it forever; that changed in late 2025, commit <code>1b4699090e</code>
+            (<code>async.c:2663-2684</code>). And the long comment above the snapshot spells out a race the code cannot close: a
+            client that LISTENs and reads table state in the same transaction can miss a notification about a concurrent change.
+            "Applications must commit a LISTEN before inspecting database state" (<code>async.c:2649-2652</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>The message on the wire</h3>
+          <p>
+            Each match becomes one protocol message. <code>NotifyMyFrontEnd</code>, <code>async.c:3102-3106</code>:
+          </p>
+<pre><code>		pq_beginmessage(&amp;buf, PqMsg_NotificationResponse);
+		pq_sendint32(&amp;buf, srcPid);
+		pq_sendstring(&amp;buf, channel);
+		pq_sendstring(&amp;buf, payload);
+		pq_endmessage(&amp;buf);</code></pre>
+          <p>
+            The next line is a comment: "we do not do pq_flush() here". The message goes into the backend's 8,192-byte output
+            buffer and leaves with whatever is flushed next. The type byte is <code>'A'</code>, distinct from a notice's
+            <code>'N'</code> (<code>protocol.h:41</code>). A logging proxy in front of a listener captured one, for
+            <code>NOTIFY orders, 'id=42'</code> <span class="recon">measured here</span>:
+          </p>
+
+          <figure class="figure" id="fig-p2-f4">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One NotificationResponse, 22 bytes, as captured on loopback</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 700 250" role="img" aria-label="Twenty-two bytes in a row. Byte 0x41, the letter A, is the message type. The next four bytes, 00 00 00 15, are the length 21, which counts itself but not the type. The next four, 00 0c 50 d1, are the sender's backend PID 807121. Then seven bytes spell orders and a NUL, the channel, and six bytes spell id=42 and a NUL, the payload.">
+                <text x="20" y="22" class="svg-lane">'A' NOTIFICATIONRESPONSE · NOTIFY orders, 'id=42'</text>
+                <text x="20" y="50" class="svg-sub">type 0x41 = 'A'</text>
+                <line x1="35" y1="56" x2="35" y2="66" stroke="#d98226" stroke-width="1"/>
+                <rect x="20" y="68" width="30" height="34" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="35" y="90" class="svg-sub" text-anchor="middle">41</text>
+                <rect x="50" y="68" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="65" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="80" y="68" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="95" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="110" y="68" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="125" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="140" y="68" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="155" y="90" class="svg-sub" text-anchor="middle">15</text>
+                <rect x="170" y="68" width="30" height="34" fill="#ece6f3" stroke="#765b98"/>
+                <text x="185" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="200" y="68" width="30" height="34" fill="#ece6f3" stroke="#765b98"/>
+                <text x="215" y="90" class="svg-sub" text-anchor="middle">0c</text>
+                <rect x="230" y="68" width="30" height="34" fill="#ece6f3" stroke="#765b98"/>
+                <text x="245" y="90" class="svg-sub" text-anchor="middle">50</text>
+                <rect x="260" y="68" width="30" height="34" fill="#ece6f3" stroke="#765b98"/>
+                <text x="275" y="90" class="svg-sub" text-anchor="middle">d1</text>
+                <rect x="290" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="305" y="90" class="svg-sub" text-anchor="middle">6f</text>
+                <rect x="320" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="335" y="90" class="svg-sub" text-anchor="middle">72</text>
+                <rect x="350" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="365" y="90" class="svg-sub" text-anchor="middle">64</text>
+                <rect x="380" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="395" y="90" class="svg-sub" text-anchor="middle">65</text>
+                <rect x="410" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="425" y="90" class="svg-sub" text-anchor="middle">72</text>
+                <rect x="440" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="455" y="90" class="svg-sub" text-anchor="middle">73</text>
+                <rect x="470" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="485" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="500" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="515" y="90" class="svg-sub" text-anchor="middle">69</text>
+                <rect x="530" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="545" y="90" class="svg-sub" text-anchor="middle">64</text>
+                <rect x="560" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="575" y="90" class="svg-sub" text-anchor="middle">3d</text>
+                <rect x="590" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="605" y="90" class="svg-sub" text-anchor="middle">34</text>
+                <rect x="620" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="635" y="90" class="svg-sub" text-anchor="middle">32</text>
+                <rect x="650" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="665" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <text x="305" y="120" class="svg-sub" text-anchor="middle">o</text>
+                <text x="335" y="120" class="svg-sub" text-anchor="middle">r</text>
+                <text x="365" y="120" class="svg-sub" text-anchor="middle">d</text>
+                <text x="395" y="120" class="svg-sub" text-anchor="middle">e</text>
+                <text x="425" y="120" class="svg-sub" text-anchor="middle">r</text>
+                <text x="455" y="120" class="svg-sub" text-anchor="middle">s</text>
+                <text x="485" y="120" class="svg-sub" text-anchor="middle">\0</text>
+                <text x="515" y="120" class="svg-sub" text-anchor="middle">i</text>
+                <text x="545" y="120" class="svg-sub" text-anchor="middle">d</text>
+                <text x="575" y="120" class="svg-sub" text-anchor="middle">=</text>
+                <text x="605" y="120" class="svg-sub" text-anchor="middle">4</text>
+                <text x="635" y="120" class="svg-sub" text-anchor="middle">2</text>
+                <text x="665" y="120" class="svg-sub" text-anchor="middle">\0</text>
+                <path d="M52,134 L52,140 L168,140 L168,134" fill="none" stroke="#252525" stroke-width="1"/>
+                <text x="56" y="160" class="svg-step">length 21</text>
+                <text x="56" y="176" class="svg-sub">Int32, counts</text>
+                <text x="56" y="190" class="svg-sub">itself</text>
+                <path d="M172,134 L172,140 L288,140 L288,134" fill="none" stroke="#252525" stroke-width="1"/>
+                <text x="176" y="160" class="svg-step">PID 807121</text>
+                <text x="176" y="176" class="svg-sub">Int32, sender's</text>
+                <text x="176" y="190" class="svg-sub">backend</text>
+                <path d="M292,134 L292,140 L498,140 L498,134" fill="none" stroke="#252525" stroke-width="1"/>
+                <text x="296" y="160" class="svg-step">channel</text>
+                <text x="296" y="176" class="svg-sub">String, NUL-terminated</text>
+                <path d="M502,134 L502,140 L678,140 L678,134" fill="none" stroke="#252525" stroke-width="1"/>
+                <text x="506" y="160" class="svg-step">payload</text>
+                <text x="506" y="176" class="svg-sub">String, NUL-terminated</text>
+                <text x="20" y="230" class="svg-note">No sequence number, no transaction id, no timestamp: the PID is the only field a client can tell senders apart by.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Bytes from one capture on PostgreSQL 19.0; field layout from the protocol chapter. The PID field equalled the
+              publishing session's backend PID. A notification carries who sent it, where, and what, and nothing that orders or
+              identifies it.
+            </p>
+          </figure>
+
+          <p>
+            The protocol chapter says a NotificationResponse is currently sent only outside a transaction, possibly just before
+            ReadyForQuery, and tells clients to accept one at any point anyway <span class="src">from the docs</span>. On the
+            client, libpq parses each <code>'A'</code> into a <code>malloc</code>'d <code>PGnotify</code> and appends it to a
+            per-connection linked list with no bound, which the application drains with <code>PQnotifies()</code>; on
+            out-of-memory it drops the connection rather than lose one (<code>fe-protocol3.c:1657-1705</code>). An application that
+            never calls <code>PQnotifies</code> grows that list forever: <a href="../no-broker/#D32">D32</a>, class D.
+          </p>
+
+          <h3>A listener that waits for a safe snapshot</h3>
+          <p>
+            The delivery transaction is an ordinary transaction, so it inherits the session's defaults: isolation level, read-only,
+            deferrable. In a SERIALIZABLE READ ONLY DEFERRABLE transaction the first snapshot comes from <code>GetSafeSnapshot</code>,
+            which waits until no concurrent serializable transaction could make it unsafe (<code>snapmgr.c:316-319</code>,
+            <code>predicate.c:1633-1634</code>). Which transactions count is decided in <code>predicate.c:1795-1818</code>: every
+            active serializable transaction not declared READ ONLY, whether or not it has written anything
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The lab set a listener's session defaults to all three and held another session in an open SERIALIZABLE transaction
+            that only ran a SELECT (<code>r2lab.py serial 19</code>). After 2 s the listener had received nothing, sat in wait
+            event <code>IPC/SafeSnapshot</code> with an open transaction and an xmin, and
+            <code>pg_safe_snapshot_blocking_pids</code> named the blocker. The notification arrived within 0.05 s of the blocker's
+            COMMIT. With a READ COMMITTED blocker, a SERIALIZABLE READ ONLY blocker, or a listener without the deferrable defaults,
+            it arrived at once. 18.7 behaved the same <span class="recon">measured here</span>. While it waits, the listener is
+            mid-read, so senders neither advance nor re-signal it, and it pins the queue tail (<code>async.c:2335</code>).
+          </p>
+          <p>
+            Master fixed this with commit <code>6e9e5681b8</code> (2026-10-26), which gives the reader a plain snapshot. It was
+            explicitly not back-patched: 19.0 and 18.7 both carry the wait, and neither stable branch had the fix on 2026-12-04.
+            The fix's message says the reader could be "blocked by any long-running concurrent transaction"; measured, only a
+            serializable one not declared READ ONLY does it (<a href="../no-broker/#D36">D36</a>, class D, fixed on
+            master only).
+          </p>

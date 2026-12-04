@@ -1,0 +1,227 @@
+          <h2 id="p2-full-queue"><span class="secnum">{{S}}</span>When the queue fills, the publisher pays</h2>
+          <p>
+            Redis and NATS core give each subscriber its own buffer and cut the subscriber when it overflows. Postgres has no
+            per-listener buffer to overflow. Every listener reads the same pages, and pages are freed only behind the slowest
+            reader. <code>asyncQueueAdvanceTail</code>, <code>async.c:2895-2901</code>:
+          </p>
+<pre><code>	min = QUEUE_HEAD;
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
+	{
+		Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
+		min = QUEUE_POS_MIN(min, QUEUE_BACKEND_POS(i));
+	}
+	QUEUE_TAIL = min;</code></pre>
+          <p>
+            The minimum runs over every registered listener in every database. In 19 a listener that never reads pins the tail only
+            once its position falls behind what senders write: it listens on a notified channel, or it was already behind. An idle
+            listener on other channels is advanced by the senders, as §04 showed <span class="src">from the code</span>. Nothing
+            is dropped, ever. The only lever left is the one in the publisher's loop from §03: <code>asyncQueueIsFull()</code>
+            runs under <code>NotifyQueueLock</code> before every page, and its ERROR, SQLSTATE 54000, lands in
+            <code>PreCommit_Notify</code> of whoever is committing a NOTIFY (<code>async.c:1331-1344</code>). That transaction
+            aborts, and anything else it wrote is rolled back with it <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Measured: which listener pins it</h3>
+          <p>
+            The lab shrank the queue to 128 pages and sent notifications of about one page each, in batches of ten, while a
+            second session LISTENed and then sat in an open transaction (<code>QPAGES=128 run.sh fill</code>,
+            <code>out_queue.txt</code>) <span class="recon">measured here</span>. With the stuck listener on the notified channel,
+            usage went 0.3125, 0.625, 0.9375 after 40, 80 and 120 notifications; one <code>NOTIFY queue is 50% full</code> warning
+            named its PID; the thirteenth batch's COMMIT failed with 54000. Ending the listener's transaction dropped usage to 0.
+            The same stuck listener on a different channel left usage at 0.0000 through 400 notifications.
+          </p>
+          <p>
+            A third run used a listener whose client never reads its socket, with 7.9 KB payloads and a 1,024-page cap
+            (<code>QPAGES=1024 BATCHES=72 run.sh blocked</code>). For 180 notifications nothing happened. Then the kernel
+            buffers, somewhere around 1.4–1.9 MB, were full, and usage climbed from 0.0195 at 240 to 0.4883 at 720. Draining
+            5.7 MB from the socket returned it to 0. Figure {{fig-p2-f5}} plots the three.
+          </p>
+
+          <figure class="figure" id="fig-p2-f5">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Queue usage as notifications are sent, for three kinds of stuck listener</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 700 330" role="img" aria-label="Line chart of pg_notification_queue_usage against notifications sent. A listener idle in a transaction on the notified channel climbs from 0 to 0.94 by 120 notifications and hits 1.0 with a COMMIT error at about 130. The same listener on another channel stays at 0 through 400. A listener whose client stops reading stays at 0 until 180, then climbs steadily to 0.49 at 720.">
+                <text x="20" y="22" class="svg-lane">PG_NOTIFICATION_QUEUE_USAGE() · POSTGRESQL 19.0</text>
+                <line x1="80" y1="240" x2="660" y2="240" stroke="#b8b8b1" stroke-width="1"/>
+                <line x1="80" y1="40" x2="80" y2="240" stroke="#b8b8b1" stroke-width="1"/>
+                <line x1="80" y1="40" x2="660" y2="40" stroke="#deded9" stroke-width="1" stroke-dasharray="3 3"/>
+                <line x1="80" y1="140" x2="660" y2="140" stroke="#deded9" stroke-width="1" stroke-dasharray="3 3"/>
+                <text x="72" y="244" class="svg-sub" text-anchor="end">0</text>
+                <text x="72" y="144" class="svg-sub" text-anchor="end">0.5</text>
+                <text x="72" y="44" class="svg-sub" text-anchor="end">1.0</text>
+                <text x="80" y="258" class="svg-sub" text-anchor="middle">0</text>
+                <text x="241" y="258" class="svg-sub" text-anchor="middle">200</text>
+                <text x="402" y="258" class="svg-sub" text-anchor="middle">400</text>
+                <text x="563" y="258" class="svg-sub" text-anchor="middle">600</text>
+                <text x="660" y="258" class="svg-sub" text-anchor="middle">720</text>
+                <text x="370" y="276" class="svg-sub" text-anchor="middle">notifications sent</text>
+                <polyline points="80,240 112,177.5 144,115 177,52.5 185,40" fill="none" stroke="#ad4b43" stroke-width="2"/>
+                <circle cx="185" cy="40" r="4" fill="#ad4b43"/>
+                <text x="194" y="56" class="svg-step" fill="#ad4b43">COMMIT fails: 54000</text>
+                <text x="194" y="72" class="svg-sub">idle in transaction, notified channel</text>
+                <polyline points="80,240 402,240" fill="none" stroke="#367f59" stroke-width="2"/>
+                <text x="250" y="230" class="svg-sub">same listener, other channel: 0.0000</text>
+                <polyline points="80,240 225,240 273,236.1 322,224.4 370,212.7 418,200.9 467,189.2 515,177.5 563,165.8 612,154.1 660,142.3" fill="none" stroke="#3c6f97" stroke-width="2"/>
+                <text x="470" y="168" class="svg-sub" text-anchor="end">client stopped reading</text>
+                <text x="470" y="182" class="svg-sub" text-anchor="end">(cap 1,024 pages)</text>
+                <text x="20" y="306" class="svg-note">Usage is pages held over the cap; every notification here is about one page. Red and green: cap 128 pages.</text>
+                <text x="20" y="322" class="svg-note">Blue: cap 1,024 pages, flat until the kernel socket buffers filled. Single runs, loopback.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              A stuck listener costs the queue only when it falls behind what senders write. On another channel, 19 advances it
+              for free; on the notified channel, or behind a client that does not read, it holds every page written after it,
+              and the publisher's COMMIT is what fails.
+            </p>
+          </figure>
+
+          <p>
+            The collection's cross-system harness made the same point next to Redis and NATS: one healthy listener, one whose
+            client stopped reading, the cap at its 64-page minimum, 1 KiB payloads. After 2,177 committed NOTIFYs every further
+            one failed at COMMIT, 223 times before the harness stopped. Nothing committed was lost to anyone. The healthy listener
+            got exactly 2,177; the stalled one, once it read, got all 2,177 too, and its connection stayed open. The failed
+            NOTIFYs reached no one, because their transactions aborted. Single run <span class="recon">measured here</span>. That
+            is <a href="../no-broker/#D27">D27</a>, class D: one listener on a notified channel that does not read makes
+            every NOTIFY in the instance fail once the queue fills.
+          </p>
+
+          <h3>The warning names the wrong thing</h3>
+          <p>
+            From 50% full, every sender's <code>asyncQueueFillWarning</code> warns, at most once every 5 s for the whole instance
+            (<code>QUEUE_FULL_WARN_INTERVAL</code>, <code>async.c:382</code>). It finds the listener at the minimum position and
+            describes it. <code>async.c:2221-2228</code>:
+          </p>
+<pre><code>		ereport(WARNING,
+				(errmsg("NOTIFY queue is %.0f%% full", fillDegree * 100),
+				 (minPid != InvalidPid ?
+				  errdetail("The server process with PID %d is among those with the oldest transactions.", minPid)
+				  : 0),
+				 (minPid != InvalidPid ?
+				  errhint("The NOTIFY queue cannot be emptied until that process ends its current transaction.")</code></pre>
+          <p>
+            The code picks the minimum position and never checks what that backend is doing <span class="src">from the code</span>.
+            The documentation names one cause, a session that LISTENs and then stays in a long transaction
+            <span class="src">from the docs</span>. The lab's listener that stopped reading was neither. To see what it was, look
+            again at the function that delivers. <code>async.c:3069-3084</code>:
+          </p>
+<pre><code>	/*
+	 * We must run asyncQueueReadAllNotifications inside a transaction, else
+	 * bad things happen if it gets an error.
+	 */
+	StartTransactionCommand();
+
+	asyncQueueReadAllNotifications();
+
+	CommitTransactionCommand();
+
+	/*
+	 * If this isn't an end-of-command case, we must flush the notify messages
+	 * to ensure frontend gets them promptly.
+	 */
+	if (flush)
+		pq_flush();</code></pre>
+          <p>
+            There are two places a write can block. The output buffer is 8,192 bytes (<code>PQ_SEND_BUFFER_SIZE</code>,
+            <code>pqcomm.c:120</code>). When it is full, <code>internal_putbytes</code> switches the socket to blocking mode and
+            flushes in the middle of the pass (<code>pqcomm.c:1283-1290</code>). A pass with more than 8 KiB to write blocks there,
+            inside the delivery transaction, with its snapshot registered. A pass with less leaves its bytes in the buffer, commits,
+            and blocks in the trailing <code>pq_flush()</code> with no transaction at all. The blocked write waits on the latch
+            with no timeout, under wait event <code>ClientWrite</code> (<code>be-secure.c:347-368</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Round 2 reproduced both, on 19.0 and on 18.7, with a 64-page cap and a client that never reads
+            (<code>r2lab.py regime 19|18</code>) <span class="recon">measured here</span>. Regime A, ten 7.9 KB NOTIFYs per
+            transaction: within 0.5 s the listener showed <code>idle</code>, <code>Client/ClientWrite</code>, an open transaction
+            and <code>backend_xmin</code> 689, which stayed fixed for 8.6 s; the 29th transaction's COMMIT failed after 290
+            notifications. Regime B, one 4,000-byte NOTIFY every 10 ms: the listener kept up for about 5 s, roughly 1.9 MB into
+            kernel buffers, then showed <code>idle</code>, <code>ClientWrite</code>, no transaction and no xmin, and the queue
+            filled to the error at 577. The two lines from <code>out_regime_19.txt</code>:
+          </p>
+<pre><code>t=  0.5s notifies=  250 usage=0.46875 listener(...)=('869682', 'idle', 'Client', 'ClientWrite', 't', None, '689', '0.5', '0.5')
+t=  5.1s notifies=  475 usage=0.203125 listener(...)=('869936', 'idle', 'Client', 'ClientWrite', 'f', None, None, None, '5.1')</code></pre>
+          <p>
+            Which regime you get depends on whether the pass that first meets a full socket has more than 8 KiB to write, and
+            batching can push a run of small notifications over that line. Both pin the queue. Both look <code>idle</code> in
+            <code>pg_stat_activity</code>, because the pass starts from inside the client read and the state reported before the
+            read is never replaced (<code>postgres.c:518-529</code>). Only regime A holds back the xmin horizon of the whole
+            instance, and with it VACUUM. And the warning reads the same in both: in B the named process has no transaction, and in
+            A its transaction is the server's own delivery pass, which ends only when the client reads. Figure {{fig-p2-f7}} puts
+            the listener's states on one page. This is <a href="../no-broker/#D26">D26</a>, class D, wording unchanged on
+            master.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-f7">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Where a listener's backend is when it is not reading, and the two places a client can stop it</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 470" role="img" aria-label="State diagram. A backend running a query or inside a transaction block only sets a flag when signalled. When idle and reading the next command, a signal starts a delivery pass in its own transaction. If the pass fills the 8 KiB output buffer and the socket is full, it blocks inside the transaction holding an xmin: regime A. Otherwise the pass commits and the trailing pq_flush runs; if the socket is full it blocks there with no transaction: regime B. Both show state idle and wait event ClientWrite. The queue-fill hint, end its current transaction, fits neither.">
+                <defs>
+                  <marker id="fig-p2-f7-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-f7-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="40" y="24" class="svg-lane">THE LISTENER'S BACKEND · 19.0 AND 18.7 ALIKE</text>
+                <rect x="40" y="48" width="220" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="52" y="70" class="svg-step">Running a query</text>
+                <text x="52" y="88" class="svg-sub">signal: flag only</text>
+                <rect x="40" y="118" width="220" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="52" y="140" class="svg-step">In a transaction block</text>
+                <text x="52" y="158" class="svg-sub">signal: flag only</text>
+                <text x="40" y="190" class="svg-note">Delivered at end of command, never inside.</text>
+                <line x1="260" y1="73" x2="338" y2="104" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f7-st)"/>
+                <line x1="260" y1="143" x2="338" y2="124" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f7-st)"/>
+                <rect x="340" y="84" width="220" height="60" fill="#dfede5" stroke="#367f59"/>
+                <text x="352" y="106" class="svg-step">Idle: reading next command</text>
+                <text x="352" y="124" class="svg-sub">ClientRead · no transaction</text>
+                <line x1="560" y1="114" x2="636" y2="114" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <text x="566" y="106" class="svg-sub">SIGUSR1</text>
+                <rect x="640" y="70" width="320" height="90" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="652" y="92" class="svg-step">Delivery pass, its own transaction</text>
+                <text x="652" y="110" class="svg-sub">StartTransactionCommand · snapshot</text>
+                <text x="652" y="126" class="svg-sub">one 'A' per match into the 8 KiB</text>
+                <text x="652" y="142" class="svg-sub">output buffer, no per-message flush</text>
+                <line x1="900" y1="160" x2="900" y2="256" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <text x="892" y="200" class="svg-sub" text-anchor="end">buffer full and</text>
+                <text x="892" y="214" class="svg-sub" text-anchor="end">socket full</text>
+                <rect x="640" y="260" width="320" height="86" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="652" y="282" class="svg-step">Regime A: blocked mid-pass</text>
+                <text x="652" y="300" class="svg-sub">pass has more than 8 KiB to write</text>
+                <text x="652" y="316" class="svg-sub">ClientWrite · in transaction</text>
+                <text x="652" y="332" class="svg-sub">xmin held: VACUUM held back too</text>
+                <path d="M680,160 L680,230 L460,230 L460,256" fill="none" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <text x="472" y="222" class="svg-sub">pass ends, transaction commits</text>
+                <rect x="340" y="260" width="220" height="60" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="352" y="282" class="svg-step">Trailing pq_flush()</text>
+                <text x="352" y="300" class="svg-sub">no transaction</text>
+                <line x1="380" y1="260" x2="380" y2="148" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <text x="388" y="200" class="svg-sub">flushed</text>
+                <line x1="340" y1="290" x2="304" y2="290" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <rect x="40" y="260" width="260" height="86" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="52" y="282" class="svg-step">Regime B: blocked in the flush</text>
+                <text x="52" y="300" class="svg-sub">socket full after commit</text>
+                <text x="52" y="316" class="svg-sub">ClientWrite · no transaction</text>
+                <text x="52" y="332" class="svg-sub">no xmin</text>
+                <rect x="40" y="372" width="920" height="76" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="52" y="394" class="svg-step">The 50% warning's HINT: "until that process ends its current transaction"</text>
+                <text x="52" y="414" class="svg-sub">A: the transaction is the server's own pass; it ends only when the client reads.</text>
+                <text x="52" y="432" class="svg-sub">B: there is no transaction. Both show state 'idle'. Freed by: client reads, or pg_terminate_backend.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              States and block points from <code>async.c</code>, <code>postgres.c</code> and <code>pqcomm.c</code>; both regimes
+              reproduced on 19.0 and 18.7. Neither is a long transaction in the documentation's sense, so the advice the server
+              prints cannot be followed.
+            </p>
+          </figure>
+
+          <p>
+            Draining the socket releases the listener in both regimes: in A it delivered all 280 queued notifications, 2.2 MB,
+            returned to <code>ClientRead</code>, lost its transaction and xmin, and usage went to 0. The kernel threshold where a
+            non-reading client starts to block its backend was only bracketed, at 1.4–1.9 MB, and depends on loopback buffer
+            autotuning. None of this was crash-tested; there is nothing durable here to test.
+          </p>

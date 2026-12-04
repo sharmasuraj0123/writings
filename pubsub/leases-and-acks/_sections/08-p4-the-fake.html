@@ -1,0 +1,97 @@
+          <h2 id="p4-the-fake"><span class="secnum">{{S}}</span>What the lab ran against</h2>
+          <p>
+            Every number in this part came from <code>pstest</code>, the in-process fake that ships with the Go client. Google Cloud
+            Pub/Sub itself was never used. The fake runs the real client faithfully: batching, leases, ticker timing and the bytes on
+            the wire are the client's own. What the server does with them is the fake's choice. Its fan-out is one map entry per
+            subscription, <code>pstest/fake.go:905-918</code>, still the same at v2.9.0:
+          </p>
+<pre><code>func (t *topic) publish(pm *pb.PubsubMessage, m *Message) {
+	for _, s := range t.subs {
+		s.msgs[pm.MessageId] = &amp;message{
+			publishTime: m.PublishTime,
+			proto: &amp;pb.ReceivedMessage{
+				AckId:   pm.MessageId,
+				Message: pm,
+			},
+			deliveries:  &amp;m.deliveries,
+			acks:        &amp;m.acks,
+			streamIndex: -1,
+		}
+	}
+}</code></pre>
+          <p>
+            Every subscription shares the same <code>PubsubMessage</code> and the same delivery and ack counters. In the lab, after
+            three nacked deliveries on subscription a, the first delivery on subscription b reported <code>delivery_attempt=4</code>
+            <span class="recon">measured here</span>, against the fake (<a href="../no-broker/#D62">D62</a>). Delivery is a 10 ms polling loop per subscription that
+            pushes one message per <code>StreamingPullResponse</code>, round-robin across streams; it never reads
+            <code>max_outstanding_*</code> and implements no <code>RetryPolicy</code> (<code>pstest/fake.go:1263-1303</code>)
+            <span class="src">from the code</span>. How many messages the service puts in one response was not measured. Figure
+            {{fig-p4-f8}} lists the differences that matter for this part.
+          </p>
+
+          <figure class="figure" id="fig-p4-f8">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The fake against the API: where pstest differs, at v2.2.1 and at v2.9.0</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead>
+                  <tr><th>Behaviour</th><th>Proto or docs</th><th>pstest v2.2.1</th><th>pstest v2.9.0</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Ack IDs</td><td>one per delivery</td><td style="background: var(--red-soft)">equal to the message ID</td><td style="background: var(--green-soft)">message ID : count</td></tr>
+                  <tr><td>Modack after nack</td><td>undocumented</td><td style="background: var(--orange-soft)">honoured: 10 s delay</td><td style="background: var(--orange-soft)">ignored: no delay</td></tr>
+                  <tr><td>Ordering</td><td>per key, as received</td><td style="background: var(--orange-soft)">one in flight per key</td><td style="background: var(--orange-soft)">same</td></tr>
+                  <tr><td>Retention</td><td>10 min to 31 days</td><td style="background: var(--red-soft)">capped at 7 days; undelivered dropped after 10 min</td><td style="background: var(--red-soft)">same</td></tr>
+                  <tr><td>Retry backoff</td><td>10 s to 600 s</td><td style="background: var(--red-soft)">none</td><td style="background: var(--red-soft)">none</td></tr>
+                  <tr><td>Server flow control</td><td>max outstanding</td><td style="background: var(--red-soft)">not read</td><td style="background: var(--red-soft)">not read</td></tr>
+                  <tr><td>Dead-letter</td><td>default 5; source attributes</td><td style="background: var(--red-soft)">unset (0) dead-letters at once; no attributes</td><td style="background: var(--red-soft)">same</td></tr>
+                  <tr><td>Snapshots, filter</td><td>supported; filter immutable</td><td style="background: var(--red-soft)">Unimplemented; filter updatable</td><td style="background: var(--red-soft)">same</td></tr>
+                  <tr><td>Seek to time</td><td>replays retained</td><td style="background: var(--red-soft)">crashes the fake</td><td style="background: var(--red-soft)">crashes the fake</td></tr>
+                  <tr><td>Modack, unknown ID</td><td>not specified</td><td style="background: var(--red-soft)">crashes the fake</td><td style="background: var(--green-soft)">ignored</td></tr>
+                  <tr><td>Ping answers</td><td>undefined</td><td style="background: var(--red-soft)">never</td><td style="background: var(--green-soft)">on version 1 streams</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              From <code>pstest/fake.go</code> at both versions and the <code>quirk-*.txt</code>, <code>nack*.txt</code> and
+              <code>keepalive*.txt</code> runs. Red: differs from the API; orange: a model choice where the API is silent or looser;
+              green: fixed or added since v2.2.1. Fewer differences at v2.9.0, not none.
+            </p>
+          </figure>
+
+          <p>
+            Two of the rows are crashes, and gRPC-Go does not recover handler panics, so the whole fake process exits. At the pin a
+            <code>ModifyAckDeadline</code> with an unknown ack ID dereferenced a nil entry; the v2.6.1 commit <code>9072072537</code>
+            fixed that along with per-delivery ack IDs (<a href="../no-broker/#D61">D61</a>). The Seek path is still there at v2.9.0. It "un-acks" by inserting fresh
+            entries for every message the server ever published after the target, from any topic, with <code>Message</code> left nil
+            under the comment "This was not preserved!", and the next delivery tick dereferences it (<code>pstest/fake.go:1116-1133</code>,
+            <a href="../no-broker/#D60">D60</a>). The lab's Seek run exited with status 2 <span class="recon">measured here</span>, against the fake.
+          </p>
+          <p>
+            The fake also accepted things the service documents as invalid: a message with no data and no attributes, two ordering
+            keys in one request, a 1 s ack deadline, because its minimum starts at 0. With <code>max_delivery_attempts</code> unset,
+            which the proto says means 5, it dead-lettered a fresh message before delivering it once, because its check is
+            <code>deliveries &gt;= MaxDeliveryAttempts</code> with no default (<a href="../no-broker/#D63">D63</a>, <a href="../no-broker/#D64">D64</a>).
+          </p>
+
+          <h3>Which client</h3>
+          <p>
+            Round 1 pinned the client at <code>pubsub/v2/v2.2.1</code>. That pin was stale: releases after 2025-10 are tagged
+            <code>pubsub/v2.X.Y</code>, and the newest, v2.9.0 of 2026-11-10, is seven minors later (<a href="../no-broker/#D65">D65</a>). This part cites v2.9.0
+            throughout. The re-pin was mechanical: of 57 round-1 facts about the client, 50 hold there as written; the rest are kept
+            at v2.2.1 with their change noted, as with the 2,500-ID batches and the old fake's ack IDs. The emulator wiring moved
+            too. At v2.9.0 the 4-connection pool and 5-minute gRPC keepalive apply only when <code>PUBSUB_EMULATOR_HOST</code> is
+            unset, and the emulator's endpoint, insecure transport and no-auth options come from a hook in the generated admin
+            clients (<code>pubsub.go:169-181</code>, <code>apiv1/emulator_hook.go:33-44</code>) <span class="src">from the code</span>.
+            Everything above is the client's real behaviour against a model server. The service's side of each run, from the
+            nack race to the ping answers, is the open part.
+          </p>
+          <p>
+            Against Part 1's <a href="../one-publish/#p1-six-questions">six questions</a>: one topic per subscription, with an
+            optional attribute filter; at-least-once both ways, exactly-once per subscription and message ID, one region, pull
+            only; no order without ordering keys at both ends; a slow subscriber's backlog ages for up to 7 days; stored once on
+            a quorum, per Google's docs; managed and global. <a href="../no-broker/">Part 5</a> takes the middle away: in
+            gossipsub every subscriber is also a router.
+          </p>
