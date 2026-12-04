@@ -200,9 +200,13 @@ Not a blog roll. A table of contents for a body of work.
   hairline-separated. Each row: date (mono, small), title, dek, then a meta line of
   status pill · reading time · topics. Hover raises nothing and moves nothing; the title
   underline thickens. Restraint is the point.
-- **Filters** — a single row of topic chips plus `kind`. Filtering is a
-  `hidden` toggle over already-rendered rows, and it writes to `?topic=` so a filtered
-  view is linkable. No search index until there are enough posts to need one.
+- **Search and topics** — a search box over titles, deks, topics and full text, then a
+  row of the most-used topic chips (the rest behind "+ N more"). Search and filtering
+  reorder and hide already-rendered rows, and write `?q=` / `?topic=` / `?kind=` so a
+  filtered view is linkable. Full text comes from `search-index.json` (one sorted word
+  list and the section headings per post), built by `tools/build-search-index.py` and
+  fetched only when the search box is first used. `/` focuses search, Esc clears it,
+  Enter opens the top result.
 - **Footer** — RSS, the GitHub repo, contact, and the `llm.txt` convention (§7.3).
 
 ---
