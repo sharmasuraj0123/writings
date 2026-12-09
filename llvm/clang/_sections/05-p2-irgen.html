@@ -1,0 +1,307 @@
+          <h2 id="p2-irgen"><span class="secnum">{{S}}</span>IRGen: the module the pipeline receives</h2>
+          <p>
+            IR generation (IRGen, clang's <code>lib/CodeGen</code>) is streamed. As soon as the parser finishes <code>sum</code>'s definition,
+            <code>BackendConsumer::HandleTopLevelDecl</code> passes it to <code>CodeGeneratorImpl</code>, which calls
+            <code>CodeGenModule::EmitTopLevelDecl</code> on the translation unit's single
+            <code>CodeGenModule</code> (<code>clang/lib/CodeGen/CodeGenAction.cpp:170-185</code>,
+            <code>clang/lib/CodeGen/ModuleBuilder.cpp:188-204</code>) <span class="src">from the code</span>. The
+            module already has its triple and DataLayout from clang's <code>TargetInfo</code>.
+            <code>EmitGlobal</code> makes a three-way choice: emit now, queue, or park the declaration until
+            something uses it. A definition that must be emitted, and may be emitted now, is emitted eagerly, "to benefit from
+            cache locality" (<code>clang/lib/CodeGen/CodeGenModule.cpp:4765-4766</code>). <code>sum</code> is C, so the mangle context declines to mangle it and its name is its symbol.
+          </p>
+
+          <h3>The signature</h3>
+          <p>
+            <code>EmitGlobalFunctionDefinition</code> first arranges the ABI signature once per distinct type. The
+            x86-64 SysV classifier puts <code>int</code> in the INTEGER class and any pointer there too
+            (<code>clang/lib/CodeGen/Targets/X86.cpp:1888-1889</code>, <code>:1919-1921</code>), so both arrive in
+            registers as plain <code>ptr</code> and <code>i32</code> parameters. Parameters get
+            <code>noundef</code> by default; a C return value does not, because "C's rule only applies to used
+            values" (<code>clang/lib/CodeGen/CGCall.cpp:2205-2213</code>) <span class="src">from the code</span>. The
+            definition is <code>dso_local</code> because the job is PIE: "A definition cannot be preempted from an
+            executable" (<code>clang/lib/CodeGen/CodeGenModule.cpp:2243-2245</code>) <span class="src">from the
+            code</span>. The result is <code style="white-space:normal">define dso_local i32 @sum(ptr noundef %a, i32 noundef %n) #0</code>
+            <span class="recon">reconstruction</span>.
+            (The 23.1 release notes list an x86-64 struct-return ABI change; it is a C++-only fix and leaves
+            <code>sum</code>, which has no records, alone: <a href="../project/#D77">finding&nbsp;D77</a>.)
+          </p>
+
+          <h3>Memory first, SSA later</h3>
+          <p>
+            <code>CodeGenFunction</code> does not build SSA. It opens <code>entry</code> with an invisible marker,
+            <code>allocapt</code>, before which every fixed-size alloca goes, wherever in the source its variable
+            was declared; it spills each parameter into a <code>.addr</code> slot and reads and writes every local
+            with plain loads and stores (<code>clang/lib/CodeGen/CodeGenFunction.cpp:1127-1137</code>,
+            <code>clang/lib/CodeGen/CGDecl.cpp:2772-2777</code>) <span class="src">from the code</span>. The in-tree
+            Kaleidoscope tutorial explains why: a frontend that puts every mutable variable in an alloca needs no
+            phi nodes, and "clang uses this technique for local mutable variables"
+            (<code>llvm/docs/tutorial/MyFirstLanguageFrontend/LangImpl07.rst:240-241</code>), leaving SSA to
+            <code>mem2reg</code> and SROA (<a href="../optimizer/#p3-ssa-and-flags">Part 3</a>).
+          </p>
+          <p>
+            <code>EmitForStmt</code> lays the loop out as named blocks: <code>for.cond</code> for the test,
+            <code>for.body</code>, <code>for.inc</code>, and <code>for.end</code>. It adds a
+            <code>for.cond.cleanup</code> block when the loop scope owns cleanups, and at -O2 it does: the end of
+            <code>i</code>'s lifetime is a cleanup object pushed on the <code>EHStack</code>
+            (<code>clang/lib/CodeGen/CGStmt.cpp:1274-1340</code>). The test is at the top and the increment at the
+            bottom with a branch back, a loop not yet rotated; rotation is LoopRotate's job. <code>i &lt; n</code> is
+            two loads and an <code>icmp slt</code>, signed because the operands are.
+          </p>
+          <p>
+            <code>s += a[i]</code> evaluates its right side first: load <code>a.addr</code>, load <code>i</code>,
+            sign-extend the index to <code>%idxprom</code>, <code>getelementptr inbounds i32</code> to
+            <code>%arrayidx</code>, load the element. Then it loads <code>s</code> and adds, keeping <code>s</code>
+            as the first operand though it was loaded last: <code>%add = add nsw i32 %5, %4</code>
+            <span class="recon">reconstruction</span>. The <code>nsw</code> is C's rule that signed overflow is
+            undefined; <code>clang/lib/CodeGen/CGExprScalar.cpp:4756-4766</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    switch (getOverflowBehaviorConsideringType(CGF, op.Ty)) {
+    case LangOptions::OB_Wrap:
+      return Builder.CreateAdd(op.LHS, op.RHS, "add");
+    case LangOptions::OB_SignedAndDefined:
+      if (!hasSan)
+        return Builder.CreateAdd(op.LHS, op.RHS, "add");
+      [[fallthrough]];
+    case LangOptions::OB_Unset:
+      if (!hasSan)
+        return isSigned ? Builder.CreateNSWAdd(op.LHS, op.RHS, "add")
+                        : Builder.CreateAdd(op.LHS, op.RHS, "add");</code></pre>
+          <p>
+            <code>-fwrapv</code> would give a plain <code>add</code>, <code>-ftrapv</code> a checked one. The same bit
+            Sema left on <code>i++</code> makes the increment <code>add nsw i32 %6, 1</code>. Finally the return:
+            clang gives a function that returns a value a <code>retval</code> slot, but the epilogue finds the single store that
+            dominates the return, returns the stored value directly and erases the store and the slot. No
+            <code>retval</code> survives.
+          </p>
+          <p>
+            Figure {{fig-p2-sum-irgen}} draws the function body as a graph. Its text, with the upstream anchor of
+            each line, is <a href="../ir/#p1-handover">Part 1's hand-over listing</a>; the module's tail is quoted
+            further down.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-sum-irgen">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The -O2 hand-over module as a control-flow graph: allocas, loads and stores in six named blocks</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 594" style="min-width: 700px" role="img" aria-label="Control-flow graph of sum as IRGen emits it at -O2 before any pass. entry holds four allocas, two parameter spills, two lifetime.start calls and two zero stores, then branches to for.cond. for.cond loads i and n, compares with icmp slt and branches to for.body or for.cond.cleanup. for.body loads a.addr and i, sign-extends the index, computes getelementptr inbounds, loads the element and s, adds with add nsw and stores s, then branches to for.inc. for.inc increments i with add nsw and branches back to for.cond carrying the loop metadata. for.cond.cleanup ends i&#39;s lifetime and goes to for.end, which loads s, ends its lifetime and returns it.">
+                <defs><marker id="fig-p2-sum-irgen-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <rect x="20" y="44" width="300" height="199" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="30" y="62" class="svg-step">entry:</text>
+                <text x="36" y="80" class="svg-sub">%a.addr = alloca ptr</text>
+                <text x="36" y="95" class="svg-sub">%n.addr = alloca i32</text>
+                <text x="36" y="110" class="svg-sub">%s = alloca i32</text>
+                <text x="36" y="125" class="svg-sub">%i = alloca i32</text>
+                <text x="36" y="140" class="svg-sub">store ptr %a, ptr %a.addr</text>
+                <text x="36" y="155" class="svg-sub">store i32 %n, ptr %n.addr</text>
+                <text x="36" y="170" class="svg-sub" style="fill:#765b98">call void @llvm.lifetime.start.p0(ptr %s)</text>
+                <text x="36" y="185" class="svg-sub">store i32 0, ptr %s</text>
+                <text x="36" y="200" class="svg-sub" style="fill:#765b98">call void @llvm.lifetime.start.p0(ptr %i)</text>
+                <text x="36" y="215" class="svg-sub">store i32 0, ptr %i</text>
+                <text x="36" y="230" class="svg-sub">br label %for.cond</text>
+                <rect x="350" y="44" width="420" height="94" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="360" y="62" class="svg-step">for.cond:</text>
+                <text x="366" y="80" class="svg-sub">%0 = load i32, ptr %i</text>
+                <text x="366" y="95" class="svg-sub">%1 = load i32, ptr %n.addr</text>
+                <text x="366" y="110" class="svg-sub">%cmp = icmp slt i32 %0, %1</text>
+                <text x="366" y="125" class="svg-sub">br i1 %cmp, label %for.body, label %for.cond.cleanup</text>
+                <rect x="790" y="44" width="280" height="64" rx="5" fill="#ffffff" stroke="#765b98" stroke-dasharray="5 3"/>
+                <text x="800" y="62" class="svg-step">for.cond.cleanup:</text>
+                <text x="806" y="80" class="svg-sub" style="fill:#765b98">call void @llvm.lifetime.end.p0(ptr %i)</text>
+                <text x="806" y="95" class="svg-sub" style="fill:#765b98">br label %for.end</text>
+                <rect x="350" y="190" width="420" height="169" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="360" y="208" class="svg-step">for.body:</text>
+                <text x="366" y="226" class="svg-sub">%2 = load ptr, ptr %a.addr</text>
+                <text x="366" y="241" class="svg-sub">%3 = load i32, ptr %i</text>
+                <text x="366" y="256" class="svg-sub">%idxprom = sext i32 %3 to i64</text>
+                <text x="366" y="271" class="svg-sub">%arrayidx = getelementptr inbounds i32, ptr %2, i64 %idxprom</text>
+                <text x="366" y="286" class="svg-sub">%4 = load i32, ptr %arrayidx</text>
+                <text x="366" y="301" class="svg-sub">%5 = load i32, ptr %s</text>
+                <text x="366" y="316" class="svg-sub" style="fill:#ad4b43">%add = add nsw i32 %5, %4</text>
+                <text x="366" y="331" class="svg-sub">store i32 %add, ptr %s</text>
+                <text x="366" y="346" class="svg-sub">br label %for.inc</text>
+                <rect x="350" y="400" width="420" height="94" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="360" y="418" class="svg-step">for.inc:</text>
+                <text x="366" y="436" class="svg-sub">%6 = load i32, ptr %i</text>
+                <text x="366" y="451" class="svg-sub" style="fill:#ad4b43">%inc = add nsw i32 %6, 1</text>
+                <text x="366" y="466" class="svg-sub">store i32 %inc, ptr %i</text>
+                <text x="366" y="481" class="svg-sub">br label %for.cond, !llvm.loop !N</text>
+                <rect x="790" y="190" width="280" height="79" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="800" y="208" class="svg-step">for.end:</text>
+                <text x="806" y="226" class="svg-sub">%7 = load i32, ptr %s</text>
+                <text x="806" y="241" class="svg-sub" style="fill:#765b98">call void @llvm.lifetime.end.p0(ptr %s)</text>
+                <text x="806" y="256" class="svg-sub">ret i32 %7</text>
+                <path d="M320,70 L346,70" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p2-sum-irgen-ctl)"/>
+                <path d="M530,138 L530,186" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p2-sum-irgen-ctl)"/>
+                <path d="M770,62 L786,62" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p2-sum-irgen-ctl)"/>
+                <path d="M850,108 L850,186" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p2-sum-irgen-ctl)"/>
+                <path d="M530,359 L530,396" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p2-sum-irgen-ctl)"/>
+                <path d="M770,484 L780,484 L780,124 L774,124" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p2-sum-irgen-ctl)"/>
+                <text x="798" y="454" class="svg-sub">back-edge carries</text>
+                <text x="798" y="470" class="svg-sub">!llvm.loop → mustprogress</text>
+                <text x="20" y="524" class="svg-sub" style="fill:#765b98">purple: -O2 only (4 lifetime calls, the for.cond.cleanup block)</text>
+                <text x="20" y="542" class="svg-sub" style="fill:#ad4b43">red: nsw from C&#39;s signed-overflow rule</text>
+                <text x="20" y="560" class="svg-sub">!tbaa on all 14 loads and stores: "p1 int" × 2 (a.addr), "int" × 12. Omitted: align, !tbaa, call-site attribute groups; !N is schematic</text>
+                <text x="20" y="578" class="svg-sub">33 instructions in 6 blocks. The full text with per-line anchors: Part 1, p1-handover.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">A <span class="recon">reconstruction</span>: the listing <code style="white-space:normal">clang -O2 -S -emit-llvm -Xclang -disable-llvm-passes sum.c</code> would print, rebuilt line by line; 62 of its 68 module lines have a golden anchor, 42 of them at -O1 or above. Test-style value names. Part 1 shows the full text with every anchor (<a href="../ir/#p1-handover">p1-handover</a>); the closest single golden is quoted below.</p>
+          </figure>
+
+          <h3>What -O2 adds, and what the closest golden shows</h3>
+          <p>
+            Optimising IRGen adds two things the -O0 stream lacks <span class="src">from the code</span>. Lifetime
+            markers go around each local, one-operand <code>llvm.lifetime.start.p0(ptr %s)</code> since LLVM 22
+            dropped the size argument. Every one of the 14 memory accesses carries a type-based alias analysis (TBAA) tag,
+            <code>!tbaa</code>, which tells the optimiser which accesses may overlap: the two
+            accesses of <code>a.addr</code> use the pointer tag <code>"p1 int"</code>, on by default since LLVM 20,
+            and the other twelve <code>"int"</code>, all under <code>"omnipotent char"</code> and the root
+            <code>"Simple C/C++ TBAA"</code> (<a href="../project/#D67">finding&nbsp;D67</a> lists these changes). At both levels the
+            back-edge carries a loop ID listing only <code>llvm.loop.mustprogress</code>, because under
+            <code>gnu17</code> a loop with a non-constant condition must make progress. A recorded test shows the
+            same shape on a counted loop at <code>-O1 -disable-llvm-passes</code>, x86-64 Linux:
+            <code>clang/test/CodeGenCXX/attr-likelihood-iteration-stmt.cpp:102-126</code>, abridged, recorded by
+            <code style="white-space:normal">utils/update_cc_test_checks.py UTC_ARGS: --version 6</code> upstream, not run here
+            <span class="src">from the tests</span>:
+          </p>
+<pre><code>// CHECK-LABEL: define dso_local void @_Z2fui(
+// CHECK-SAME: i32 noundef [[E:%.*]]) #[[ATTR0]] {
+// CHECK-NEXT:  [[ENTRY:.*:]]
+// CHECK-NEXT:    [[E_ADDR:%.*]] = alloca i32, align 4
+// CHECK-NEXT:    [[I:%.*]] = alloca i32, align 4
+// CHECK-NEXT:    store i32 [[E]], ptr [[E_ADDR]], align 4, !tbaa [[INT_TBAA6]]
+// CHECK-NEXT:    call void @llvm.lifetime.start.p0(ptr [[I]]) #[[ATTR3]]
+// CHECK-NEXT:    store i32 0, ptr [[I]], align 4, !tbaa [[INT_TBAA6]]
+// CHECK-NEXT:    br label %[[FOR_COND:.*]]
+// CHECK:       [[FOR_COND]]:
+// CHECK-NEXT:    [[TMP0:%.*]] = load i32, ptr [[I]], align 4, !tbaa [[INT_TBAA6]]
+// CHECK-NEXT:    [[TMP1:%.*]] = load i32, ptr [[E_ADDR]], align 4, !tbaa [[INT_TBAA6]]
+// CHECK-NEXT:    [[CMP:%.*]] = icmp ne i32 [[TMP0]], [[TMP1]]
+// CHECK-NEXT:    [[CMP_EXPVAL:%.*]] = call i1 @llvm.expect.i1(i1 [[CMP]], i1 false)
+// CHECK-NEXT:    br i1 [[CMP_EXPVAL]], label %[[FOR_BODY:.*]], label %[[FOR_COND_CLEANUP:.*]]
+// CHECK:       [[FOR_COND_CLEANUP]]:
+// CHECK-NEXT:    call void @llvm.lifetime.end.p0(ptr [[I]]) #[[ATTR3]]
+// CHECK-NEXT:    br label %[[FOR_END:.*]]
+// …
+// CHECK:       [[FOR_INC]]:
+// CHECK-NEXT:    [[TMP2:%.*]] = load i32, ptr [[E_ADDR]], align 4, !tbaa [[INT_TBAA6]]
+// CHECK-NEXT:    [[INC:%.*]] = add nsw i32 [[TMP2]], 1
+// CHECK-NEXT:    store i32 [[INC]], ptr [[E_ADDR]], align 4, !tbaa [[INT_TBAA6]]
+// CHECK-NEXT:    br label %[[FOR_COND]], !llvm.loop [[LOOP13:![0-9]+]]</code></pre>
+          <p>
+            It differs from <code>sum</code> by being C++, by an <code>[[unlikely]]</code> body (hence
+            <code>llvm.expect</code>), by <code>!=</code> for <code>&lt;</code>, and by incrementing <code>e</code>.
+            The rest of the module comes from the cc1 line. Clang adds <code>nounwind</code> itself after finding
+            nothing in the body that can throw (<code>TryMarkNoThrow</code>,
+            <code>clang/lib/CodeGen/CodeGenFunction.cpp:1671-1674</code>) <span class="src">from the code</span>; with exceptions off, as in C,
+            <code>SetLLVMFunctionAttributesForDefinition</code> adds it to every definition regardless
+            (<code>clang/lib/CodeGen/CodeGenModule.cpp:3055-3056</code>). The driver flags of <a href="#p2-cc1-line">the cc1 line</a>
+            reappear one option field at a time:
+          </p>
+
+          <figure class="figure wide" id="fig-p2-flag-to-ir">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">From cc1 token to IR line: which flags leave a mark in the module</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 466" style="min-width: 700px" role="img" aria-label="Six rows from a cc1 token through an option field to what the IR shows. -funwind-tables=2 becomes CodeGenOpts.UnwindTables and the uwtable attribute and module flag. -mframe-pointer=none becomes CodeGenOpts.FramePointer, whose default None emits nothing. -pic-level 2 and -pic-is-pie become the PIC Level and PIE Level flags and dso_local. -target-cpu and -tune-cpu become the target-cpu and tune-cpu strings. The two vectorize flags reach only the pipeline tuning options and leave no trace in the IR. -discard-value-names makes the context drop local names, so values print as numbers. A struck-through wchar_size module flag is gone since LLVM 23.">
+                <defs><marker id="fig-p2-flag-to-ir-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker></defs>
+                <text x="20" y="26" class="svg-lane">CC1 TOKEN</text>
+                <text x="340" y="26" class="svg-lane">OPTION FIELD</text>
+                <text x="710" y="26" class="svg-lane">WHAT THE MODULE SHOWS</text>
+                <rect x="20" y="42" width="270" height="48" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="71" class="svg-sub" style="fill:#252525">-funwind-tables=2</text>
+                <rect x="340" y="42" width="300" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="352" y="71" class="svg-sub" style="fill:#252525">CodeGenOpts.UnwindTables</text>
+                <rect x="710" y="42" width="350" height="48" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="722" y="62" class="svg-sub" style="fill:#252525">uwtable (attribute)</text>
+                <text x="722" y="78" class="svg-sub" style="fill:#252525">!{i32 7, !"uwtable", i32 2}</text>
+                <line x1="290" y1="66" x2="336" y2="66" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <line x1="640" y1="66" x2="706" y2="66" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <rect x="20" y="102" width="270" height="48" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="131" class="svg-sub" style="fill:#252525">-mframe-pointer=none</text>
+                <rect x="340" y="102" width="300" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="352" y="122" class="svg-sub" style="fill:#252525">CodeGenOpts.FramePointer</text>
+                <text x="352" y="138" class="svg-sub" style="fill:#252525">None is the default</text>
+                <rect x="710" y="102" width="350" height="48" rx="4" fill="#ffffff" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="722" y="122" class="svg-sub" style="fill:#252525">no attribute, no flag</text>
+                <text x="722" y="138" class="svg-sub" style="fill:#252525">(-O0: "frame-pointer"="all")</text>
+                <line x1="290" y1="126" x2="336" y2="126" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <line x1="640" y1="126" x2="706" y2="126" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <rect x="20" y="162" width="270" height="48" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="182" class="svg-sub" style="fill:#252525">-pic-level 2</text>
+                <text x="32" y="198" class="svg-sub" style="fill:#252525">-pic-is-pie</text>
+                <rect x="340" y="162" width="300" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="352" y="191" class="svg-sub" style="fill:#252525">LangOpts.PICLevel, PIE</text>
+                <rect x="710" y="162" width="350" height="48" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="722" y="182" class="svg-sub" style="fill:#252525">!"PIC Level", !"PIE Level" = 2</text>
+                <text x="722" y="198" class="svg-sub" style="fill:#252525">define dso_local i32 @sum</text>
+                <line x1="290" y1="186" x2="336" y2="186" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <line x1="640" y1="186" x2="706" y2="186" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <rect x="20" y="222" width="270" height="48" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="242" class="svg-sub" style="fill:#252525">-target-cpu x86-64</text>
+                <text x="32" y="258" class="svg-sub" style="fill:#252525">-tune-cpu generic</text>
+                <rect x="340" y="222" width="300" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="352" y="251" class="svg-sub" style="fill:#252525">TargetOpts.CPU, TuneCPU</text>
+                <rect x="710" y="222" width="350" height="48" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="722" y="242" class="svg-sub" style="fill:#252525">"target-cpu"="x86-64"</text>
+                <text x="722" y="258" class="svg-sub" style="fill:#252525">"tune-cpu"="generic"</text>
+                <line x1="290" y1="246" x2="336" y2="246" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <line x1="640" y1="246" x2="706" y2="246" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <rect x="20" y="282" width="270" height="48" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="302" class="svg-sub" style="fill:#252525">-vectorize-loops</text>
+                <text x="32" y="318" class="svg-sub" style="fill:#252525">-vectorize-slp</text>
+                <rect x="340" y="282" width="300" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="352" y="311" class="svg-sub" style="fill:#252525">CodeGenOpts.VectorizeLoop, SLP</text>
+                <rect x="710" y="282" width="350" height="48" rx="4" fill="#ffffff" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="722" y="302" class="svg-sub" style="fill:#252525">no trace in the IR</text>
+                <text x="722" y="318" class="svg-sub" style="fill:#252525">(read by the pass builder)</text>
+                <line x1="290" y1="306" x2="336" y2="306" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <line x1="640" y1="306" x2="706" y2="306" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <rect x="20" y="342" width="270" height="48" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="371" class="svg-sub" style="fill:#252525">-discard-value-names</text>
+                <rect x="340" y="342" width="300" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="352" y="371" class="svg-sub" style="fill:#252525">CodeGenOpts.DiscardValueNames</text>
+                <rect x="710" y="342" width="350" height="48" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="722" y="362" class="svg-sub" style="fill:#252525">%a.addr → %3 … ret i32 %24</text>
+                <text x="722" y="378" class="svg-sub" style="fill:#252525">(params %0, %1; entry %2; tests omit it)</text>
+                <line x1="290" y1="366" x2="336" y2="366" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <line x1="640" y1="366" x2="706" y2="366" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p2-flag-to-ir-data)"/>
+                <rect x="710" y="416" width="350" height="34" rx="4" fill="#ffffff" stroke="#ad4b43" stroke-dasharray="4 3"/>
+                <text x="722" y="438" class="svg-sub" style="fill:#ad4b43;text-decoration:line-through">!{i32 1, !"wchar_size", i32 4}</text>
+                <text x="340" y="438" class="svg-note">gone since LLVM 23 for a standard wchar_t</text>
+              </svg>
+            </div>
+            <p class="figure-caption">Each path is one marshalled option, read in <code>Options.td</code> and clang's CodeGen <span class="src">from the code</span>; the printed lines are from the <span class="recon">reconstruction</span> of Figure {{fig-p2-sum-irgen}}. Several flags that shape <code>sum</code>'s code leave no line in its IR.</p>
+          </figure>
+          <p>
+            No single golden has <code>sum</code>'s attribute group, so each token is anchored separately; the tail
+            of the module reads <span class="recon">reconstruction</span>:
+          </p>
+<pre><code>; anchors: Part 1, p1-handover; #0 wrapped here; metadata numbers by printer rules
+attributes #0 = { nounwind uwtable "min-legal-vector-width"="0" "no-trapping-math"="true"
+                  "stack-protector-buffer-size"="8" "target-cpu"="x86-64"
+                  "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+!llvm.module.flags = !{!0, !1, !2}
+!llvm.ident = !{!3}
+!0 = !{i32 8, !"PIC Level", i32 2}
+!1 = !{i32 7, !"PIE Level", i32 2}
+!2 = !{i32 7, !"uwtable", i32 2}
+!3 = !{!"clang version 23.1.4 (https://github.com/llvm/llvm-project 7a941dfb2877a0b8cf30323fefa85ad019e0b0f5)"}</code></pre>
+          <p>
+            There is no <code>wchar_size</code> flag: since LLVM 23 clang emits it only when <code>wchar_t</code>
+            differs from the triple's default, and the 23 release notes do not say so
+            (<a href="../project/#D69">finding&nbsp;D69</a>). The <code>!llvm.ident</code> string sits verbatim in the
+            release's <code>Version.cpp.o</code> <span class="recon">measured here</span> (<code>release_version_strings.py</code>, from the attested 23.1.4 release tarball, read as
+            data: output of the release compiler for <code>Version.cpp</code>, never for <code>sum.c</code>).
+          </p>
+          <p>
+            The count: 33 instructions in six blocks. A release clang would print the same body with numbers <span class="recon">reconstruction</span>, because of
+            <code>-discard-value-names</code>: the parameters become <code>%0</code> and <code>%1</code>, the
+            unnamed entry block takes <code>%2</code>, and the body runs from <code>%3 = alloca ptr</code> to
+            <code>ret i32 %24</code>. On your build: <code style="white-space:normal">clang -O2 -S -emit-llvm -Xclang -disable-llvm-passes
+            sum.c -o -</code>, and again with <code>-fno-discard-value-names</code> for the names.
+          </p>

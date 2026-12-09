@@ -1,0 +1,260 @@
+          <h2 id="p3-vectorizer"><span class="secnum">{{S}}</span>Vectorizing <code>sum</code>: VF 4 × IC 2 on x86-64</h2>
+          <p class="lede">
+            LoopVectorize (c#97) is the pass that takes <code>sum</code> from 16 instructions towards the 36 it leaves the middle end with. It processes four elements per
+            vector operation, the vectorization factor (VF), and keeps two independent vector sums, the interleave count
+            (IC). VF 4 comes from SSE2's 128-bit registers; IC 2 comes from a cap X86 sets for CPUs without AVX, not from
+            register pressure. Because 4 × 2 is less than 16, no vector epilogue follows.
+          </p>
+          <p>
+            The vectorisers run in the optimisation half, after the CGSCC walk, behind a second LoopRotate, LoopDistribute
+            and InjectTLIMappings. clang turns the loop vectoriser on for -O2 and above by passing
+            <code>-vectorize-loops</code>, as it has since LLVM 3.4 (<code>7dd8210b7186</code>; the
+            <a href="https://releases.llvm.org/3.3/docs/ReleaseNotes.html">3.3 notes</a> say -O3 only, the
+            <a href="https://releases.llvm.org/3.4/docs/ReleaseNotes.html">3.4 notes</a> -O2 and -Os); at -O1 the pass is in the list but acts only on loops that ask for it with a
+            pragma (<a href="../project/#D133">D133</a>). Inside, <code>processLoop</code> checks legality, builds VPlans,
+            picks the best VF by costing them, then picks IC, then costs runtime checks.
+          </p>
+          <h3>The target, read through <code>sum</code>'s own attributes</h3>
+          <p>
+            The cost model asks TargetTransformInfo, and X86 builds that per function from <code>sum</code>'s
+            <code>"target-cpu"="x86-64"</code>, <code>"tune-cpu"="generic"</code> and its <code>+sse2</code> feature
+            string (<code>llvm/lib/Target/X86/X86TargetMachine.cpp:217-231</code>) <span class="src">from the code</span>.
+            An <code>opt</code> run on <code>sum</code>'s IR reproduces clang's choice only because the IR carries those
+            attributes. SSE2 means 128-bit vectors and 16 vector registers; the only scalar type in the loop is
+            <code>i32</code>, so the maximum VF is 128 / 32 = 4. Among VF 1, 2 and 4, the load and the add cost 1 at every
+            width SSE2 offers: <code>load i32</code>, <code>load &lt;2 x i32&gt;</code> and <code>load &lt;4 x i32&gt;</code>
+            at <code>llvm/test/Analysis/CostModel/X86/load_store.ll:3753</code>, <code>:4038</code> and <code>:3765</code>
+            (its SSE2 run), <code>add i32</code> and <code>add &lt;4 x i32&gt;</code> at <code>arith-int.ll:20-21</code>
+            in the same directory (its SSSE3 run), all recorded upstream by <code>update_analyze_test_checks.py</code>
+            <span class="src">from the tests</span>; <code>add &lt;2 x i32&gt;</code> has no golden line. So four lanes are
+            cheapest per element <span class="recon">reconstruction</span>. The middle block's
+            <code>llvm.vector.reduce.add.v4i32</code>, cost 3, is charged afterwards.
+          </p>
+          <h3>Three bounds on the interleave count</h3>
+          <p>
+            Register pressure gives the first bound. LV counts values live at each recipe; for <code>sum</code> at VF 4 the
+            peak is two vector registers, the accumulator and the loaded vector at the add. The bound is
+            <code>bit_floor((registers − loop-invariant − 1) / max(1, live − 1))</code>, a form that counts the induction
+            variable once and is on by default (<code>llvm/lib/Transforms/Vectorize/LoopVectorize.cpp:3744-3749</code>,
+            <code>-enable-ind-var-reg-heur</code> at <code>:330-332</code>) <span class="src">from the code</span>. With 16
+            vector registers, none invariant and two live, that is <code>bit_floor(15 / 1) = 8</code>
+            (<code>vf_ic.py</code> → <code>vf_ic.out</code>) <span class="recon">reconstruction</span>. The
+            target's cap is the second, <code>llvm/lib/Target/X86/X86TargetTransformInfo.cpp:236-253</code>:
+          </p>
+<pre><code>unsigned X86TTIImpl::getMaxInterleaveFactor(ElementCount VF,
+                                            bool HasUnorderedReductions) const {
+  // If the loop will not be vectorized, don't interleave the loop.
+  // Let regular unroll to unroll the loop, which saves the overflow
+  // check and memory check cost.
+  if (VF.isScalar())
+    return 1;
+
+  if (ST-&gt;isAtom())
+    return 1;
+
+  // Sandybridge and Haswell have multiple execution ports and pipelined
+  // vector units.
+  if (ST-&gt;hasAVX())
+    return 4;
+
+  return 2;
+}</code></pre>
+          <p>
+            The trip-count bound, from SCEV's maximum of 2<sup>31</sup> − 1 iterations, leaves 2 standing. Then
+            <code>llvm/lib/Transforms/Vectorize/LoopVectorize.cpp:3839-3854</code> clamps and, because <code>sum</code> has
+            a reduction, returns at once:
+          </p>
+<pre><code>  // Clamp the calculated IC to be between the 1 and the max interleave count
+  // that the target and trip count allows.
+  if (IC &gt; MaxInterleaveCount)
+    IC = MaxInterleaveCount;
+  else
+    // Make sure IC is greater than 0.
+    IC = std::max(1u, IC);
+
+  assert(IC &gt; 0 &amp;&amp; "Interleave count must be greater than 0.");
+
+  // Interleave if we vectorized this loop and there is a reduction that could
+  // benefit from interleaving.
+  if (VF.isVector() &amp;&amp; HasReductions) {
+    LLVM_DEBUG(dbgs() &lt;&lt; "LV: Interleaving because of reductions.\n");
+    return IC;
+  }</code></pre>
+          <p>
+            So IC is 2, and it is the cap, not the registers, that decides (<a href="../project/#D139">D139</a>):
+            <code>-march=x86-64-v3</code> or <code>-mllvm -force-target-max-vector-interleave=4</code> moves it. Epilogue
+            vectorisation needs VF × IC ≥ 16, so <code>sum</code> on SSE2 keeps a scalar remainder while AVX2 and AVX-512
+            builds get a vector epilogue (<a href="../project/#D134">D134</a>). Figure {{fig-p3-ic-funnel}} sets the same
+            arithmetic out for four targets.
+          </p>
+          <figure class="figure wide" id="fig-p3-ic-funnel">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One loop, four targets: how each narrows the interleave count</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1080 320" role="img" aria-label="Interleave count as a funnel, one row per target. x86-64 with SSE2, clang&#39;s default: VF 4; register bound 8, target cap 2, trip-count bound 2; IC 2; 4 times 2 is 8, below 16, so a scalar remainder. x86-64-v3 with AVX2: VF 8; 8, 4, 4; IC 4; 32 at least 16, a vector epilogue. AArch64 generic CPU at the pin: VF 4; 16, 4, 4; IC 4; 16 at least 16, a VF-4 epilogue. AArch64 generic before commit d445267fbb56: VF 4; 16, 2, 2; IC 2; no epilogue.">
+                <defs><marker id="fig-p3-ic-funnel-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker></defs>
+                <text x="20" y="22" class="svg-lane">INTERLEAVE COUNT: THREE BOUNDS, THEN THE EPILOGUE TEST</text>
+                <text x="330" y="48" class="svg-lane" text-anchor="middle">REGISTER BOUND</text>
+                <text x="520" y="48" class="svg-lane" text-anchor="middle">TARGET CAP</text>
+                <text x="710" y="48" class="svg-lane" text-anchor="middle">TRIP-COUNT BOUND</text>
+                <text x="900" y="48" class="svg-lane" text-anchor="middle">RESULT</text>
+                <text x="20" y="82" class="svg-step">x86-64, SSE2 (clang default)</text>
+                <text x="20" y="99" class="svg-sub">VF 4</text>
+                <rect x="294.0" y="70" width="72" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="330" y="89" class="svg-step" text-anchor="middle">8</text>
+                <rect x="511.0" y="70" width="18" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="535.0" y="89" class="svg-step">2</text>
+                <line x1="370.0" y1="84" x2="507.0" y2="84" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <rect x="701.0" y="70" width="18" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="725.0" y="89" class="svg-step">2</text>
+                <line x1="551.0" y1="84" x2="697.0" y2="84" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <text x="810" y="82" class="svg-sub">IC 2 · 4×2 = 8 < 16</text>
+                <text x="810" y="99" class="svg-step">scalar remainder</text>
+                <text x="20" y="140" class="svg-step">x86-64-v3, AVX2</text>
+                <text x="20" y="157" class="svg-sub">VF 8</text>
+                <rect x="294.0" y="128" width="72" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="330" y="147" class="svg-step" text-anchor="middle">8</text>
+                <rect x="502.0" y="128" width="36" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="520" y="147" class="svg-step" text-anchor="middle">4</text>
+                <line x1="370.0" y1="142" x2="498.0" y2="142" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <rect x="692.0" y="128" width="36" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="710" y="147" class="svg-step" text-anchor="middle">4</text>
+                <line x1="542.0" y1="142" x2="688.0" y2="142" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <text x="810" y="140" class="svg-sub">IC 4 · 8×4 = 32 ≥ 16</text>
+                <text x="810" y="157" class="svg-step">vector epilogue</text>
+                <text x="20" y="198" class="svg-step">AArch64 generic, at the pin</text>
+                <text x="20" y="215" class="svg-sub">VF 4</text>
+                <rect x="258.0" y="186" width="144" height="28" rx="2" fill="#dfede5" stroke="#367f59"/>
+                <text x="330" y="205" class="svg-step" text-anchor="middle">16</text>
+                <rect x="502.0" y="186" width="36" height="28" rx="2" fill="#dfede5" stroke="#367f59"/>
+                <text x="520" y="205" class="svg-step" text-anchor="middle">4</text>
+                <line x1="406.0" y1="200" x2="498.0" y2="200" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <rect x="692.0" y="186" width="36" height="28" rx="2" fill="#dfede5" stroke="#367f59"/>
+                <text x="710" y="205" class="svg-step" text-anchor="middle">4</text>
+                <line x1="542.0" y1="200" x2="688.0" y2="200" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <text x="810" y="198" class="svg-sub">IC 4 · 4×4 = 16 ≥ 16</text>
+                <text x="810" y="215" class="svg-step">VF-4 epilogue</text>
+                <text x="20" y="256" class="svg-step">AArch64 generic, before</text>
+                <text x="20" y="273" class="svg-sub">VF 4 · d445267fbb56</text>
+                <rect x="258.0" y="244" width="144" height="28" rx="2" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="330" y="263" class="svg-step" text-anchor="middle">16</text>
+                <rect x="511.0" y="244" width="18" height="28" rx="2" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="535.0" y="263" class="svg-step">2</text>
+                <line x1="406.0" y1="258" x2="507.0" y2="258" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <rect x="701.0" y="244" width="18" height="28" rx="2" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="725.0" y="263" class="svg-step">2</text>
+                <line x1="551.0" y1="258" x2="697.0" y2="258" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <text x="810" y="256" class="svg-sub">IC 2 · 4×2 = 8 < 16</text>
+                <text x="810" y="273" class="svg-step">no epilogue</text>
+                <text x="20" y="306" class="svg-note">apple-m1 and other FeatureMaxInterleaveFactor4 cores have used a cap of 4 since LLVM 16; register bounds assume two live vector registers.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              A reconstruction, every input cited to a code line in <code>vf_ic.py</code>; the AVX2 row is not checked
+              against a golden. Two goldens show the x86 row with nothing forced: <code>LoopVectorize/X86/pr39160.ll</code>,
+              an <code>or</code> reduction (<code>update_test_checks.py</code>), and the hand-written remark test
+              <code>vectorization-remarks.ll:5</code>, "vectorization width: 4, interleaved count: 2".
+            </p>
+          </figure>
+          <h3>The skeleton it builds</h3>
+          <p>
+            With VF 4 × IC 2 chosen, LV lays out a guard on the iteration count, <code>vector.ph</code>, a body with two
+            <code>&lt;4 x i32&gt;</code> accumulators started at <code>zeroinitializer</code> (the identity of
+            <code>add</code>, with <code>s = 0</code> folded into lane 0), and a <code>middle.block</code> that adds the two
+            parts as <code>bin.rdx</code> and calls <code>llvm.vector.reduce.add.v4i32</code>. The InstCombine at c#101
+            gives it final arithmetic: <code>n.vec</code> is the trip count masked with 2<sup>31</sup> − 8 = 2147483640, and
+            the minimum-iterations test narrows back to <code>icmp ult i32 %n, 8</code>. Here is that stretch of the
+            hand-off IR. It is a reconstruction: of the full listing's 59 lines, 54 are tied to a line some golden recorded,
+            mostly the AArch64 whole-pipeline test, <code>reduction.ll</code> and two x86 PhaseOrdering tests, and no
+            compiler printed it <span class="recon">reconstruction</span>. Every line of this stretch is among the 54; the
+            five without a golden lie outside it, and <a href="#p3-handoff-and-lto">section 8</a> marks the two it shows. Name suffixes
+            such as the <code>7</code> of <code>for.body.preheader7</code> and the <code>5</code> of
+            <code>%vec.phi5</code> are the counter <code>ValueSymbolTable::makeUniqueName</code> appends when a name is
+            taken (<code>llvm/lib/IR/ValueSymbolTable.cpp:58-64</code>); their values are the reconstruction's, and a real
+            build may print others:
+          </p>
+<pre><code>for.body.preheader:
+  %wide.trip.count = zext nneg i32 %n to i64
+  %min.iters.check = icmp ult i32 %n, 8
+  br i1 %min.iters.check, label %for.body.preheader7, label %vector.ph
+vector.ph:
+  %n.vec = and i64 %wide.trip.count, 2147483640
+  br label %vector.body
+vector.body:
+  %index = phi i64 [ 0, %vector.ph ], [ %index.next, %vector.body ]
+  %vec.phi = phi &lt;4 x i32&gt; [ zeroinitializer, %vector.ph ], [ %2, %vector.body ]
+  %vec.phi5 = phi &lt;4 x i32&gt; [ zeroinitializer, %vector.ph ], [ %3, %vector.body ]
+  %0 = getelementptr inbounds nuw [4 x i8], ptr %a, i64 %index
+  %1 = getelementptr inbounds nuw i8, ptr %0, i64 16
+  %wide.load = load &lt;4 x i32&gt;, ptr %0, align 4, !tbaa !4
+  %wide.load6 = load &lt;4 x i32&gt;, ptr %1, align 4, !tbaa !4
+  %2 = add &lt;4 x i32&gt; %wide.load, %vec.phi
+  %3 = add &lt;4 x i32&gt; %wide.load6, %vec.phi5
+  %index.next = add nuw i64 %index, 8
+  %4 = icmp eq i64 %index.next, %n.vec
+  br i1 %4, label %middle.block, label %vector.body, !llvm.loop !8
+middle.block:
+  %bin.rdx = add &lt;4 x i32&gt; %3, %2
+  %5 = tail call i32 @llvm.vector.reduce.add.v4i32(&lt;4 x i32&gt; %bin.rdx)
+  %cmp.n = icmp eq i64 %n.vec, %wide.trip.count
+  br i1 %cmp.n, label %for.cond.cleanup, label %for.body.preheader7</code></pre>
+          <p>
+            The vector <code>add</code>s carry no <code>nsw</code>, though clang's scalar add did. After building the plan,
+            LV drops the wrap flags from every user of an add reduction,
+            <code>llvm/lib/Transforms/Vectorize/VPlanTransforms.cpp:2495-2511</code>:
+          </p>
+<pre><code>void VPlanTransforms::clearReductionWrapFlags(VPlan &amp;Plan) {
+  for (VPRecipeBase &amp;R :
+       Plan.getVectorLoopRegion()-&gt;getEntryBasicBlock()-&gt;phis()) {
+    auto *PhiR = dyn_cast&lt;VPReductionPHIRecipe&gt;(&amp;R);
+    if (!PhiR)
+      continue;
+    RecurKind RK = PhiR-&gt;getRecurrenceKind();
+    if (RK != RecurKind::Add &amp;&amp; RK != RecurKind::Mul &amp;&amp; RK != RecurKind::Sub &amp;&amp;
+        RK != RecurKind::AddChainWithSubs)
+      continue;
+
+    for (VPUser *U : collectUsersRecursively(PhiR))
+      if (auto *RecWithFlags = dyn_cast&lt;VPRecipeWithIRFlags&gt;(U)) {
+        RecWithFlags-&gt;dropPoisonGeneratingFlags();
+      }
+  }
+}</code></pre>
+          <p>
+            Summing across lanes reorders the additions, and a reordered partial sum can overflow where the source order
+            did not; the scalar remainder keeps its <code>add nsw</code> (<a href="../project/#D138">D138</a>). The code
+            states no motive; that one is a reading. LV also rewrites both loop IDs. Both loops gain
+            <code>llvm.loop.isvectorized</code> and <code>llvm.loop.unroll.runtime.disable</code>: the vector loop because X86
+            leaves <code>UnrollVectorizedLoop</code> false, the remainder because no runtime checks were needed; that is
+            what stops the late LoopUnroll. <code>sum</code> needs
+            no runtime alias checks, because it only loads, so at run time the one gate is <code>min.iters.check</code>:
+            <code>n ≤ 0</code> returns from the guard, 1 to 7 elements run only the scalar loop, and from 8 up the vector
+            loop takes ⌊n/8⌋ iterations and the scalar loop finishes <code>n mod 8</code>.
+          </p>
+          <h3>What a remark would show, and what AArch64 does</h3>
+          <p>
+            The cheapest real check is a remark. <code>clang -O2 -c sum.c -Rpass=loop-vectorize</code> should print
+            "vectorized loop (vectorization width: 4, interleaved count: 2)", the string
+            <code>LoopVectorizationPlanner.cpp:127-133</code> builds; that is a prediction, not an observation. But remarks
+            change the build: <code>-Rpass*</code> silently turns on location-only debug info, and since 23.1.0 LV adds
+            <code>llvm.loop.vectorize.body</code> and <code>.epilogue</code> metadata only when remarks are on
+            (<a href="../project/#D132">D132</a>). Real 23.1.4 code of the same shape does exist: a libFuzzer loop from the
+            attested 23.1.4 release tarball is VF 4 × IC 2, with two <code>movdqu</code> per iteration and an index step of 8
+            (<code>fuzzer_loop_facts.py</code>, read as data, never run) <span class="recon">measured here</span>. It counts non-zero elements rather than adding them, was built at
+            -O3 by a PGO + ThinLTO release, and is not <code>sum</code>: no byte of it is <code>clang -O2 -c sum.c</code>
+            output. Its bytes are
+            <a href="../machine-code/#p5-release-and-linker">Part 5's</a>.
+          </p>
+          <p>
+            The AArch64 whole-pipeline golden, <code>PhaseOrdering/AArch64/hoist-runtime-checks.ll</code>
+            (<code>update_test_checks.py</code>, <code>default&lt;O3&gt;</code> on <code>arm64-apple-macosx11.0.0</code> with
+            the generic CPU), recorded upstream and not run here, prints four accumulators, an index step of 16 and a VF-4 epilogue
+            <span class="src">from the tests</span>. That is the same code under another cap. AArch64 returns 4 for
+            unordered reductions at VF ≤ 4 since <code>d445267fbb56</code> (2026-06-26, first in 23.1.0), and 4 × 4 = 16
+            meets the epilogue minimum (<a href="../project/#D157">D157</a>). Before that commit the same golden recorded
+            VF 4 × IC 2 with no epilogue. apple-m1, clang's default CPU on arm64 macOS, already had a cap of 4 since LLVM
+            16. x86 does not vectorise an unannotated <code>float</code> sum at all without reassociation, while AArch64 and
+            RISC-V use in-order reductions (<a href="../project/#D135">D135</a>).
+          </p>

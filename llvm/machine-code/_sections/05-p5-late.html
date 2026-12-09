@@ -1,0 +1,93 @@
+          <h2 id="p5-late"><span class="secnum">{{S}}</span>After allocation: expansion, placement and the domain fix</h2>
+          <p>
+            After the frame, the remaining pseudo-instructions become real ones. <code>V_SET0</code>, each zero vector,
+            expands to <code>XORPSrr</code> on a target without AVX; <code>MOV32r0</code>, each zero integer, to
+            <code>XOR32rr</code>; and the generic expansion resolves <code>COPY</code> and <code>SUBREG_TO_REG</code> (a 32-bit
+            value placed in a 64-bit register whose upper half is known to be zero)
+            (<code>X86InstrInfo.cpp:6179-6180</code>, <code>:6194-6199</code>; <code>ExpandPostRAPseudos.cpp:128-166</code>).
+            The x86 pseudo expansion pass turns <code>RET</code> into <code>RET64</code>
+            (<code>X86ExpandPseudo.cpp:422-428</code>) <span class="src">from the code</span>. Then the control-flow
+            passes run. <code>BranchFolder</code> loops to a fixed point over tail merging, branch simplification and
+            hoisting; it merges a common tail of at least three instructions across at most 150 predecessors
+            (<code>BranchFolding.cpp:95-105</code>, <code>:276-290</code>). The block at <code>0x7c</code>,
+            <code>xorl %eax, %eax</code> and a second <code>retq</code>, is both MachineSink's sunk zero and a duplicated return. Which pass, this
+            one or tail duplication, duplicates the <code>retq</code> is one of the open verdicts.
+          </p>
+          <p>
+            <code>MachineBlockPlacement</code> builds chains of blocks from the innermost loop outward and lays them out
+            in topological order unless branch probabilities argue otherwise (<code>MachineBlockPlacement.cpp:9-24</code>).
+            It finishes by
+            aligning blocks. x86's preferred loop alignment is 16 (<code>X86ISelLowering.cpp:2869-2870</code>), and a loop
+            block gets it when it is not much colder than the entry or its header and is entered mostly by jumps
+            <span class="src">from the code</span>. By reading, both of <code>sum</code>'s loop headers qualify, as in the
+            goldens of the same loop skeleton, though <code>sum</code>'s block frequencies were not computed
+            <span class="recon">reconstruction</span>. Earlier in the listing, the "Post RA top-down list latency
+            scheduler" (<code>opt-pipeline.ll:189</code>) does nothing under default tuning: it returns early unless the scheduling model sets
+            <code>PostRAScheduler</code>, and clang's <code>-tune-cpu generic</code> selects <code>SandyBridgeModel</code>,
+            which does not (gotcha <a href="../project/#D222">D222</a>; present).
+          </p>
+
+          <h3>The domain fix keeps a promise</h3>
+          <p>
+            In Part 4's reconstruction, selection chose <code>MOVUPSrm</code> for <code>sum</code>'s vector loads because
+            it is one byte shorter than <code>MOVDQUrm</code>, with a note that a later pass would convert it
+            (<a href="../isel/#p4-sum-selected">Part 4</a>). That pass is "X86 Execution Dependency
+            Fix", an <code>ExecutionDomainFix</code> over the 128-bit registers, added in the pre-emit hook above -O0
+            (<code>X86TargetMachine.cpp:391-397</code>, <code>:557-559</code>; <code>opt-pipeline.ll:198</code>). Its table gives
+            each instruction a packed-single, packed-double and packed-integer form.
+            <code>llvm/lib/Target/X86/X86ReplaceableInstrs.def:13-20</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>#define ENTRY(A, B, C) {X86::A, X86::B, X86::C},
+static const uint16_t ReplaceableInstrs[][3] = {
+// PackedSingle, PackedDouble, PackedInt
+ENTRY(MOVAPSmr, MOVAPDmr, MOVDQAmr)
+ENTRY(MOVAPSrm, MOVAPDrm, MOVDQArm)
+ENTRY(MOVAPSrr, MOVAPDrr, MOVDQArr)
+ENTRY(MOVUPSmr, MOVUPDmr, MOVDQUmr)
+ENTRY(MOVUPSrm, MOVUPDrm, MOVDQUrm)</code></pre>
+          <p>
+            <code>PADDDrr</code> exists only in the integer domain. When it reads a register whose domain is still open,
+            the pass collapses that value to packed-integer and rewrites every instruction that defined it
+            (<code>ExecutionDomainFix.cpp:257-258</code>, <code>:308-311</code>). For <code>sum</code> that is four
+            instructions: both loads become <code>MOVDQUrm</code>, and both zeroing <code>XORPSrr</code> become
+            <code>PXORrr</code> through the row at <code>:36</code> <span class="recon">reconstruction</span>. Each is one
+            byte longer: <code>movdqu</code> is <code>f3 0f 6f /r</code> against <code>0f 10 /r</code>, and
+            <code>pxor</code> is <code>66 0f ef /r</code> against <code>0f 57 /r</code> (<code>SSE-64.s:875-876</code>, <code>:1395-1396</code>,
+            <code>SSE2-64.s:1059-1060</code>, <code>:3387-3388</code>, hand-written CHECK lines) <span class="src">from the tests</span>. The 16-byte
+            loop alignment absorbs the four bytes. Without the pass <code>sum</code> is still 127 bytes, its two pads grow
+            from 13 and 6 to 15 and 8, and 72 of the 127 byte positions differ <span class="recon">reconstruction</span>.
+            Figure {{fig-p5-byte-map}} outlines the four added bytes.
+          </p>
+
+          <h3>The new pass manager at the pin</h3>
+          <p>
+            clang runs codegen on the legacy pass manager, so none of what follows reaches <code>clang -O2 -c sum.c</code>.
+            But the new-PM x86 pipeline at the pin has a TODO where the domain fix belongs.
+            <code>llvm/lib/Target/X86/X86CodeGenPassBuilder.cpp:181-186</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>void X86CodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &amp;PMW) const {
+  if (getOptLevel() != CodeGenOptLevel::None) {
+    // TODO(boomanaiden154): Add X86ExecutionDomainFixPass here once it has
+    // been ported.
+    addMachineFunctionPass(BreakFalseDepsPass(), PMW);
+  }</code></pre>
+          <p>
+            Under <code>-Xclang -fenable-new-pm-codegen</code>, <code>sum</code> would keep <code>movups</code> and
+            <code>xorps</code> (<a href="../project/#D210">D210</a>; fixed on main by <code>62ca49452197</code>, #238546,
+            2026-11-04). The pinned golden <code>llc-pipeline-npm.ll</code> shows two more slips.
+            <code>stack-slot-coloring</code> runs twice (<a href="../project/#D209">D209</a>; fixed on main by
+            <code>0de567b62a5b</code>, #210760, 2026-07-20, six days after release/23.x branched).
+            <code>X86FixupVectorConstantsPass</code> reports the name <code>x86-fixup-inst-tuning</code> because of a
+            template typo (<a href="../project/#D208">D208</a>; fixed on main by <code>ff296a23469b</code>, #229840,
+            2026-10-07). None of the three fixes is in 23.1.5, 23.1.6 or 23.1.7. At the pin the builder has 13 TODO lines and the
+            registry 26 placeholder passes, registered but not yet ported; on main (8 Dec 2026)
+            there are no TODO lines and 5 placeholders <span class="recon">measured here</span>
+            (<code>lab/results/machine-codegen/npm_status.py</code>; main from the freshness pass).
+          </p>
+          <p>
+            One pass is absent from the default x86 pipeline. x86 enables the machine outliner but does not set
+            <code>SupportsDefaultOutlining</code>, so only clang's <code>-moutline</code> turns it on
+            (<code>X86TargetMachine.cpp:207</code>; <code>CommonArgs.cpp:3009-3017</code>). AArch64 adds it by default but
+            outlines only <code>minsize</code> functions, and because it is a module pass it splits codegen's per-function
+            pipeline in two (gotcha <a href="../project/#D227">D227</a>; present in 23.1.5–23.1.7, cited code unchanged on main as of 8&nbsp;December 2026).
+          </p>

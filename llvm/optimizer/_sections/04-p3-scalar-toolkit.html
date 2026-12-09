@@ -1,0 +1,118 @@
+          <h2 id="p3-scalar-toolkit"><span class="secnum">{{S}}</span>The passes that find nothing in <code>sum</code>, and what they look for</h2>
+          <p class="lede">
+            Most of the strip is grey. EarlyCSE, GVN, LICM, DSE, SCCP, ADCE and the alias analyses each look at
+            <code>sum</code> and find nothing: no second load of one address, no store, no loop-invariant computation, no
+            constant. Each is still worth reading: a cheap engine over four shared analyses, run on a fixed budget, with
+            options that differ by call site. Comments that have drifted from the code are gathered in
+            Figure {{fig-p3-errata}}.
+          </p>
+          <p>
+            The four shared analyses are the dominator tree, MemorySSA, the alias-analysis chain and ValueTracking.
+            The dominator tree is built by Semi-NCA, not Lengauer–Tarjan, and survives any pass that reports
+            <code>CFGAnalyses</code> preserved <span class="src">from the code</span>. MemorySSA treats all of memory as one
+            versioned variable: every write is a <code>MemoryDef</code>, every read a <code>MemoryUse</code>, joins get
+            <code>MemoryPhi</code>s, and construction is mem2reg's algorithm run on that one variable. For
+            <code>sum</code> it is short: the function writes nothing, so every load's clobber is
+            <code>liveOnEntry</code>. The alias chain is a vector asked in order, stopping at the first answer that is not
+            <code>MayAlias</code>: <code>BasicAA</code>, then scoped <code>noalias</code>, then TBAA, then
+            <code>GlobalsAA</code>. Order changes code. In <code>llvm/test/Analysis/BasicAA/full-store-partial-alias.ll</code>
+            (hand-written CHECK lines at <code>:17-18</code>), BasicAA's <code>PartialAlias</code> on a union type-pun stops
+            the chain before TBAA and GVN keeps the load, while <code>-aa-pipeline=tbaa</code> alone lets GVN fold the
+            function to <code>ret i32 0</code> <span class="src">from the tests</span>
+            (<a href="../project/#D129">D129</a>).
+          </p>
+          <h3>Redundancy: EarlyCSE and GVN</h3>
+          <p>
+            EarlyCSE is one dominator-tree walk with scoped hash tables. Plain EarlyCSE uses no alias analysis for memory:
+            one generation counter is bumped by every possible write, and on entry to every block with more than one
+            predecessor, so it forwards no load across any store, even to another global, or across any merge; only
+            <code>early-cse&lt;memssa&gt;</code> sees through (<a href="../project/#D126">D126</a>). <code>sum</code>'s
+            single load per iteration gives it nothing to merge.
+          </p>
+          <p>
+            GVN still iterates to a fixpoint, numbers expressions by opcode, type and operand numbers, and finds leaders by
+            dominance. It is not re-run after its own PRE, and the order in which it requests analyses changes standalone
+            results; both are FIXMEs in the source (<a href="../project/#D125">D125</a>). Scalar PRE refuses compares and
+            GEPs on purpose, so CodeGenPrepare can sink them, and load PRE inserts at most one load
+            (<a href="../project/#D131">D131</a>). In <code>sum</code> the one load's address changes every iteration, so
+            GVN finds no second value for it. Its memory questions still go to MemoryDependenceAnalysis. 23.1 added a
+            MemorySSA engine for load elimination (<code>0a758f935613</code>), off by default
+            (<a href="../project/#D154">D154</a>). Turning it on with <code>-enable-gvn-memoryssa</code> alone leaves
+            <code>enable-gvn-memdep</code> true, so <code>GVNPass::run</code> computes MemDep first and then reaches the
+            assert at <code>llvm/lib/Transforms/Scalar/GVN.cpp:891-892</code>, "On-demand computation of MemSSA implies
+            that MemDep is disabled!", which an assertions build would stop on <span class="src">from the code</span>
+            (<a href="../project/#D84">D84</a>). On main (8 Dec 2026) the two options are mutually exclusive, since
+            <code>34b1799860</code> (#217896, 2026-09-03); the fix is in none of 23.1.5, 23.1.6 or 23.1.7. The pass option
+            <code>gvn&lt;memoryssa&gt;</code> also turns MemDep off; 41 of the 231 GVN test files run it
+            (<code>scalar-opts/gvn_counts.sh</code>) <span class="recon">measured here</span>.
+          </p>
+          <h3>Memory: LICM and DSE</h3>
+          <p>
+            LICM hoists to the preheader, sinks to the exits and promotes must-aliased locations to registers. A load is
+            hoistable when its clobbering access is <code>liveOnEntry</code> or outside the loop and its address does not
+            change inside it. <code>sum</code>'s element load depends on the counter, so nothing hoists. DSE walks
+            MemorySSA's def chain upward from each store; <code>sum</code> stores
+            nothing once SROA is done.
+          </p>
+          <p>
+            Both run on budgets. DSE walks at most 90 units per killing store (1 per step in its block, 5 in another), 150
+            accesses, 50 blocks for its path check and 5,000 defs, and LICM gives up promotion above 250 accesses and
+            falls back to imprecise answers after 100 clobber queries per loop. A missed dead store or promotion can be a budget, not a logic gap (<a href="../project/#D130">D130</a>); <code>sum</code> is far
+            inside all of them.
+          </p>
+          <h3>Constants, ranks and deadness</h3>
+          <p>
+            SCCP starts optimistic, every value constant and every block dead until shown otherwise, and widens a range at
+            most ten times before giving up; <code>sum</code>'s counter has no constant to find. Reassociate sorts
+            commutative trees by rank and does touch <code>sum</code>: at c#38 it swaps the
+            <code>add</code> to element first and keeps <code>nsw</code>, settled by reading
+            <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            "Dead" depends on the pass. An unused <code>readnone nounwind</code> call survives without
+            <code>willreturn</code>, ADCE keeps possibly infinite loops, and plain <code>dce</code> is in no default
+            pipeline (<a href="../project/#D127">D127</a>); <code>sum</code> has no dead instruction for any of them.
+            SimplifyCFG's options differ per call site: <code>HoistCommonInsts=false</code> still hoists identical
+            successors early (<a href="../project/#D123">D123</a>), and the switch that would preserve the dominator tree
+            is a development option, off, which main removed on 2026-12-04 (<code>c93435d559</code>, #248854; main as of 8 Dec 2026) and in none of
+            23.1.5 to 23.1.7 (<a href="../project/#D124">D124</a>). SROA gained an opt-in <code>AggregateToVector</code> mode in
+            23.1 for its late instance (<a href="../project/#D155">D155</a>).
+          </p>
+          <figure class="figure wide" id="fig-p3-errata">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Where the middle end's comments and docs disagree with its code</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead><tr><th>finding</th><th>where (at the pin)</th><th>what the text says, and what the code does</th></tr></thead>
+                <tbody>
+                  <tr><td><a href="../project/#D94">D94</a></td><td><code>MemorySSA.h:19-53</code></td><td>its worked example writes <code>load i32* %0</code>, which no longer parses: every <code>load</code> now needs an explicit result type</td></tr>
+                  <tr><td><a href="../project/#D100">D100</a></td><td><code>AliasAnalysis.md</code></td><td>documents a removed chaining interface; never mentions TBAA, scoped <code>noalias</code> or <code>BatchAAResults</code></td></tr>
+                  <tr><td><a href="../project/#D95">D95</a></td><td><code>LICM.cpp:33-35</code>, <code>:883-886</code>, <code>:907-911</code></td><td>"a temporary alloca'd variable" and a "depth first" walk; the code uses <code>SSAUpdater</code> and RPO</td></tr>
+                  <tr><td><a href="../project/#D102">D102</a></td><td><code>DeadStoreElimination.cpp:140-143</code></td><td><code>-dse-memoryssa-defs-per-block-limit</code> (5,000) caps a function-wide vector, not a per-block count</td></tr>
+                  <tr><td><a href="../project/#D97">D97</a></td><td><code>Scalar/SCCP.cpp:89-91</code>, <code>:108-120</code></td><td>"cannot actually delete the blocks", just above the code that deletes them</td></tr>
+                  <tr><td><a href="../project/#D98">D98</a></td><td><code>IPO/SCCP.cpp:263-266</code></td><td>"return undef"; the code writes <code>poison</code></td></tr>
+                  <tr><td><a href="../project/#D96">D96</a></td><td><code>Reassociate.cpp:14-18</code></td><td>arguments rank 1, others from 2; <code>BuildRankMap</code> gives the first argument 3 and blocks <code>++Rank &lt;&lt; 16</code></td></tr>
+                  <tr><td><a href="../project/#D99">D99</a></td><td><code>DCE.cpp:9-14</code>, <code>Scalar.h:29-32</code></td><td>describe a "Dead Inst Elimination" pass that does not exist</td></tr>
+                  <tr><td><a href="../project/#D93">D93</a></td><td><code>SimplifyCFG.cpp:3814-3822</code></td><td>"two or fewer PHI nodes"; the test runs before the current PHI is counted, so three are if-converted (both from 2006)</td></tr>
+                  <tr><td><a href="../project/#D110">D110</a></td><td><code>InstCombineCompares.cpp:7788-7794</code></td><td>the compare-ordering comment states the operand order backwards in its second sentence</td></tr>
+                  <tr><td><a href="../project/#D104">D104</a></td><td><code>LoopIdiomRecognize.cpp:143-148</code></td><td><code>-disable-loop-idiom-wcslen</code> says "enable conversion of loop(s) to wcslen"</td></tr>
+                  <tr><td><a href="../project/#D105">D105</a></td><td><code>InlineCost.h:262</code></td><td>a level "above 3" is aggressive; the code tests <code>OptLevel &gt; 2</code></td></tr>
+                  <tr><td><a href="../project/#D106">D106</a></td><td><code>VectorizationPlan.rst:24-26</code></td><td>VPlans are built after the cost decisions; the code picks the VF by costing VPlans</td></tr>
+                  <tr><td><a href="../project/#D108">D108</a></td><td><code>LangRef.md:8089-8094</code></td><td>the vectoriser adds loop-kind metadata "automatically"; the code adds it only when remarks are on</td></tr>
+                  <tr><td><a href="../project/#D109">D109</a></td><td><code>LoopVectorize.cpp:3721-3723</code></td><td>tail-folded loops get IC 1; the code lets some interleave</td></tr>
+                  <tr><td><a href="../project/#D107">D107</a></td><td><code>LoopAccessAnalysis.cpp:88-93</code></td><td><code>-runtime-memory-check-threshold</code> says it limits runtime checks; only LoopVersioningLICM reads it, and LV's cap is <code>-vectorize-memory-check-threshold</code>, 128</td></tr>
+                  <tr><td><a href="../project/#D89">D89</a></td><td><code>NewPassManager.md:488-509</code></td><td>the legacy manager "somewhat works with the optimization pipeline"; no legacy <code>-O</code> pipeline remains</td></tr>
+                  <tr><td><a href="../project/#D92">D92</a></td><td><code>llc.cpp:224-232</code> (<code>llvm/tools/</code>)</td><td><code>-passes</code> carries a comment copied from <code>opt</code>; in <code>llc</code> it selects the new-PM driver for <code>.mir</code> input only</td></tr>
+                  <tr><td><a href="../project/#D111">D111</a></td><td><code>FatLTO.rst:53-56</code>, <code>:76</code>, <code>:109</code>, <code>:115</code></td><td>only ELF is supported (COFF too since LLVM 22); <code>ThinLTODefaultPipeline</code> runs after embedding; clang passes <code>--lto=</code> to ld.lld (it passes only <code>--fat-lto-objects</code>)</td></tr>
+                  <tr><td><a href="../project/#D86">D86</a></td><td><code>LoopVectorize.cpp:18-34</code></td><td>"This pass has three parts", then four; fixed on main (<code>db43068f05</code>, 2026-11-07), not in 23.1.5 to 23.1.7</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Each row is read in the pinned source <span class="src">from the code</span>; paths are under
+              <code>llvm/lib/</code>, <code>llvm/include/llvm/</code> or <code>llvm/docs/</code> unless shown. All but D86 still hold in
+              23.1.5 to 23.1.7 and on main (8 Dec 2026). None changes what the compiler does; each misleads a reader of the source.
+            </p>
+          </figure>

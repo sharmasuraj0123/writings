@@ -1,0 +1,119 @@
+          <h2 id="p3-loops"><span class="secnum">{{S}}</span>Canonical loops: rotation, SCEV and the widened counter</h2>
+          <p class="lede">
+            Every loop pass expects a canonical loop, and the pipeline makes one before asking anything else. For
+            <code>sum</code> that means a guard in front, a test at the bottom, a 64-bit counter with a computed trip count,
+            and an exit test that compares against it. Four executions do it: LoopRotate, IndVarSimplify and the two
+            InstCombines that follow each.
+          </p>
+          <p>
+            No loop pass runs on a raw loop. Each <code>FunctionToLoopPassAdaptor</code> first runs
+            <code>LoopSimplify</code> and <code>LCSSA</code> as a private two-pass pipeline
+            <span class="src">from the code</span>. LoopSimplify's canonical form is a preheader with a single entry edge,
+            exit blocks reached only from inside the loop, and exactly one back edge. LCSSA puts a PHI in the exit block for
+            every value live across the boundary; for <code>sum</code> that is <code>s</code> (c#41). Inside function
+            simplification there are two loop pipelines: the first, with MemorySSA, holds LICM, LoopRotate and unswitching;
+            the second, without it because its passes do not preserve it, holds LoopIdiomRecognize, IndVarSimplify,
+            LoopDeletion and LoopFullUnroll.
+          </p>
+          <h3>Rotation and the guard</h3>
+          <p>
+            LoopRotate turns a top-tested <code>for</code> into a bottom-tested loop by cloning the header into the
+            preheader, and refuses when the header has more than 16 instructions (<code>-rotation-max-header-size</code>);
+            under <code>minsize</code> its threshold is 0 unless vectorisation was forced, because "Vectorization requires
+            loop-rotation". At c#45 the header's compare is cloned into the entry with <code>i = 0</code>, giving
+            <code>icmp slt i32 0, %n</code>, and the latch now tests the incremented counter. The InstCombine at c#49 moves
+            the constant to the right: <code>icmp sgt i32 %n, 0</code>, a canonical predicate, so it stays
+            (<code>InstCombineCompares.cpp:7790-7794</code>) <span class="recon">reconstruction</span>. An unsigned
+            <code>sum</code> would end up with <code>icmp eq i32 %n, 0</code> and swapped successors instead, by the same
+            rules.
+          </p>
+          <h3>SCEV counts the trips</h3>
+          <p>
+            ScalarEvolution describes values as uniqued, acyclic expressions; a header PHI with one start value and one
+            back-edge value can become an add-recurrence such as <code>{0,+,1}&lt;nuw&gt;&lt;nsw&gt;</code>. For a guarded
+            <code>i &lt; n</code> loop the back-edge-taken count is <code>(-1 + %n)</code>, and once the counter is
+            <code>i64</code> and the bound <code>zext</code>ed, SCEV's constant maximum is 2,147,483,646, since the guard
+            proves 0 &lt; n ≤ 2<sup>31</sup> − 1. A golden prints exactly that for the indvars shape:
+            <code>llvm/test/Analysis/ScalarEvolution/max-trip-count.ll:93</code>, in <code>@test</code> (line 89), reads
+            "constant max backedge-taken count is i64 2147483646", recorded upstream by <code>update_analyze_test_checks.py</code>
+            <span class="src">from the tests</span>.
+          </p>
+          <h3>IndVarSimplify widens the counter</h3>
+          <p>
+            IndVarSimplify has two jobs when the trip count is computable: rewrite the exit test against the counter's
+            final value (LFTR), and rewrite uses after the loop to closed forms. Widening is on by default. At c#53 the
+            <code>i32</code> counter and its index extension give way to an <code>i64</code> <code>%indvars.iv</code>,
+            <code>%wide.trip.count = zext i32 %n to i64</code> appears in the preheader, and the exit test becomes
+            <code>icmp ne i64 %indvars.iv.next, %wide.trip.count</code> <span class="recon">reconstruction</span>. The golden for a guarded loop of this shape is
+            <code>llvm/test/Transforms/IndVarSimplify/iv-widen-elim-ext.ll</code>'s <code>@foo2</code>
+            (recorded upstream by <code>update_test_checks.py</code>) <span class="src">from the tests</span>. Lines 144-152 are the guard, the
+            preheader's <code>wide.trip.count</code> and the <code>i64</code> PHI:
+          </p>
+<pre><code>; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[CMP1:%.*]] = icmp slt i32 0, [[M:%.*]]
+; CHECK-NEXT:    br i1 [[CMP1]], label [[FOR_BODY_LR_PH:%.*]], label [[FOR_END:%.*]]
+; CHECK:       for.body.lr.ph:
+; CHECK-NEXT:    [[TMP0:%.*]] = sext i32 [[M]] to i64
+; CHECK-NEXT:    [[WIDE_TRIP_COUNT:%.*]] = zext i32 [[M]] to i64
+; CHECK-NEXT:    br label [[FOR_BODY:%.*]]
+; CHECK:       for.body:
+; CHECK-NEXT:    [[INDVARS_IV:%.*]] = phi i64 [ [[INDVARS_IV_NEXT:%.*]], [[FOR_INC:%.*]] ], [ 0, [[FOR_BODY_LR_PH]] ]</code></pre>
+          <p>
+            Lines 153-161, skipped, are <code>@foo2</code>'s loads, add, store and extra use of the counter.
+            Lines 162-165 are the latch:
+          </p>
+<pre><code>; CHECK:       for.inc:
+; CHECK-NEXT:    [[INDVARS_IV_NEXT]] = add nuw nsw i64 [[INDVARS_IV]], 1
+; CHECK-NEXT:    [[EXITCOND:%.*]] = icmp ne i64 [[INDVARS_IV_NEXT]], [[WIDE_TRIP_COUNT]]
+; CHECK-NEXT:    br i1 [[EXITCOND]], label [[FOR_BODY]], label [[FOR_COND_FOR_END_CRIT_EDGE:%.*]]</code></pre>
+          <p>
+            The increment's <code>nuw nsw</code> comes from two places. SCEVExpander puts both flags on the add it creates
+            when extending the sum equals summing the extensions, and the widener then ORs in the flags of the narrow
+            increment it replaces, clang's <code>add nsw i32</code>,
+            <code>llvm/lib/Transforms/Utils/SimplifyIndVar.cpp:2126-2143</code>:
+          </p>
+<pre><code>      // We are replacing a narrow IV increment with a wider IV increment. If
+      // the original (narrow) increment did not wrap, the wider increment one
+      // should not wrap either. Set the flags to be the union of both wide
+      // increment and original increment; this ensures we preserve flags SCEV
+      // could infer for the wider increment. Limit this only to cases where
+      // both increments directly increment the corresponding PHI nodes and have
+      // the same opcode. It is not safe to re-use the flags from the original
+      // increment, if it is more complex and SCEV expansion may have yielded a
+      // more simplified wider increment.
+      if (SCEVExpander::canReuseFlagsFromOriginalIVInc(OrigPhi, WidePhi,
+                                                       OrigInc, WideInc) &amp;&amp;
+          isa&lt;OverflowingBinaryOperator&gt;(OrigInc) &amp;&amp;
+          isa&lt;OverflowingBinaryOperator&gt;(WideInc)) {
+        WideInc-&gt;setHasNoUnsignedWrap(WideInc-&gt;hasNoUnsignedWrap() ||
+                                      OrigInc-&gt;hasNoUnsignedWrap());
+        WideInc-&gt;setHasNoSignedWrap(WideInc-&gt;hasNoSignedWrap() ||
+                                    OrigInc-&gt;hasNoSignedWrap());
+      }</code></pre>
+          <p>
+            The index's <code>zext nneg</code> from c#15 disappears here, because the index is now the counter itself. The
+            InstCombine at c#62 does the last two touches <span class="recon">reconstruction</span>. The guard
+            <code>n &gt; 0</code> dominates the preheader, so <code>%n</code> is known non-negative there and the trip count
+            becomes <code>zext nneg</code>. And <code>ne</code> is not a canonical predicate, so the exit test is inverted to
+            <code>%exitcond.not = icmp eq …</code> with the branch successors swapped, as the x86 golden
+            <code>excessive-unrolling.ll:211-212</code> (<code>update_test_checks.py</code>) prints. After c#62 <code>sum</code> is 16 instructions in five blocks
+            (Figure {{fig-p3-sum-checkpoints}}), and, by reading, no later execution changes its instructions before the vectoriser.
+          </p>
+          <h3>What finds nothing</h3>
+          <p>
+            LoopIdiomRecognize turns whole loops into <code>memset</code>, <code>memcpy</code>, <code>strlen</code> or CRC
+            code; a summing loop is none of them. LoopFullUnroll needs a constant trip
+            count. The late LoopUnroll could runtime-unroll <code>sum</code>, and -O2 is not what turns that on. Both
+            <code>"generic"</code> and <code>"x86-64"</code> borrow SandyBridge's scheduling model
+            (<code>llvm/lib/Target/X86/X86.td:1887</code>, <code>:2263</code>), which sets
+            <code>LoopMicroOpBufferSize</code> to 28, the size of its loop-stream detector. A non-zero buffer size is what
+            makes <code>BasicTTIImpl</code> switch partial and runtime unrolling on, with 28 as the threshold
+            (<code>llvm/include/llvm/CodeGen/BasicTTIImpl.h:755-788</code>) <span class="src">from the code</span>
+            (<a href="../project/#D136">D136</a>). It leaves <code>sum</code>'s final loops alone only because the
+            vectoriser marks them <code>llvm.loop.unroll.runtime.disable</code>. Some of its options also hide
+            their real default: <code>-unroll-runtime-epilog</code> is declared <code>cl::init(false)</code>, a prologue,
+            yet unless the option is passed the unroller picks an epilogue whenever a header PHI starts at a constant,
+            which is almost every counted loop (<code>llvm/lib/Transforms/Utils/LoopUnroll.cpp:89-91</code>,
+            <code>:969-971</code>; <a href="../project/#D87">D87</a>; main (8 Dec 2026) has fixed the other four, from
+            <code>666110b2b8</code> (2026-10-14), not this one; all five stand in 23.1.5 to 23.1.7).
+          </p>

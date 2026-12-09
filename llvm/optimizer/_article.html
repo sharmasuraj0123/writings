@@ -1,0 +1,1880 @@
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              Everything here is read at one pin: <code>llvm-project</code> tag <code>llvmorg-23.1.4</code>
+              (<code>7a941dfb2877</code>). Paths are relative to the <code>llvm-project/</code> checkout.
+              The research ran from 30 October to 27 November 2026, with freshness re-checks to 8 December 2026;
+              upstream status (23.1.5, 23.1.6, 23.1.7 and main at <code>864e76e9f16e</code>) is as of 8 December 2026.
+              <strong>No LLVM binary ran for this collection</strong>: no clang, opt, llc, lld, TableGen or
+              <code>llvm-*</code> tool, and no listing or byte here was printed by a compiler on the research machine.
+            </p>
+            <p>
+              <span class="src">from the code</span> marks a fact read in the pinned source or its in-tree docs, cited as
+              <code>path:lines</code>; a test input (the IR, MIR or <code>.td</code> text a test feeds a tool) carries the same badge with its test path.
+              <span class="src">from the tests</span> marks golden CHECK lines that an upstream build printed into a test;
+              the text names the test and the script that recorded it (an <code>update_*_test_checks.py</code> script, or
+              "hand-written CHECK lines"). Those lines were recorded upstream, not run here.
+              <span class="recon">measured here</span> marks a number computed on this machine with python, coreutils, gcc or
+              GNU binutils over the pinned tree or a binary test input, with the script in <code>~/llvm-ref/lab/results/</code>.
+              The same badge marks bytes read as data from the attested LLVM 23.1.4 Linux x86-64 release tarball, never
+              executed; that release was built with PGO and ThinLTO, its <code>clang</code> was BOLTed and its archives were
+              stripped of their LTO sections, so no release byte is <code>clang -O2 -c sum.c</code> output.
+              <span class="recon">reconstruction</span> marks a judgement, or a listing assembled by hand: every
+              listing or byte of <code>sum</code> in this part is one, and each names its anchors.
+            </p>
+            <p>
+              This is Part 3 of 6 of <a href="../">LLVM, taken apart</a>. <a href="../ir/">Part 1</a> dissects the IR
+              itself; <a href="../clang/">Part 2</a> follows <code>sum.c</code> through the clang driver, the parser and
+              IRGen to the module this part starts from; <a href="../isel/">Part 4</a> is instruction selection and
+              TableGen; <a href="../machine-code/">Part 5</a> is registers, frames and bytes; <a href="../project/">Part 6</a>
+              is the project around the compiler, and ends with the findings register.
+            </p>
+          </div>
+
+          <h2 id="p3-which-pipeline"><span class="secnum">01</span>One builder, two drivers</h2>
+          <p class="lede">
+            The middle end is one fixed recipe run by a small machine: a list of passes that a C++ function
+            builds, and is a pass manager whose real work is caching analyses. For <code>clang -O2 -c sum.c</code>
+            the list has 128 entries, and, read against the code, eight of them transform <code>sum</code>. This part takes
+            <code>sum</code> where <a href="../clang/#p2-handoff">Part 2</a> leaves it, 33 instructions in six blocks of
+            allocas, loads and stores, and hands <a href="../isel/#p4-ir-stage">Part 4</a> 36 instructions in eight blocks
+            with two loops (both reconstructions: no LLVM compiler ran here). Surprises for daily <code>-O2</code> users: the interleave count of 2
+            is a cap X86 sets, not register pressure, and the vector adds lose clang's <code>nsw</code>
+            (<a href="#p3-vectorizer">section 7</a>); <code>-Os</code> has no pipeline of its own; and code
+            generation still runs on the legacy pass manager, while a ThinLTO link optimises at the link line's level, not
+            the compile's (<a href="#p3-handoff-and-lto">section 8</a>).
+          </p>
+          <p>
+            clang does not parse a pipeline. It maps <code>-O2</code> to <code>OptimizationLevel::O2</code>, fills a
+            <code>PipelineTuningOptions</code> from its own codegen options, and, without <code>-flto</code>, calls
+            <code>buildPerModuleDefaultPipeline</code> (<code>clang/lib/CodeGen/BackendUtil.cpp:1128-1139</code>)
+            <span class="src">from the code</span>. The options come from
+            <code>clang/lib/CodeGen/BackendUtil.cpp:906-915</code>:
+          </p>
+<pre><code>  PipelineTuningOptions PTO;
+  PTO.LoopUnrolling = CodeGenOpts.UnrollLoops;
+  PTO.LoopInterchange = CodeGenOpts.InterchangeLoops;
+  PTO.LoopFusion = CodeGenOpts.FuseLoops;
+  // For historical reasons, loop interleaving is set to mirror setting for loop
+  // unrolling.
+  PTO.LoopInterleaving = CodeGenOpts.UnrollLoops;
+  PTO.LoopVectorization = CodeGenOpts.VectorizeLoop;
+  PTO.SLPVectorization = CodeGenOpts.VectorizeSLP;
+  PTO.MergeFunctions = CodeGenOpts.MergeFunctions;</code></pre>
+          <p>
+            <code>opt -O2</code> takes the other road: it is the string <code>default&lt;O2&gt;</code> handed to the
+            <code>-passes=</code> parser, whose expansion switches the loop and SLP vectorizers on before the same builder runs
+            <span class="src">from the code</span>. One knob separates the two drivers at the pin: clang's
+            <code>InterchangeLoops</code> defaults to false (<code>clang/lib/Frontend/CompilerInvocation.cpp:1938-1939</code>),
+            <code>opt</code>'s <code>-enable-loopinterchange</code> to true, so only <code>opt</code> runs
+            <code>LoopInterchange</code> (<a href="../project/#D88">D88</a>; main (8 Dec 2026) has clang's default flipped
+            by <code>e448a89525</code>, 2026-08-31, not in 23.1.5 to 23.1.7). On <code>sum</code>'s single loop that changes the log,
+            not the IR.
+          </p>
+          <h3>The list, as a test records it</h3>
+          <p>
+            LLVM pins its default pipelines with <code>llvm/test/Other/new-pm-defaults.ll</code>, which runs
+            <code>opt -debug-pass-manager</code> over a module "crafted" so that no pass changes it and matches the log line
+            by line. Its CHECK lines are hand-written, with no <code>update_*_test_checks.py</code> note; nothing here ran the test. The vectoriser
+            stretch, lines 242-260
+            <span class="src">from the tests</span>:
+          </p>
+<pre><code>; CHECK-O-NEXT: Running pass: LoopSimplifyPass
+; CHECK-O-NEXT: Running pass: LCSSAPass
+; CHECK-O-NEXT: Running pass: LoopRotatePass
+; CHECK-O-NEXT: Running pass: LoopDeletionPass
+; CHECK-O-NEXT: Running pass: LoopInterchange
+; CHECK-O-NEXT: Running pass: LoopDistributePass
+; CHECK-O-NEXT: Running analysis: LoopAccessAnalysis on foo
+; CHECK-O-NEXT: Running pass: InjectTLIMappings
+; CHECK-O-NEXT: Running pass: LoopVectorizePass
+; CHECK-DEFAULT-NEXT: Running pass: DropUnnecessaryAssumesPass
+; CHECK-O-NEXT: Running pass: InferAlignmentPass
+; CHECK-O-NEXT: Running pass: LoopLoadEliminationPass
+; CHECK-O-NEXT: Running pass: InstCombinePass
+; CHECK-O-NEXT: Running pass: SimplifyCFGPass
+; CHECK-O23-NEXT: Running pass: SLPVectorizerPass
+; CHECK-O-NEXT: Running pass: VectorCombinePass
+; CHECK-O-NEXT: Running pass: InstCombinePass
+; CHECK-O-NEXT: Running pass: LoopUnrollPass
+; CHECK-O-NEXT: Running pass: WarnMissedTransformationsPass</code></pre>
+          <p>
+            Read in order for the O2 RUN line, the file pins 130 executions of 90 pass classes. Dropping
+            <code>LoopInterchange</code> (line 246) and <code>opt</code>'s own <code>-S</code> printer leaves clang's 128, of
+            88 distinct names (<code>golden_pipelines.py</code>; <code>strip.py</code> → <code>o2_clang_list.out</code>) <span class="recon">measured here</span>.
+            This part numbers clang's executions c#1 to c#128 and the golden's g#1 to g#130: <code>LoopVectorize</code> is
+            c#97, g#98. A real log of <code>sum</code> would show 129 "Running pass:" lines, because the late
+            <code>LICM</code> visits both loops the vectoriser leaves behind <span class="recon">reconstruction</span>.
+            Figure 2 has every level's count.
+          </p>
+          <figure class="figure wide" id="fig-p3-strip-barcode">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">The strip: what each of clang's 128 executions does to <code>sum</code></p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1080 262" role="img" aria-label="A strip of 130 cells in run order. 128 are clang -O2 pass executions, coloured by what each does to sum: 8 transform it, 6 make small changes, 3 touch only attributes, 3 are open, 108 change nothing. The strip is split into three bands: module simplification, executions 1 to 17; the CGSCC walk, 18 to 80; after the walk, 81 to 128: the module clean-up to 84, then the optimisation half. Two hollow cells stand where opt runs LoopInterchange and its printer. The eight transforming executions are labelled: SROA at 8, InstCombine at 15, LoopRotate at 45, InstCombine at 49, IndVarSimplify at 53, LoopVectorize at 97, InstCombine at 101, SimplifyCFG at 102. Dots above the strip mark the eight InstCombine runs, at 15, 33, 49, 62, 75, 101, 105 and 110. The three open cells are CorrelatedValuePropagation at 30 and SimplifyCFG at 48 and 74.">
+                <text x="20" y="22" class="svg-lane">CLANG -O2 ON SUM: 128 PASS EXECUTIONS IN RUN ORDER</text>
+                <line x1="20" y1="52" x2="154" y2="52" stroke="#252525" stroke-width="1"/>
+                <text x="87" y="46" class="svg-sub" text-anchor="middle">MODULE · c#1–17</text>
+                <line x1="156" y1="52" x2="658" y2="52" stroke="#252525" stroke-width="1"/>
+                <text x="407" y="46" class="svg-sub" text-anchor="middle">CGSCC WALK · c#18–80</text>
+                <line x1="660" y1="52" x2="1050" y2="52" stroke="#252525" stroke-width="1"/>
+                <text x="855" y="46" class="svg-sub" text-anchor="middle">AFTER THE WALK · c#81–128</text>
+                <rect x="20" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="28" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="36" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="44" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="52" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="60" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="68" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="76" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="84" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="92" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="100" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="108" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="116" y="64" width="6" height="36" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <rect x="124" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="132" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="140" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="148" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="156" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="164" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="172" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="180" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="188" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="196" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="204" y="64" width="6" height="36" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <rect x="212" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="220" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="228" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="236" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="244" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="252" y="64" width="6" height="36" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <rect x="260" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="268" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="276" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="284" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="292" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="300" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="308" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="316" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="324" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="332" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="340" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="348" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="356" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="364" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="372" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="380" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="388" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="396" y="64" width="6" height="36" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <rect x="404" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="412" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="420" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="428" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="436" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="444" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="452" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="460" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="468" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="476" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="484" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="492" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="500" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="508" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="516" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="524" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="532" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="540" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="548" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="556" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="564" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="572" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="580" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="588" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="596" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="604" y="64" width="6" height="36" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <rect x="612" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="620" y="64" width="6" height="36" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <rect x="628" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="636" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="644" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="652" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="660" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="668" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="676" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="684" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="692" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="700" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="708" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="716" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="724" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="732" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="740" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="748" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="756" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="764" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="780" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="788" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="796" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="804" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="812" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="820" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="828" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="836" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="844" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="852" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="860" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="868" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="876" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="884" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="892" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="900" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="908" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="916" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="924" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="932" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="940" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="948" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="956" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="964" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="972" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="980" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="988" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="996" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1004" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1012" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1020" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1028" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1036" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1044" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="772" y="64" width="6" height="36" fill="#ffffff" stroke="#252525" stroke-width="1" stroke-dasharray="2 2"/>
+                <rect x="1052" y="64" width="6" height="36" fill="#ffffff" stroke="#252525" stroke-width="1" stroke-dasharray="2 2"/>
+                <rect x="75" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="131" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="371" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="403" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="435" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="795" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="827" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="835" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <circle cx="135" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="279" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="407" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="511" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="615" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="831" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="863" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="903" cy="59" r="2.6" fill="#252525"/>
+                <line x1="79" y1="106" x2="79" y2="128" stroke="#d98226" stroke-width="1"/>
+                <text x="83" y="137" class="svg-sub">c#8 SROA</text>
+                <line x1="135" y1="106" x2="135" y2="111" stroke="#d98226" stroke-width="1"/>
+                <text x="139" y="120" class="svg-sub">c#15 InstCombine</text>
+                <line x1="375" y1="106" x2="375" y2="145" stroke="#d98226" stroke-width="1"/>
+                <text x="379" y="154" class="svg-sub">c#45 LoopRotate</text>
+                <line x1="407" y1="106" x2="407" y2="128" stroke="#d98226" stroke-width="1"/>
+                <text x="411" y="137" class="svg-sub">c#49 InstCombine</text>
+                <line x1="439" y1="106" x2="439" y2="111" stroke="#d98226" stroke-width="1"/>
+                <text x="443" y="120" class="svg-sub">c#53 IndVarSimplify</text>
+                <line x1="799" y1="106" x2="799" y2="145" stroke="#d98226" stroke-width="1"/>
+                <text x="803" y="154" class="svg-sub">c#97 LoopVectorize</text>
+                <line x1="831" y1="106" x2="831" y2="128" stroke="#d98226" stroke-width="1"/>
+                <text x="835" y="137" class="svg-sub">c#101 InstCombine</text>
+                <line x1="839" y1="106" x2="839" y2="111" stroke="#d98226" stroke-width="1"/>
+                <text x="843" y="120" class="svg-sub">c#102 SimplifyCFG</text>
+                <rect x="20" y="174" width="10" height="12" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <text x="36" y="184" class="svg-sub">transforms (8)</text>
+                <rect x="151.60000000000002" y="174" width="10" height="12" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <text x="167.60000000000002" y="184" class="svg-sub">small change (6)</text>
+                <rect x="296.0" y="174" width="10" height="12" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <text x="312.0" y="184" class="svg-sub">attributes only (3)</text>
+                <rect x="459.6" y="174" width="10" height="12" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <text x="475.6" y="184" class="svg-sub">open (3)</text>
+                <rect x="552.8000000000001" y="174" width="10" height="12" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <text x="568.8000000000001" y="184" class="svg-sub">no change (108)</text>
+                <rect x="690.8000000000001" y="174" width="10" height="12" fill="#fff" stroke="#252525" stroke-dasharray="2 2"/>
+                <text x="706.8000000000001" y="184" class="svg-sub">opt only: g#95 LoopInterchange, g#130 printer</text>
+                <circle cx="25" cy="202" r="2.6" fill="#252525"/>
+                <text x="36" y="206" class="svg-sub">InstCombine, eight runs: c#15, 33, 49, 62, 75, 101, 105, 110 (c#15, 49, 101 transform; c#62 small change)</text>
+                <rect x="20" y="218" width="10" height="12" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <text x="36" y="228" class="svg-sub">open by reading: c#30 CorrelatedValuePropagation (nuw on the i32 increment, LazyValueInfo not traced);</text>
+                <text x="36" y="244" class="svg-sub">c#48 and c#74 SimplifyCFG (may fold blocks rotation leaves). None changes the hand-off's instructions.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Most of the pipeline is a no-op for a six-line loop. The list is measured from the golden; the verdicts are a
+              reconstruction, each read from a pass's code against <code>sum</code>.
+            </p>
+          </figure>
+          <p>
+            Figure 1 sorts the 128 by what they do to <code>sum</code>: eight transform it, six make
+            small changes, three touch only attributes, three stay open, and 108 change nothing
+            <span class="recon">reconstruction</span>. Two transforming runs come before the inliner's walk, three inside it,
+            and three are the vectoriser and the clean-up behind it. The open three could change only
+            flags or block layout; a <code>-print-changed</code> run settles them (<a href="#p3-sources">Sources</a>).
+          </p>
+          <figure class="figure" id="fig-p3-pass-counts">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">Pass executions per build mode, <code>opt</code>'s golden logs beside clang</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 900 396" role="img" aria-label="Horizontal bars of pass executions per configuration, from the hand-written golden logs and, where known, clang. default O0: opt 7, clang 6. O1: opt 110, clang 108. O2: opt 130, clang 128. O3: opt 133. Full-LTO pre-link at O2: 127. ThinLTO: pre-link 87 plus post-link 124, 211 in all, and the linker also runs WholeProgramDevirt and LowerTypeTests. Full-LTO link at O1: 14. Full-LTO link at O2: 90.">
+                <text x="20" y="22" class="svg-lane">PASS EXECUTIONS PER CONFIGURATION</text>
+                <text x="20" y="56" class="svg-sub">default&lt;O0&gt;</text>
+                <rect x="200" y="44" width="13.3" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="219" y="56" class="svg-sub">7 opt</text>
+                <rect x="200" y="64" width="11.4" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="217" y="76" class="svg-sub">6 clang</text>
+                <text x="20" y="108" class="svg-sub">default&lt;O1&gt;</text>
+                <rect x="200" y="96" width="209.0" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="415" y="108" class="svg-sub">110 opt</text>
+                <rect x="200" y="116" width="205.2" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="411" y="128" class="svg-sub">108 clang</text>
+                <text x="20" y="160" class="svg-sub">default&lt;O2&gt;</text>
+                <rect x="200" y="148" width="247.0" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="453" y="160" class="svg-sub">130 opt</text>
+                <rect x="200" y="168" width="243.2" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="449" y="180" class="svg-sub">128 clang</text>
+                <text x="20" y="212" class="svg-sub">default&lt;O3&gt;</text>
+                <rect x="200" y="200" width="252.7" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="459" y="212" class="svg-sub">133 opt</text>
+                <text x="20" y="244" class="svg-sub">lto-pre-link&lt;O2&gt; (full LTO)</text>
+                <rect x="200" y="232" width="241.3" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="447" y="244" class="svg-sub">127 opt</text>
+                <text x="20" y="276" class="svg-sub">ThinLTO pre + post</text>
+                <rect x="200" y="264" width="165.3" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="365.3" y="264" width="235.6" height="16" fill="#ece6f3" stroke="#765b98"/>
+                <text x="283" y="276" class="svg-sub" text-anchor="middle">87 pre-link</text>
+                <text x="483" y="276" class="svg-sub" text-anchor="middle">124 thinlto&lt;O2&gt;</text>
+                <text x="607" y="276" class="svg-sub">211 + WPD, LowerTypeTests in the linker</text>
+                <text x="20" y="308" class="svg-sub">lto&lt;O1&gt; (full-LTO link)</text>
+                <rect x="200" y="296" width="26.6" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="233" y="308" class="svg-sub">14 opt</text>
+                <text x="20" y="340" class="svg-sub">lto&lt;O2&gt; (full-LTO link)</text>
+                <rect x="200" y="328" width="171.0" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="377" y="340" class="svg-sub">90 opt</text>
+                <rect x="20" y="362" width="10" height="12" fill="#e0ebf2" stroke="#3c6f97"/><text x="36" y="372" class="svg-sub">golden opt log (hand-written CHECK lines)</text>
+                <rect x="340" y="362" width="10" height="12" fill="#f7e3c8" stroke="#d98226"/><text x="356" y="372" class="svg-sub">clang: the golden list minus the printer and, at O1 and O2, LoopInterchange</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Golden counts are a parse of hand-written CHECK lines in <code>llvm/test/Other/new-pm-*.ll</code>
+              (<code>golden_pipelines.py</code>), measured here; clang's counts drop the printer and, at O1 and O2,
+              <code>LoopInterchange</code>.
+            </p>
+          </figure>
+          <div class="callout">
+            <span class="k">If you are upgrading to 23</span>
+            <p>
+              <strong><code>-Os</code> and <code>-Oz</code> have no pipeline.</strong> 23.1.0 removed them
+              (<code>86b9775612f8</code>) and made <code>OptimizationLevel</code> a plain enum, breaking out-of-tree C++
+              (<a href="../project/#D146">D146</a>, <a href="../project/#D147">D147</a>); <code>opt -Os</code> is a fatal
+              error whose help text still names <code>default&lt;Os&gt;</code> (<a href="../project/#D60">D60</a>), and the
+              release notes mention neither change (<a href="../project/#D103">D103</a>). A <code>-Os</code> build runs
+              the O2 list with <code>optsize</code> on every function; the inliner caps its threshold at 50, the unroller
+              drops partial and runtime unrolling, and LoopRotate and the vectoriser read the size attributes too
+              (<a href="../clang/#p2-o-levels">Part 2</a>, <a href="#p3-inliner">section 6</a>).
+              Also new: <a href="#p3-pass-manager">required and optional pass mixins</a>
+              (<a href="../project/#D148">D148</a>); <a href="#p3-ssa-and-flags"><code>[4 x i8]</code> GEPs</a>
+              (<a href="../project/#D153">D153</a>); <a href="#p3-scalar-toolkit">GVN's MemorySSA engine</a>, off
+              (<a href="../project/#D154">D154</a>); <a href="#p3-inliner"><code>alwaysinline</code> blocked by target
+              features</a> (<a href="../project/#D158">D158</a>); <a href="#p3-vectorizer">IC 4 on generic AArch64, and
+              loop-kind metadata only under remarks</a> (<a href="../project/#D157">D157</a>,
+              <a href="../project/#D132">D132</a>).
+            </p>
+          </div>
+
+          <h2 id="p3-pass-manager"><span class="secnum">02</span>The machinery: passes, analyses, instrumentation</h2>
+          <p class="lede">
+            A pass is any object with a <code>run</code> method over an IR unit. There is no <code>Pass</code> base class.
+            One short loop drives every pass, and most of the machinery around it exists to decide which cached analysis
+            results survive each step.
+          </p>
+          <p>
+            The managers hold passes by type erasure: <code>detail::PassConcept</code> is an abstract base with a virtual
+            <code>run</code>, and <code>detail::PassModel</code> is a <code>final</code> wrapper that stores the pass by
+            value (<code>llvm/include/llvm/IR/PassManagerInternal.h:39-99</code>) <span class="src">from the code</span>.
+            A <code>PassManager&lt;IRUnitT&gt;</code> is itself a pass and keeps a vector of
+            <code>unique_ptr</code>s to those models; adding a manager to a manager of the same type splices its passes in
+            rather than nesting it. The whole scheduler is this loop,
+            <code>llvm/include/llvm/IR/PassManagerImpl.h:67-89</code>:
+          </p>
+<pre><code>  for (auto &amp;Pass : Passes) {
+    Entry.setPass(&amp;*Pass);
+
+    // Check the PassInstrumentation's BeforePass callbacks before running the
+    // pass, skip its execution completely if asked to (callback returns
+    // false).
+    if (!PI.runBeforePass&lt;IRUnitT&gt;(*Pass, IR))
+      continue;
+
+    PreservedAnalyses PassPA = Pass-&gt;run(IR, AM, ExtraArgs...);
+
+    // Update the analysis manager as each pass runs and potentially
+    // invalidates analyses.
+    AM.invalidate(IR, PassPA);
+
+    // Call onto PassInstrumentation's AfterPass callbacks immediately after
+    // running the pass.
+    PI.runAfterPass&lt;IRUnitT&gt;(*Pass, IR, PassPA);
+
+    // Finally, intersect the preserved analyses to compute the aggregate
+    // preserved set for this pass manager.
+    PA.intersect(std::move(PassPA));
+  }</code></pre>
+          <p>
+            Ask, run, invalidate, report, intersect: the cycle on the right of Figure 3. Since
+            23.1.0 a pass declares whether it may be skipped by inheriting <code>RequiredPassInfoMixin</code> or
+            <code>OptionalPassInfoMixin</code> (<a href="../project/#D148">D148</a>); only optional passes are ever asked.
+          </p>
+          <figure class="figure wide" id="fig-p3-pm-machinery">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">Four nested IR units joined by adaptors, and the one loop every manager runs</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1080 420" role="img" aria-label="Left: four nested boxes, Module containing CGSCC containing Function containing Loop. Adaptors carry passes down: ModuleToPostOrderCGSCCPassAdaptor, CGSCCToFunctionPassAdaptor with no-rerun, FunctionToLoopPassAdaptor, which first runs LoopSimplify and LCSSA, and ModuleToFunctionPassAdaptor straight from module to function. Inner proxies own the lower cache; outer proxies are read-only. Right: the run loop of every pass manager as a five-step cycle: ask the instrumentation, run the pass, invalidate the analysis manager with the returned PreservedAnalyses, report to the after-callbacks, intersect into the aggregate, then the next pass. A gate on the ask step can skip only optional passes, for optnone, opt-bisect and -opt-disable.">
+                <defs><marker id="fig-p3-pm-machinery-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <text x="20" y="22" class="svg-lane">FOUR IR UNITS, ONE ANALYSIS CACHE EACH</text>
+                <text x="600" y="22" class="svg-lane">ONE LOOP FOR EVERY IR UNIT</text>
+                <rect x="20" y="36" width="540" height="364" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="34" y="58" class="svg-step">Module</text>
+                <text x="92" y="58" class="svg-sub">ModulePassManager</text>
+                <rect x="60" y="90" width="480" height="230" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="74" y="112" class="svg-step">CGSCC</text>
+                <text x="124" y="112" class="svg-sub">one LazyCallGraph SCC, bottom-up</text>
+                <rect x="100" y="140" width="420" height="165" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="114" y="162" class="svg-step">Function</text>
+                <text x="188" y="162" class="svg-sub">FunctionPassManager</text>
+                <rect x="140" y="190" width="360" height="100" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="154" y="212" class="svg-step">Loop</text>
+                <text x="196" y="212" class="svg-sub">LoopPassManager, innermost first</text>
+                <line x1="500" y1="64" x2="500" y2="88" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-pm-machinery-a)"/>
+                <line x1="512" y1="118" x2="512" y2="138" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-pm-machinery-a)"/>
+                <line x1="504" y1="168" x2="504" y2="188" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-pm-machinery-a)"/>
+                <text x="490" y="82" class="svg-sub" text-anchor="end">ModuleToPostOrderCGSCCPassAdaptor</text>
+                <text x="502" y="134" class="svg-sub" text-anchor="end">CGSCCToFunctionPassAdaptor&lt;no-rerun&gt;</text>
+                <text x="494" y="184" class="svg-sub" text-anchor="end">FunctionToLoopPassAdaptor</text>
+                <text x="154" y="246" class="svg-sub">LoopSimplify + LCSSA run first, then</text>
+                <text x="154" y="262" class="svg-sub">AA, DT, LoopInfo, SCEV, TTI (+ MemorySSA)</text>
+                <text x="154" y="278" class="svg-sub">changes go through LPMUpdater</text>
+                <text x="34" y="344" class="svg-sub">ModuleToFunctionPassAdaptor: module straight to each function body</text>
+                <text x="34" y="362" class="svg-sub">inner proxy (down): owns the lower cache, clears it if not preserved</text>
+                <text x="34" y="380" class="svg-sub">outer proxy (up): read-only, cached results only</text>
+                <rect x="746.0" y="70.0" width="168" height="44" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="830" y="88" class="svg-step" text-anchor="middle">1 ask</text>
+                <text x="830" y="105" class="svg-sub" text-anchor="middle">runBeforePass</text>
+                <rect x="874.0" y="153.0" width="168" height="44" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="958" y="171" class="svg-step" text-anchor="middle">2 run</text>
+                <text x="958" y="188" class="svg-sub" text-anchor="middle">Pass-&gt;run(IR, AM)</text>
+                <rect x="841.0" y="287.0" width="168" height="44" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="925" y="305" class="svg-step" text-anchor="middle">3 invalidate</text>
+                <text x="925" y="322" class="svg-sub" text-anchor="middle">AM.invalidate(IR, PA)</text>
+                <rect x="651.0" y="287.0" width="168" height="44" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="735" y="305" class="svg-step" text-anchor="middle">4 report</text>
+                <text x="735" y="322" class="svg-sub" text-anchor="middle">runAfterPass</text>
+                <rect x="618.0" y="153.0" width="168" height="44" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="702" y="171" class="svg-step" text-anchor="middle">5 intersect</text>
+                <text x="702" y="188" class="svg-sub" text-anchor="middle">PA.intersect(PA)</text>
+                <line x1="870" y1="118" x2="918" y2="149" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-pm-machinery-a)"/>
+                <line x1="952" y1="201" x2="931" y2="283" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-pm-machinery-a)"/>
+                <line x1="837" y1="309" x2="823" y2="309" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-pm-machinery-a)"/>
+                <line x1="729" y1="283" x2="708" y2="201" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-pm-machinery-a)"/>
+                <line x1="742" y1="149" x2="790" y2="118" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-pm-machinery-a)"/>
+                <text x="830" y="208" class="svg-note" text-anchor="middle">next pass</text>
+                <text x="830" y="228" class="svg-sub" text-anchor="middle">PassManagerImpl.h:67-89</text>
+                <line x1="916" y1="80" x2="935" y2="64" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <text x="940" y="52" class="svg-sub">skip gate, optional</text>
+                <text x="940" y="67" class="svg-sub">passes only:</text>
+                <text x="940" y="82" class="svg-sub">optnone, opt-bisect,</text>
+                <text x="940" y="97" class="svg-sub">-opt-disable</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Adaptors carry passes down a level; proxies link the per-level caches. The skip gate sits on step 1 and
+              sees optional passes only. Read from <code>PassManager.h</code>, <code>PassManagerImpl.h</code>,
+              <code>CGSCCPassManager.cpp</code> and <code>LoopPassManager.h</code> at the pin.
+            </p>
+          </figure>
+          <h3>Analyses are cached, and asked whether they survive</h3>
+          <p>
+            An analysis is named by the address of a static <code>AnalysisKey</code>. <code>AnalysisManager</code> keeps
+            results per IR unit and computes one only on a cache miss; <code>getCachedResult</code> never computes
+            <span class="src">from the code</span>. A pass returns a <code>PreservedAnalyses</code>, two small pointer sets
+            of what it kept and what it explicitly abandoned. Invalidation then asks each cached result itself:
+            <code>Result.invalidate(IR, PA, Inv)</code> returns true or false, and a result can ask about the results it
+            depends on (<code>PassManagerImpl.h:163-219</code>). Analysis sets let a pass keep a class of results without
+            naming them; <code>CFGAnalyses</code>, for example, survives a pass that only changes branch conditions.
+          </p>
+          <p>
+            Adaptors move passes between units. <code>ModuleToFunctionPassAdaptor</code> runs a function pass on each body
+            in module order and invalidates that function's results at once. Proxies join the caches: the downward one is
+            a move-only handle to the inner manager, and a module pass that does not preserve it clears the whole
+            function cache; the upward one is read-only, so an inner pass may read cached outer results but never trigger
+            one, "keeping potential future concurrency in mind" (<code>PassManager.h:708-754</code>). <code>-verify-analysis-invalidation</code>, which checks a
+            pass's preservation claims, is off outside <code>EXPENSIVE_CHECKS</code> builds.
+          </p>
+          <h3><code>optnone</code> is a callback</h3>
+          <p>
+            Instrumentation is itself an analysis whose result points at one registry of nine callback lists. Printing,
+            timing, bisection and <code>optnone</code> are all callbacks, and passes never see them. This is all
+            <code>optnone</code> is, <code>llvm/lib/Passes/StandardInstrumentations.cpp:1033-1053</code>:
+          </p>
+<pre><code>void OptNoneInstrumentation::registerCallbacks(
+    PassInstrumentationCallbacks &amp;PIC) {
+  PIC.registerShouldRunOptionalPassCallback(
+      [this](StringRef P, Any IR) { return this-&gt;shouldRun(P, IR); });
+}
+
+bool OptNoneInstrumentation::shouldRun(StringRef PassID, Any IR) {
+  bool ShouldRun = true;
+  if (const auto *F = unwrapIR&lt;Function&gt;(IR))
+    ShouldRun = !F-&gt;hasOptNone();
+  else if (const auto *L = unwrapIR&lt;Loop&gt;(IR))
+    ShouldRun = !L-&gt;getHeader()-&gt;getParent()-&gt;hasOptNone();
+  else if (const auto *MF = unwrapIR&lt;MachineFunction&gt;(IR))
+    ShouldRun = !MF-&gt;getFunction().hasOptNone();
+
+  if (!ShouldRun &amp;&amp; DebugLogging) {
+    errs() &lt;&lt; "Skipping pass " &lt;&lt; PassID &lt;&lt; " on " &lt;&lt; getIRName(IR)
+           &lt;&lt; " due to optnone attribute\n";
+  }
+  return ShouldRun;
+}</code></pre>
+          <p>
+            Required passes still run on an <code>optnone</code> function, and module and CGSCC passes still see it.
+            opt-bisect numbers every optional execution and, since LLVM 22, takes interval lists; it shares one gate with
+            <code>-opt-disable</code> (<a href="../project/#D149">D149</a>). Two printers misreport: the class-name map
+            keeps a class's first registered name, so an ordinary <code>PGOInstrumentationGen</code> prints as
+            <code>ctx-instr-gen</code> and <code>-print-after=pgo-instr-gen</code> silently matches nothing
+            (<a href="../project/#D78">D78</a>), and <code>-time-passes</code> rows include the analyses a pass triggers
+            lazily (<a href="../project/#D119">D119</a>).
+          </p>
+          <h3>The CGSCC walk simplifies each callee once</h3>
+          <p>
+            The inliner's layer walks a <code>LazyCallGraph</code>, call edges plus reference edges, in post-order, so
+            "at each call site edge, the callee has already been optimized as much as is possible"
+            <span class="src">from the code</span>. Inside the walk each function gets the whole simplification pipeline
+            once, <code>llvm/lib/Passes/PassBuilderPipelines.cpp:1044-1056</code>:
+          </p>
+<pre><code>  MainCGPipeline.addPass(createCGSCCToFunctionPassAdaptor(
+      buildFunctionSimplificationPipeline(Level, Phase),
+      PTO.EagerlyInvalidateAnalyses, /*NoRerun=*/true));
+
+  // Finally, deduce any function attributes based on the fully simplified
+  // function.
+  MainCGPipeline.addPass(PostOrderFunctionAttrsPass());
+
+  // Mark that the function is fully simplified and that it shouldn't be
+  // simplified again if we somehow revisit it due to CGSCC mutations unless
+  // it's been modified since.
+  MainCGPipeline.addPass(createCGSCCToFunctionPassAdaptor(
+      RequireAnalysisPass&lt;ShouldNotRunFunctionPassesAnalysis, Function&gt;()));</code></pre>
+          <p>
+            <code>NoRerun</code> skips a function whose marker analysis is still cached. A repeater around the walk reruns
+            an SCC up to four more times when a pass devirtualises a call. Read at
+            <code>llvm/lib/Analysis/CGSCCPassManager.cpp:416-418</code>, its loop would never exit if an out-of-tree client
+            wrapped an optional pass and opt-bisect refused it <span class="recon">reconstruction</span>; both in-tree uses
+            wrap a required manager (<a href="../project/#D80">D80</a>). The
+            loop layer below promises loops in simplified, LCSSA form, and its own FIXME admits that preserving parent-loop
+            analyses after unrolling is wrong; another, in the pipeline builder, says the CGSCC pipeline's shape "doesn't make a lot of sense"
+            (<a href="../project/#D121">D121</a>). The loop-nest path reads a moved-from <code>PreservedAnalyses</code> and
+            rebuilds a preserved <code>LoopNest</code>: extra work, not a wrong result (<a href="../project/#D81">D81</a>).
+          </p>
+          <h3>The text form is chosen from the first name</h3>
+          <p>
+            <code>-passes</code> text has three syntactic characters, <code>,</code> <code>(</code> and
+            <code>)</code>, and every structural mistake becomes one <code>invalid pipeline</code> message with no
+            position. The top level is always a module pipeline, and the wrapper is picked from the first name alone
+            (<code>llvm/lib/Passes/PassBuilder.cpp:2715-2750</code>) <span class="src">from the code</span>. So
+            <code>globalopt,instcombine</code> parses as a module pipeline, while <code>instcombine,globalopt</code> is
+            wrapped as a function pipeline and is rejected at <code>:2486</code> with "unknown function pass 'globalopt'"
+            (<a href="../project/#D113">D113</a>). <code>licm</code> alone becomes <code>function(loop-mssa(licm))</code>,
+            but <code>function(licm)</code> reaches <code>LICMPass::run</code> without MemorySSA and stops at its fatal
+            "LICM requires MemorySSA (loop-mssa)" (<code>llvm/lib/Transforms/Scalar/LICM.cpp:305-306</code>;
+            <a href="../project/#D114">D114</a>). A bare
+            extension-point name such as <code>peephole-callbacks&lt;O2&gt;</code> at the top level runs its callbacks twice, once into a
+            throw-away manager while the name is classified, and a bad level there prints two errors
+            (<code>llvm/lib/Passes/PassBuilder.cpp:1855-1863</code>; <a href="../project/#D82">D82</a>, class A, minor). Going the other way, <code>-print-pipeline-passes</code> does not echo
+            the text: it regenerates it from pass objects, with defaults spelled out and adaptors explicit, and in clang it
+            also skips codegen (<a href="../project/#D117">D117</a>). The inliner wrapper never prints its late module
+            pass, so a printed default pipeline re-parses into a different one (<a href="../project/#D79">D79</a>). A C++
+            client that calls the builder with default <code>PipelineTuningOptions</code> gets no SLP vectorizer, because
+            the constructor leaves it off (<a href="../project/#D116">D116</a>). To see clang's own log, pass
+            <code>-Xclang -fdebug-pass-manager</code>; it is a cc1 option (<a href="../project/#D137">D137</a>).
+          </p>
+
+          <h2 id="p3-ssa-and-flags"><span class="secnum">03</span><code>sum</code> becomes SSA and gains its flags</h2>
+          <p class="lede">
+            The module that arrives keeps every local in memory. By c#16 <code>sum</code> is SSA, and C's
+            rule that signed overflow is undefined has been written into the IR as flags. SROA builds the SSA, not the pass
+            named <code>Promote</code>, and the first InstCombine turns facts it can prove into flags that later passes
+            may assume.
+          </p>
+          <p>
+            Figure 4 follows <code>sum</code> through five checkpoints. The first change is
+            small: SimplifyCFG (c#7) merges a block into its only predecessor when that predecessor has only one successor, so
+            <code>for.inc</code> folds into <code>for.body</code> and <code>for.end</code> into
+            <code>for.cond.cleanup</code>; the header keeps its two predecessors <span class="recon">reconstruction</span>.
+          </p>
+          <figure class="figure wide" id="fig-p3-sum-checkpoints">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title"><code>sum</code> at five checkpoints of the O2 pipeline, with the passes that moved it</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1080 352" role="img" aria-label="Five CFG thumbnails of sum. Hand-over from IRGen: 33 instructions in 6 blocks, allocas, loads, stores and lifetime markers, no PHI. After execution 16: 12 instructions in 4 blocks, two header PHIs. After 49: 16 instructions in 5 blocks, a guard and a bottom-tested loop. After 62: 16 in 5, a 64-bit induction variable, wide trip count and exitcond.not. After 128, the hand-off: 36 instructions in 8 blocks, a vector body, a middle block and the scalar remainder. Arrows between the columns name the passes that moved it: SROA and InstCombine; LoopRotate and InstCombine; IndVarSimplify and InstCombine; LoopVectorize, InstCombine, SimplifyCFG and TailCallElim.">
+                <defs><marker id="fig-p3-sum-checkpoints-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <text x="20" y="20" class="svg-lane">SUM AT FIVE CHECKPOINTS (INSTRUCTIONS · BLOCKS)</text>
+                <text x="20" y="44" class="svg-step">hand-over (IRGen)</text>
+                <text x="20" y="60" class="svg-num">33 instr · 6 blocks</text>
+                <rect x="20" y="72" width="112" height="22" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="26" y="87" class="svg-sub">entry</text>
+                <rect x="20" y="100" width="112" height="22" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="26" y="115" class="svg-sub">for.cond</text>
+                <rect x="20" y="128" width="112" height="22" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="26" y="143" class="svg-sub">for.cond.cleanup</text>
+                <rect x="20" y="156" width="112" height="22" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="26" y="171" class="svg-sub">for.body</text>
+                <rect x="20" y="184" width="112" height="22" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="26" y="199" class="svg-sub">for.inc</text>
+                <rect x="20" y="212" width="112" height="22" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="26" y="227" class="svg-sub">for.end</text>
+                <path d="M132,195 C152,195 152,111 134,111" fill="none" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="20" y="318" class="svg-sub">allocas, loads, stores,</text>
+                <text x="20" y="333" class="svg-sub">lifetime markers; no PHI</text>
+                <line x1="140" y1="83" x2="247" y2="83" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="156" y="104" class="svg-sub">c#8</text>
+                <text x="156" y="119" class="svg-sub">SROA</text>
+                <text x="156" y="136" class="svg-sub">c#15</text>
+                <text x="156" y="150" class="svg-sub">InstCombine</text>
+                <text x="255" y="44" class="svg-step">after c#16</text>
+                <text x="255" y="60" class="svg-num">12 instr · 4 blocks</text>
+                <rect x="255" y="72" width="112" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="261" y="87" class="svg-sub">entry</text>
+                <rect x="255" y="100" width="112" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="261" y="115" class="svg-sub">for.cond</text>
+                <rect x="255" y="128" width="112" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="261" y="143" class="svg-sub">for.cond.cleanup</text>
+                <rect x="255" y="156" width="112" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="261" y="171" class="svg-sub">for.body</text>
+                <path d="M367,167 C387,167 387,111 369,111" fill="none" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="255" y="318" class="svg-sub">header PHIs for i and s;</text>
+                <text x="255" y="333" class="svg-sub">zext nneg, [4 x i8] GEP</text>
+                <line x1="375" y1="83" x2="482" y2="83" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="391" y="104" class="svg-sub">c#45</text>
+                <text x="391" y="119" class="svg-sub">LoopRotate</text>
+                <text x="391" y="136" class="svg-sub">c#49</text>
+                <text x="391" y="150" class="svg-sub">InstCombine</text>
+                <text x="490" y="44" class="svg-step">after c#49</text>
+                <text x="490" y="60" class="svg-num">16 instr · 5 blocks</text>
+                <rect x="490" y="72" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="496" y="87" class="svg-sub">entry: guard</text>
+                <rect x="490" y="100" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="496" y="115" class="svg-sub">preheader</text>
+                <rect x="490" y="128" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="496" y="143" class="svg-sub">loop</text>
+                <rect x="490" y="156" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="496" y="171" class="svg-sub">loop exit</text>
+                <rect x="490" y="184" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="496" y="199" class="svg-sub">return</text>
+                <path d="M586,133 C604,125 604,153 588,145" fill="none" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="490" y="318" class="svg-sub">guard icmp sgt i32 %n, 0;</text>
+                <text x="490" y="333" class="svg-sub">bottom-tested loop</text>
+                <line x1="594" y1="83" x2="701" y2="83" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="610" y="104" class="svg-sub">c#53</text>
+                <text x="610" y="119" class="svg-sub">IndVarSimplify</text>
+                <text x="610" y="136" class="svg-sub">c#62</text>
+                <text x="610" y="150" class="svg-sub">InstCombine</text>
+                <text x="709" y="44" class="svg-step">after c#62</text>
+                <text x="709" y="60" class="svg-num">16 instr · 5 blocks</text>
+                <rect x="709" y="72" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="715" y="87" class="svg-sub">entry: guard</text>
+                <rect x="709" y="100" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="715" y="115" class="svg-sub">preheader</text>
+                <rect x="709" y="128" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="715" y="143" class="svg-sub">loop</text>
+                <rect x="709" y="156" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="715" y="171" class="svg-sub">loop exit</text>
+                <rect x="709" y="184" width="96" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="715" y="199" class="svg-sub">return</text>
+                <path d="M805,133 C823,125 823,153 807,145" fill="none" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="709" y="318" class="svg-sub">i64 %indvars.iv, add nuw nsw;</text>
+                <text x="709" y="333" class="svg-sub">wide.trip.count, exitcond.not</text>
+                <line x1="813" y1="83" x2="920" y2="83" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="829" y="104" class="svg-sub">c#97</text>
+                <text x="829" y="119" class="svg-sub">LoopVectorize</text>
+                <text x="829" y="136" class="svg-sub">c#101, 102</text>
+                <text x="829" y="150" class="svg-sub">and c#120</text>
+                <text x="928" y="44" class="svg-step">after c#128 (hand-off)</text>
+                <text x="928" y="60" class="svg-num">36 instr · 8 blocks</text>
+                <rect x="928" y="72" width="132" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="934" y="87" class="svg-sub">entry</text>
+                <rect x="928" y="100" width="132" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="934" y="115" class="svg-sub">for.body.preheader</text>
+                <rect x="928" y="128" width="132" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="934" y="143" class="svg-sub">vector.ph</text>
+                <rect x="928" y="156" width="132" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="934" y="171" class="svg-sub">vector.body</text>
+                <rect x="928" y="184" width="132" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="934" y="199" class="svg-sub">middle.block</text>
+                <rect x="928" y="212" width="132" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="934" y="227" class="svg-sub">for.body.preheader7</text>
+                <rect x="928" y="240" width="132" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="934" y="255" class="svg-sub">for.cond.cleanup</text>
+                <rect x="928" y="268" width="132" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="934" y="283" class="svg-sub">for.body</text>
+                <path d="M1060,161 C1078,153 1078,181 1062,173" fill="none" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <path d="M1060,273 C1078,265 1078,293 1062,285" fill="none" stroke="#252525" stroke-width="2.8" marker-end="url(#fig-p3-sum-checkpoints-a)"/>
+                <text x="1076" y="318" class="svg-sub" text-anchor="end">vector body, middle block,</text>
+                <text x="1076" y="333" class="svg-sub" text-anchor="end">scalar remainder: 2 loops</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              A reconstruction, anchored to goldens: counts are recounted from this part's reconstructed listings (see
+              <a href="#p3-sources">Sources</a>). Block names in the middle three columns are roles, not printed names.
+              Curved arrows are loop back edges; each straight arrow carries the executions that moved <code>sum</code>
+              from one column to the next.
+            </p>
+          </figure>
+          <h3>SROA, then mem2reg</h3>
+          <p>
+            SROA describes itself as LLVM's SSA-construction pass as well as a splitter of aggregates
+            (<code>llvm/lib/Transforms/Scalar/SROA.cpp:19-21</code>) <span class="src">from the code</span>. It cuts each
+            entry-block alloca into slices, picks a type per partition, and hands every promotable alloca to
+            <code>PromoteMemToReg</code>. An alloca qualifies when every user is a plain load or store of it or a lifetime
+            marker. All four of <code>sum</code>'s do. mem2reg then computes where each variable is live-in and asks an
+            iterated-dominance-frontier calculator, Sreedhar and Gao's linear-time method, for PHI blocks only there, so no
+            dead PHI is placed; a depth-first walk renames loads to the current value and deletes the stores.
+          </p>
+          <p>
+            For <code>sum</code> at c#8 that removes four allocas, seven loads of locals, six stores and four lifetime
+            calls; the element load stays, and <code>i</code> and <code>s</code> become two PHIs in the loop header, each
+            starting at the entry's <code>0</code> <span class="recon">reconstruction</span>. The later
+            <code>Promote</code> (c#14) finds nothing left. The shape is the one a mem2reg golden records for a
+            load-then-store variable in a loop, <code>llvm/test/Transforms/Mem2Reg/pr24179.ll:10-31</code>; its CHECK lines were recorded upstream by <code>update_test_checks.py</code>, not run here
+            <span class="src">from the tests</span>, and its uncommented lines are the test input <span class="src">from the code</span>:
+          </p>
+<pre><code>define void @test1() {
+; CHECK-LABEL: @test1(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    br label [[LOOP:%.*]]
+; CHECK:       loop:
+; CHECK-NEXT:    [[T_0:%.*]] = phi i32 [ undef, [[ENTRY:%.*]] ], [ [[N:%.*]], [[LOOP]] ]
+; CHECK-NEXT:    [[C:%.*]] = call i1 @use(i32 [[T_0]])
+; CHECK-NEXT:    [[N]] = call i32 @def(i32 7)
+; CHECK-NEXT:    br i1 [[C]], label [[LOOP]], label [[EXIT:%.*]]
+; CHECK:       exit:
+; CHECK-NEXT:    ret void
+;
+  entry:
+  %t = alloca i32
+  br label %loop
+
+  loop:
+  %v = load i32, ptr %t
+  %c = call i1 @use(i32 %v)
+  %n = call i32 @def(i32 7)
+  store i32 %n, ptr %t
+  br i1 %c, label %loop, label %exit</code></pre>
+          <p>
+            The golden's PHI starts at <code>undef</code> because its load comes before any store. Renaming seeds every
+            variable with <code>undef</code>, not <code>poison</code>, one of several places where the IR still
+            manufactures the value its manual calls deprecated (<a href="../project/#D128">D128</a>). GlobalOpt (c#13)
+            then marks <code>sum</code> <code>local_unnamed_addr</code> and deletes the two lifetime declarations that
+            lost their last users.
+          </p>
+          <h3>InstCombine writes C's rule down</h3>
+          <p>
+            Every InstCombine runs one worklist iteration since LLVM 18, and a back-to-back one is skipped since LLVM 20
+            (<a href="../project/#D150">D150</a>, <a href="../project/#D151">D151</a>). A fold that would need a second
+            iteration waits for the next of the pipeline's eight InstCombine runs (c#15, 33, 49, 62, 75, 101, 105 and 110); only textual <code>-passes=instcombine</code> checks the
+            fixpoint (<a href="../project/#D122">D122</a>). At c#15 the index <code>sext</code> meets
+            <code>llvm/lib/Transforms/InstCombine/InstCombineCasts.cpp:1906-1911</code>:
+          </p>
+<pre><code>  // If the value being extended is zero or positive, use a zext instead.
+  if (isKnownNonNegative(Src, SQ.getWithInstruction(&amp;Sext))) {
+    auto CI = CastInst::Create(Instruction::ZExt, Src, DestTy);
+    CI-&gt;setNonNeg(true);
+    return CI;
+  }</code></pre>
+          <p>
+            The counter is a PHI of <code>0</code> and <code>add nsw %i, 1</code>, and ValueTracking knows that an
+            <code>nsw</code> add of a non-negative step to a non-negative start stays non-negative. That is C's overflow
+            rule doing work: clang wrote <code>nsw</code> because <code>i++</code> may not overflow, and the flag lets
+            known bits prove <code>i &gt;= 0</code>. The golden for the same rewrite,
+            <code>llvm/test/Transforms/InstCombine/sext.ll:67-78</code>, proves it for a <code>mul</code> rather than a PHI;
+            <code>update_test_checks.py</code> recorded its CHECK lines upstream, not here <span class="src">from the tests</span>,
+            under the test input <span class="src">from the code</span>:
+          </p>
+<pre><code>define i64 @test6(i32 %x) {
+; CHECK-LABEL: @test6(
+; CHECK-NEXT:    [[U:%.*]] = lshr i32 [[X:%.*]], 3
+; CHECK-NEXT:    [[T:%.*]] = mul nuw nsw i32 [[U]], 3
+; CHECK-NEXT:    [[S:%.*]] = zext nneg i32 [[T]] to i64
+; CHECK-NEXT:    ret i64 [[S]]
+;
+  %u = lshr i32 %x, 3
+  %t = mul i32 %u, 3
+  %s = sext i32 %t to i64
+  ret i64 %s
+}</code></pre>
+          <p>
+            The same run re-types the GEP. Since 2026-03-06 (<code>6ecbc0c96e56</code>, first in 23.1.0) InstCombine
+            rewrites every single-index GEP over <code>%T</code> to index <code>[sizeof(%T) x i8]</code>,
+            <code>llvm/lib/Transforms/InstCombine/InstructionCombining.cpp:3504-3520</code>:
+          </p>
+<pre><code>  // Canonicalize gep %T to gep [sizeof(%T) x i8]:
+  auto IsCanonicalType = [](Type *Ty) {
+    if (auto *AT = dyn_cast&lt;ArrayType&gt;(Ty))
+      Ty = AT-&gt;getElementType();
+    return Ty-&gt;isIntegerTy(8);
+  };
+  if (Indices.size() == 1 &amp;&amp; !IsCanonicalType(GEPEltType)) {
+    TypeSize Scale = DL.getTypeAllocSize(GEPEltType);
+    assert(!Scale.isScalable() &amp;&amp; "Should have been handled earlier");
+    Type *NewElemTy = Builder.getInt8Ty();
+    if (Scale.getFixedValue() != 1)
+      NewElemTy = ArrayType::get(NewElemTy, Scale.getFixedValue());
+    GEP.setSourceElementType(NewElemTy);
+    GEP.setResultElementType(NewElemTy);
+    // Don't bother revisiting the GEP after this change.
+    MadeIRChange = true;
+  }</code></pre>
+          <p>
+            and an <code>inbounds</code> GEP with known non-negative indices gains <code>nuw</code>. So
+            <code>getelementptr inbounds i32</code> becomes <code>getelementptr inbounds nuw [4 x i8]</code>, which every
+            -O2 listing of <code>sum</code> now prints on every target, with the <code>nofree</code> argument and the
+            reduction declaration's <code>nocreateundeforpoison</code> as 23.1's other visible changes
+            (<a href="../project/#D153">D153</a>).
+          </p>
+          <h3>Flags are promises, broken into poison</h3>
+          <p>
+            Each flag promises something, and breaking the promise yields poison, not undefined behaviour:
+            <code>nsw</code> makes signed overflow poison, <code>nneg</code> on <code>zext</code> makes a negative operand
+            poison, <code>inbounds</code> makes leaving the object poison <span class="src">from the code</span>. Poison
+            propagates, may be speculated, and becomes immediate UB only at operands such as a branch condition or a
+            dereferenced address (<code>llvm/docs/LangRef.md</code>, Markdown since 23.1.0;
+            <a href="../project/#D19">D19</a>). That is why a pass may add any flag it can prove and must drop flags a
+            rewrite stops proving. Getting that wrong was common: when Alive2 (N. P. Lopes et al.,
+            <a href="https://doi.org/10.1145/3453483.3454030">PLDI '21</a>) checked the IR-level transformations that
+            about 36,000 of LLVM's test functions exercise, it found 121 refinement violations, 43 of them optimisations
+            that are wrong when an input is <code>undef</code>. LLVM 18 to 20 widened the vocabulary: <code>zext nneg</code>, <code>or disjoint</code>,
+            GEP <code>nuw</code>, <code>trunc nuw/nsw</code>, <code>icmp samesign</code>
+            (<a href="../project/#D152">D152</a>), and 23.1 added the byte type and an explicit <code>select</code> rule for
+            undef and poison conditions (<a href="../project/#D156">D156</a>). Figure 5 traces
+            each flag and attribute of the hand-off IR to the pass that set it; the two FunctionAttrs runs give
+            <code>%a</code> <code>nofree readonly captures(none)</code> and <code>sum</code>
+            <code>memory(argmem: read)</code>, but never <code>willreturn</code>. <code>functionWillReturn</code> accepts
+            only the function's own <code>mustprogress</code> attribute and gives up on any back edge
+            (<code>llvm/lib/Transforms/IPO/FunctionAttrs.cpp:2161-2174</code>) <span class="src">from the code</span>.
+            C11's rule that a loop with a non-constant condition may be assumed to terminate does reach the IR, but as loop
+            metadata: clang puts <code>llvm.loop.mustprogress</code> in the loop's ID, not on the function
+            (<code>clang/lib/CodeGen/CGStmt.cpp:1009-1030</code>; <a href="../clang/#p2-irgen">Part 2</a>), and
+            FunctionAttrs does not read it. In the hand-off the vector loop's ID <code>!8</code> lists
+            <code>llvm.loop.mustprogress</code>, <code>llvm.loop.isvectorized</code> and
+            <code>llvm.loop.unroll.runtime.disable</code>, and the remainder's <code>!12</code> the same three in another
+            order <span class="recon">reconstruction</span>.
+          </p>
+          <figure class="figure wide" id="fig-p3-flag-provenance">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">Every flag of the hand-off IR, and the execution that set it</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead><tr><th>token in the hand-off</th><th>set by (c#)</th><th>code line · golden</th></tr></thead>
+                <tbody>
+                  <tr><td style="background: var(--purple-soft)"><code>local_unnamed_addr</code></td><td>GlobalOpt (13)</td><td><code>GlobalOpt.cpp:1661-1668</code><br><code>hoist-runtime-checks.ll:9</code></td></tr>
+                  <tr><td style="background: var(--purple-soft)"><code>nofree … readonly captures(none)</code> on <code>%a</code></td><td>PostOrderFunctionAttrs (24)</td><td><code>FunctionAttrs.cpp:2262-2265</code><br><code>hoist-runtime-checks.ll:9</code></td></tr>
+                  <tr><td style="background: var(--purple-soft)"><code>nofree norecurse nosync memory(argmem: read)</code></td><td>PostOrderFunctionAttrs (76)</td><td><code>FunctionAttrs.cpp:2154-2181</code><br>none checks the group</td></tr>
+                  <tr><td style="background: var(--orange-soft)"><code>icmp sgt i32 %n, 0</code></td><td>LoopRotate (45), InstCombine (49)</td><td><code>InstCombineCompares.cpp:7790-7794</code><br><code>reduction.ll:7</code></td></tr>
+                  <tr><td style="background: var(--green-soft)"><code>zext nneg i32 %n to i64</code></td><td>IndVarSimplify (53), InstCombine (62)</td><td><code>InstCombineCasts.cpp:1741-1744</code><br><code>excessive-unrolling.ll:170</code></td></tr>
+                  <tr><td style="background: var(--orange-soft)"><code>getelementptr inbounds nuw [4 x i8]</code></td><td>InstCombine (15); LoopVectorize copies (97)</td><td><code>InstructionCombining.cpp:3504-3520</code><br><code>hoist-runtime-checks.ll:34</code></td></tr>
+                  <tr><td style="background: var(--green-soft)"><code>add nuw nsw i64 %indvars.iv, 1</code></td><td>IndVarSimplify (53)</td><td><code>SimplifyIndVar.cpp:2126-2143</code><br><code>iv-widen-elim-ext.ll:163</code></td></tr>
+                  <tr><td style="background: var(--green-soft)"><code>%exitcond.not = icmp eq</code></td><td>IndVarSimplify (53), InstCombine (62)</td><td><code>InstCombineCompares.cpp:7288-7304</code><br><code>excessive-unrolling.ll:211</code></td></tr>
+                  <tr><td><code>add nsw i32</code> (scalar <code>s</code>)</td><td>clang IRGen; Reassociate orders it (38)</td><td><code>Reassociate.cpp:638-655</code><br><code>hoist-runtime-checks.ll:90</code></td></tr>
+                  <tr><td style="background: var(--blue-soft)"><code>add &lt;4 x i32&gt;</code> without <code>nsw</code></td><td>LoopVectorize drops it (97)</td><td><code>VPlanTransforms.cpp:2495-2511</code><br><code>hoist-runtime-checks.ll:42</code></td></tr>
+                  <tr><td style="background: var(--blue-soft)"><code>%index.next = add nuw i64 %index, 8</code></td><td>LoopVectorize (97)</td><td><code>VPlanConstruction.cpp:478-482</code><br><code>pr39160.ll:35</code> (<code>i32</code>)</td></tr>
+                  <tr><td style="background: var(--red-soft)"><code>tail call … reduce.add.v4i32</code></td><td>LoopVectorize (97), TailCallElim (120)</td><td><code>TailRecursionElimination.cpp:327-334</code><br><code>hoist-runtime-checks.ll:53</code></td></tr>
+                  <tr><td style="background: var(--blue-soft)">loop IDs <code>!8</code>, <code>!12</code></td><td>LoopVectorize (97)</td><td><code>VPlan.cpp:1745-1796</code><br><code>vdiv-nounroll.ll:102-106</code></td></tr>
+                  <tr><td><code>nocreateundeforpoison</code> on the declaration</td><td>the intrinsic's properties (<code>eb1e808fdb44</code>)</td><td><code>Intrinsics.td:2908-2918</code><br><code>asan-pass-second-run.ll:52</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Tints mark the pass family: purple attribute passes, orange InstCombine-led, green IndVarSimplify-led, blue
+              LoopVectorize, red TailCallElim, none for IRGen and the intrinsic table. Setters are a reconstruction by
+              reading the cited code; the goldens are other functions' <code>update_test_checks.py</code> output, recorded upstream, not run
+              here, that print the same token. Code paths are under <code>llvm/lib/</code> (<code>Intrinsics.td</code> under <code>llvm/include/llvm/IR/</code>), tests under <code>llvm/test/Transforms/</code> (the ASan one under <code>llvm/test/Instrumentation/</code>).
+            </p>
+          </figure>
+
+          <h2 id="p3-scalar-toolkit"><span class="secnum">04</span>The passes that find nothing in <code>sum</code>, and what they look for</h2>
+          <p class="lede">
+            Most of the strip is grey. EarlyCSE, GVN, LICM, DSE, SCCP, ADCE and the alias analyses each look at
+            <code>sum</code> and find nothing: no second load of one address, no store, no loop-invariant computation, no
+            constant. Each is still worth reading: a cheap engine over four shared analyses, run on a fixed budget, with
+            options that differ by call site. Comments that have drifted from the code are gathered in
+            Figure 6.
+          </p>
+          <p>
+            The four shared analyses are the dominator tree, MemorySSA, the alias-analysis chain and ValueTracking.
+            The dominator tree is built by Semi-NCA, not Lengauer–Tarjan, and survives any pass that reports
+            <code>CFGAnalyses</code> preserved <span class="src">from the code</span>. MemorySSA treats all of memory as one
+            versioned variable: every write is a <code>MemoryDef</code>, every read a <code>MemoryUse</code>, joins get
+            <code>MemoryPhi</code>s, and construction is mem2reg's algorithm run on that one variable. For
+            <code>sum</code> it is short: the function writes nothing, so every load's clobber is
+            <code>liveOnEntry</code>. The alias chain is a vector asked in order, stopping at the first answer that is not
+            <code>MayAlias</code>: <code>BasicAA</code>, then scoped <code>noalias</code>, then TBAA, then
+            <code>GlobalsAA</code>. Order changes code. In <code>llvm/test/Analysis/BasicAA/full-store-partial-alias.ll</code>
+            (hand-written CHECK lines at <code>:17-18</code>), BasicAA's <code>PartialAlias</code> on a union type-pun stops
+            the chain before TBAA and GVN keeps the load, while <code>-aa-pipeline=tbaa</code> alone lets GVN fold the
+            function to <code>ret i32 0</code> <span class="src">from the tests</span>
+            (<a href="../project/#D129">D129</a>).
+          </p>
+          <h3>Redundancy: EarlyCSE and GVN</h3>
+          <p>
+            EarlyCSE is one dominator-tree walk with scoped hash tables. Plain EarlyCSE uses no alias analysis for memory:
+            one generation counter is bumped by every possible write, and on entry to every block with more than one
+            predecessor, so it forwards no load across any store, even to another global, or across any merge; only
+            <code>early-cse&lt;memssa&gt;</code> sees through (<a href="../project/#D126">D126</a>). <code>sum</code>'s
+            single load per iteration gives it nothing to merge.
+          </p>
+          <p>
+            GVN still iterates to a fixpoint, numbers expressions by opcode, type and operand numbers, and finds leaders by
+            dominance. It is not re-run after its own PRE, and the order in which it requests analyses changes standalone
+            results; both are FIXMEs in the source (<a href="../project/#D125">D125</a>). Scalar PRE refuses compares and
+            GEPs on purpose, so CodeGenPrepare can sink them, and load PRE inserts at most one load
+            (<a href="../project/#D131">D131</a>). In <code>sum</code> the one load's address changes every iteration, so
+            GVN finds no second value for it. Its memory questions still go to MemoryDependenceAnalysis. 23.1 added a
+            MemorySSA engine for load elimination (<code>0a758f935613</code>), off by default
+            (<a href="../project/#D154">D154</a>). Turning it on with <code>-enable-gvn-memoryssa</code> alone leaves
+            <code>enable-gvn-memdep</code> true, so <code>GVNPass::run</code> computes MemDep first and then reaches the
+            assert at <code>llvm/lib/Transforms/Scalar/GVN.cpp:891-892</code>, "On-demand computation of MemSSA implies
+            that MemDep is disabled!", which an assertions build would stop on <span class="src">from the code</span>
+            (<a href="../project/#D84">D84</a>). On main (8 Dec 2026) the two options are mutually exclusive, since
+            <code>34b1799860</code> (#217896, 2026-09-03); the fix is in none of 23.1.5, 23.1.6 or 23.1.7. The pass option
+            <code>gvn&lt;memoryssa&gt;</code> also turns MemDep off; 41 of the 231 GVN test files run it
+            (<code>scalar-opts/gvn_counts.sh</code>) <span class="recon">measured here</span>.
+          </p>
+          <h3>Memory: LICM and DSE</h3>
+          <p>
+            LICM hoists to the preheader, sinks to the exits and promotes must-aliased locations to registers. A load is
+            hoistable when its clobbering access is <code>liveOnEntry</code> or outside the loop and its address does not
+            change inside it. <code>sum</code>'s element load depends on the counter, so nothing hoists. DSE walks
+            MemorySSA's def chain upward from each store; <code>sum</code> stores
+            nothing once SROA is done.
+          </p>
+          <p>
+            Both run on budgets. DSE walks at most 90 units per killing store (1 per step in its block, 5 in another), 150
+            accesses, 50 blocks for its path check and 5,000 defs, and LICM gives up promotion above 250 accesses and
+            falls back to imprecise answers after 100 clobber queries per loop. A missed dead store or promotion can be a budget, not a logic gap (<a href="../project/#D130">D130</a>); <code>sum</code> is far
+            inside all of them.
+          </p>
+          <h3>Constants, ranks and deadness</h3>
+          <p>
+            SCCP starts optimistic, every value constant and every block dead until shown otherwise, and widens a range at
+            most ten times before giving up; <code>sum</code>'s counter has no constant to find. Reassociate sorts
+            commutative trees by rank and does touch <code>sum</code>: at c#38 it swaps the
+            <code>add</code> to element first and keeps <code>nsw</code>, settled by reading
+            <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            "Dead" depends on the pass. An unused <code>readnone nounwind</code> call survives without
+            <code>willreturn</code>, ADCE keeps possibly infinite loops, and plain <code>dce</code> is in no default
+            pipeline (<a href="../project/#D127">D127</a>); <code>sum</code> has no dead instruction for any of them.
+            SimplifyCFG's options differ per call site: <code>HoistCommonInsts=false</code> still hoists identical
+            successors early (<a href="../project/#D123">D123</a>), and the switch that would preserve the dominator tree
+            is a development option, off, which main removed on 2026-12-04 (<code>c93435d559</code>, #248854; main as of 8 Dec 2026) and in none of
+            23.1.5 to 23.1.7 (<a href="../project/#D124">D124</a>). SROA gained an opt-in <code>AggregateToVector</code> mode in
+            23.1 for its late instance (<a href="../project/#D155">D155</a>).
+          </p>
+          <figure class="figure wide" id="fig-p3-errata">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">Where the middle end's comments and docs disagree with its code</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead><tr><th>finding</th><th>where (at the pin)</th><th>what the text says, and what the code does</th></tr></thead>
+                <tbody>
+                  <tr><td><a href="../project/#D94">D94</a></td><td><code>MemorySSA.h:19-53</code></td><td>its worked example writes <code>load i32* %0</code>, which no longer parses: every <code>load</code> now needs an explicit result type</td></tr>
+                  <tr><td><a href="../project/#D100">D100</a></td><td><code>AliasAnalysis.md</code></td><td>documents a removed chaining interface; never mentions TBAA, scoped <code>noalias</code> or <code>BatchAAResults</code></td></tr>
+                  <tr><td><a href="../project/#D95">D95</a></td><td><code>LICM.cpp:33-35</code>, <code>:883-886</code>, <code>:907-911</code></td><td>"a temporary alloca'd variable" and a "depth first" walk; the code uses <code>SSAUpdater</code> and RPO</td></tr>
+                  <tr><td><a href="../project/#D102">D102</a></td><td><code>DeadStoreElimination.cpp:140-143</code></td><td><code>-dse-memoryssa-defs-per-block-limit</code> (5,000) caps a function-wide vector, not a per-block count</td></tr>
+                  <tr><td><a href="../project/#D97">D97</a></td><td><code>Scalar/SCCP.cpp:89-91</code>, <code>:108-120</code></td><td>"cannot actually delete the blocks", just above the code that deletes them</td></tr>
+                  <tr><td><a href="../project/#D98">D98</a></td><td><code>IPO/SCCP.cpp:263-266</code></td><td>"return undef"; the code writes <code>poison</code></td></tr>
+                  <tr><td><a href="../project/#D96">D96</a></td><td><code>Reassociate.cpp:14-18</code></td><td>arguments rank 1, others from 2; <code>BuildRankMap</code> gives the first argument 3 and blocks <code>++Rank &lt;&lt; 16</code></td></tr>
+                  <tr><td><a href="../project/#D99">D99</a></td><td><code>DCE.cpp:9-14</code>, <code>Scalar.h:29-32</code></td><td>describe a "Dead Inst Elimination" pass that does not exist</td></tr>
+                  <tr><td><a href="../project/#D93">D93</a></td><td><code>SimplifyCFG.cpp:3814-3822</code></td><td>"two or fewer PHI nodes"; the test runs before the current PHI is counted, so three are if-converted (both from 2006)</td></tr>
+                  <tr><td><a href="../project/#D110">D110</a></td><td><code>InstCombineCompares.cpp:7788-7794</code></td><td>the compare-ordering comment states the operand order backwards in its second sentence</td></tr>
+                  <tr><td><a href="../project/#D104">D104</a></td><td><code>LoopIdiomRecognize.cpp:143-148</code></td><td><code>-disable-loop-idiom-wcslen</code> says "enable conversion of loop(s) to wcslen"</td></tr>
+                  <tr><td><a href="../project/#D105">D105</a></td><td><code>InlineCost.h:262</code></td><td>a level "above 3" is aggressive; the code tests <code>OptLevel &gt; 2</code></td></tr>
+                  <tr><td><a href="../project/#D106">D106</a></td><td><code>VectorizationPlan.rst:24-26</code></td><td>VPlans are built after the cost decisions; the code picks the VF by costing VPlans</td></tr>
+                  <tr><td><a href="../project/#D108">D108</a></td><td><code>LangRef.md:8089-8094</code></td><td>the vectoriser adds loop-kind metadata "automatically"; the code adds it only when remarks are on</td></tr>
+                  <tr><td><a href="../project/#D109">D109</a></td><td><code>LoopVectorize.cpp:3721-3723</code></td><td>tail-folded loops get IC 1; the code lets some interleave</td></tr>
+                  <tr><td><a href="../project/#D107">D107</a></td><td><code>LoopAccessAnalysis.cpp:88-93</code></td><td><code>-runtime-memory-check-threshold</code> says it limits runtime checks; only LoopVersioningLICM reads it, and LV's cap is <code>-vectorize-memory-check-threshold</code>, 128</td></tr>
+                  <tr><td><a href="../project/#D89">D89</a></td><td><code>NewPassManager.md:488-509</code></td><td>the legacy manager "somewhat works with the optimization pipeline"; no legacy <code>-O</code> pipeline remains</td></tr>
+                  <tr><td><a href="../project/#D92">D92</a></td><td><code>llc.cpp:224-232</code> (<code>llvm/tools/</code>)</td><td><code>-passes</code> carries a comment copied from <code>opt</code>; in <code>llc</code> it selects the new-PM driver for <code>.mir</code> input only</td></tr>
+                  <tr><td><a href="../project/#D111">D111</a></td><td><code>FatLTO.rst:53-56</code>, <code>:76</code>, <code>:109</code>, <code>:115</code></td><td>only ELF is supported (COFF too since LLVM 22); <code>ThinLTODefaultPipeline</code> runs after embedding; clang passes <code>--lto=</code> to ld.lld (it passes only <code>--fat-lto-objects</code>)</td></tr>
+                  <tr><td><a href="../project/#D86">D86</a></td><td><code>LoopVectorize.cpp:18-34</code></td><td>"This pass has three parts", then four; fixed on main (<code>db43068f05</code>, 2026-11-07), not in 23.1.5 to 23.1.7</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Each row is read in the pinned source <span class="src">from the code</span>; paths are under
+              <code>llvm/lib/</code>, <code>llvm/include/llvm/</code> or <code>llvm/docs/</code> unless shown. All but D86 still hold in
+              23.1.5 to 23.1.7 and on main (8 Dec 2026). None changes what the compiler does; each misleads a reader of the source.
+            </p>
+          </figure>
+
+          <h2 id="p3-loops"><span class="secnum">05</span>Canonical loops: rotation, SCEV and the widened counter</h2>
+          <p class="lede">
+            Every loop pass expects a canonical loop, and the pipeline makes one before asking anything else. For
+            <code>sum</code> that means a guard in front, a test at the bottom, a 64-bit counter with a computed trip count,
+            and an exit test that compares against it. Four executions do it: LoopRotate, IndVarSimplify and the two
+            InstCombines that follow each.
+          </p>
+          <p>
+            No loop pass runs on a raw loop. Each <code>FunctionToLoopPassAdaptor</code> first runs
+            <code>LoopSimplify</code> and <code>LCSSA</code> as a private two-pass pipeline
+            <span class="src">from the code</span>. LoopSimplify's canonical form is a preheader with a single entry edge,
+            exit blocks reached only from inside the loop, and exactly one back edge. LCSSA puts a PHI in the exit block for
+            every value live across the boundary; for <code>sum</code> that is <code>s</code> (c#41). Inside function
+            simplification there are two loop pipelines: the first, with MemorySSA, holds LICM, LoopRotate and unswitching;
+            the second, without it because its passes do not preserve it, holds LoopIdiomRecognize, IndVarSimplify,
+            LoopDeletion and LoopFullUnroll.
+          </p>
+          <h3>Rotation and the guard</h3>
+          <p>
+            LoopRotate turns a top-tested <code>for</code> into a bottom-tested loop by cloning the header into the
+            preheader, and refuses when the header has more than 16 instructions (<code>-rotation-max-header-size</code>);
+            under <code>minsize</code> its threshold is 0 unless vectorisation was forced, because "Vectorization requires
+            loop-rotation". At c#45 the header's compare is cloned into the entry with <code>i = 0</code>, giving
+            <code>icmp slt i32 0, %n</code>, and the latch now tests the incremented counter. The InstCombine at c#49 moves
+            the constant to the right: <code>icmp sgt i32 %n, 0</code>, a canonical predicate, so it stays
+            (<code>InstCombineCompares.cpp:7790-7794</code>) <span class="recon">reconstruction</span>. An unsigned
+            <code>sum</code> would end up with <code>icmp eq i32 %n, 0</code> and swapped successors instead, by the same
+            rules.
+          </p>
+          <h3>SCEV counts the trips</h3>
+          <p>
+            ScalarEvolution describes values as uniqued, acyclic expressions; a header PHI with one start value and one
+            back-edge value can become an add-recurrence such as <code>{0,+,1}&lt;nuw&gt;&lt;nsw&gt;</code>. For a guarded
+            <code>i &lt; n</code> loop the back-edge-taken count is <code>(-1 + %n)</code>, and once the counter is
+            <code>i64</code> and the bound <code>zext</code>ed, SCEV's constant maximum is 2,147,483,646, since the guard
+            proves 0 &lt; n ≤ 2<sup>31</sup> − 1. A golden prints exactly that for the indvars shape:
+            <code>llvm/test/Analysis/ScalarEvolution/max-trip-count.ll:93</code>, in <code>@test</code> (line 89), reads
+            "constant max backedge-taken count is i64 2147483646", recorded upstream by <code>update_analyze_test_checks.py</code>
+            <span class="src">from the tests</span>.
+          </p>
+          <h3>IndVarSimplify widens the counter</h3>
+          <p>
+            IndVarSimplify has two jobs when the trip count is computable: rewrite the exit test against the counter's
+            final value (LFTR), and rewrite uses after the loop to closed forms. Widening is on by default. At c#53 the
+            <code>i32</code> counter and its index extension give way to an <code>i64</code> <code>%indvars.iv</code>,
+            <code>%wide.trip.count = zext i32 %n to i64</code> appears in the preheader, and the exit test becomes
+            <code>icmp ne i64 %indvars.iv.next, %wide.trip.count</code> <span class="recon">reconstruction</span>. The golden for a guarded loop of this shape is
+            <code>llvm/test/Transforms/IndVarSimplify/iv-widen-elim-ext.ll</code>'s <code>@foo2</code>
+            (recorded upstream by <code>update_test_checks.py</code>) <span class="src">from the tests</span>. Lines 144-152 are the guard, the
+            preheader's <code>wide.trip.count</code> and the <code>i64</code> PHI:
+          </p>
+<pre><code>; CHECK-NEXT:  entry:
+; CHECK-NEXT:    [[CMP1:%.*]] = icmp slt i32 0, [[M:%.*]]
+; CHECK-NEXT:    br i1 [[CMP1]], label [[FOR_BODY_LR_PH:%.*]], label [[FOR_END:%.*]]
+; CHECK:       for.body.lr.ph:
+; CHECK-NEXT:    [[TMP0:%.*]] = sext i32 [[M]] to i64
+; CHECK-NEXT:    [[WIDE_TRIP_COUNT:%.*]] = zext i32 [[M]] to i64
+; CHECK-NEXT:    br label [[FOR_BODY:%.*]]
+; CHECK:       for.body:
+; CHECK-NEXT:    [[INDVARS_IV:%.*]] = phi i64 [ [[INDVARS_IV_NEXT:%.*]], [[FOR_INC:%.*]] ], [ 0, [[FOR_BODY_LR_PH]] ]</code></pre>
+          <p>
+            Lines 153-161, skipped, are <code>@foo2</code>'s loads, add, store and extra use of the counter.
+            Lines 162-165 are the latch:
+          </p>
+<pre><code>; CHECK:       for.inc:
+; CHECK-NEXT:    [[INDVARS_IV_NEXT]] = add nuw nsw i64 [[INDVARS_IV]], 1
+; CHECK-NEXT:    [[EXITCOND:%.*]] = icmp ne i64 [[INDVARS_IV_NEXT]], [[WIDE_TRIP_COUNT]]
+; CHECK-NEXT:    br i1 [[EXITCOND]], label [[FOR_BODY]], label [[FOR_COND_FOR_END_CRIT_EDGE:%.*]]</code></pre>
+          <p>
+            The increment's <code>nuw nsw</code> comes from two places. SCEVExpander puts both flags on the add it creates
+            when extending the sum equals summing the extensions, and the widener then ORs in the flags of the narrow
+            increment it replaces, clang's <code>add nsw i32</code>,
+            <code>llvm/lib/Transforms/Utils/SimplifyIndVar.cpp:2126-2143</code>:
+          </p>
+<pre><code>      // We are replacing a narrow IV increment with a wider IV increment. If
+      // the original (narrow) increment did not wrap, the wider increment one
+      // should not wrap either. Set the flags to be the union of both wide
+      // increment and original increment; this ensures we preserve flags SCEV
+      // could infer for the wider increment. Limit this only to cases where
+      // both increments directly increment the corresponding PHI nodes and have
+      // the same opcode. It is not safe to re-use the flags from the original
+      // increment, if it is more complex and SCEV expansion may have yielded a
+      // more simplified wider increment.
+      if (SCEVExpander::canReuseFlagsFromOriginalIVInc(OrigPhi, WidePhi,
+                                                       OrigInc, WideInc) &amp;&amp;
+          isa&lt;OverflowingBinaryOperator&gt;(OrigInc) &amp;&amp;
+          isa&lt;OverflowingBinaryOperator&gt;(WideInc)) {
+        WideInc-&gt;setHasNoUnsignedWrap(WideInc-&gt;hasNoUnsignedWrap() ||
+                                      OrigInc-&gt;hasNoUnsignedWrap());
+        WideInc-&gt;setHasNoSignedWrap(WideInc-&gt;hasNoSignedWrap() ||
+                                    OrigInc-&gt;hasNoSignedWrap());
+      }</code></pre>
+          <p>
+            The index's <code>zext nneg</code> from c#15 disappears here, because the index is now the counter itself. The
+            InstCombine at c#62 does the last two touches <span class="recon">reconstruction</span>. The guard
+            <code>n &gt; 0</code> dominates the preheader, so <code>%n</code> is known non-negative there and the trip count
+            becomes <code>zext nneg</code>. And <code>ne</code> is not a canonical predicate, so the exit test is inverted to
+            <code>%exitcond.not = icmp eq …</code> with the branch successors swapped, as the x86 golden
+            <code>excessive-unrolling.ll:211-212</code> (<code>update_test_checks.py</code>) prints. After c#62 <code>sum</code> is 16 instructions in five blocks
+            (Figure 4), and, by reading, no later execution changes its instructions before the vectoriser.
+          </p>
+          <h3>What finds nothing</h3>
+          <p>
+            LoopIdiomRecognize turns whole loops into <code>memset</code>, <code>memcpy</code>, <code>strlen</code> or CRC
+            code; a summing loop is none of them. LoopFullUnroll needs a constant trip
+            count. The late LoopUnroll could runtime-unroll <code>sum</code>, and -O2 is not what turns that on. Both
+            <code>"generic"</code> and <code>"x86-64"</code> borrow SandyBridge's scheduling model
+            (<code>llvm/lib/Target/X86/X86.td:1887</code>, <code>:2263</code>), which sets
+            <code>LoopMicroOpBufferSize</code> to 28, the size of its loop-stream detector. A non-zero buffer size is what
+            makes <code>BasicTTIImpl</code> switch partial and runtime unrolling on, with 28 as the threshold
+            (<code>llvm/include/llvm/CodeGen/BasicTTIImpl.h:755-788</code>) <span class="src">from the code</span>
+            (<a href="../project/#D136">D136</a>). It leaves <code>sum</code>'s final loops alone only because the
+            vectoriser marks them <code>llvm.loop.unroll.runtime.disable</code>. Some of its options also hide
+            their real default: <code>-unroll-runtime-epilog</code> is declared <code>cl::init(false)</code>, a prologue,
+            yet unless the option is passed the unroller picks an epilogue whenever a header PHI starts at a constant,
+            which is almost every counted loop (<code>llvm/lib/Transforms/Utils/LoopUnroll.cpp:89-91</code>,
+            <code>:969-971</code>; <a href="../project/#D87">D87</a>; main (8 Dec 2026) has fixed the other four, from
+            <code>666110b2b8</code> (2026-10-14), not this one; all five stand in 23.1.5 to 23.1.7).
+          </p>
+
+          <h2 id="p3-inliner"><span class="secnum">06</span>The inliner, and the arithmetic of −5</h2>
+          <p class="lede">
+            <code>sum.c</code> has no caller, so the inliner does nothing to it; the question is what a caller would do. The inliner works bottom-up through the call graph, so by the time a caller decides, <code>sum</code>
+            is already simplified. Its cost then comes out at −5 against a threshold of 225, and only a
+            <code>minsize</code> caller says no.
+          </p>
+          <p>
+            Two passes inline. <code>AlwaysInliner</code> runs as a module pass before the walk and handles
+            <code>always_inline</code>. The inliner proper runs inside the CGSCC walk of
+            <a href="#p3-pass-manager">section 2</a>, ahead of each SCC's simplification, so a callee has been through
+            SROA, LoopRotate and IndVarSimplify before its callers are visited, but not yet vectorised <span class="src">from the code</span>. Inside an SCC it defers call edges that
+            inlining exposes until a full pass is done.
+          </p>
+          <p>
+            Attributes are checked before any cost. Since 23.1.0 an incompatible target feature blocks even
+            <code>alwaysinline</code> (<a href="../project/#D158">D158</a>). clang's <code>__attribute__((flatten))</code>
+            still marks every call <code>alwaysinline</code> rather than using the IR <code>flatten</code> attribute new in
+            23.1 (<a href="../project/#D145">D145</a>). Then the threshold. It comes from the pipeline level,
+            <code>llvm/lib/Analysis/InlineCost.cpp:3426-3435</code>:
+          </p>
+<pre><code>InlineParams llvm::getInlineParamsFromOptLevel(unsigned OptLevel) {
+  auto Params =
+      getInlineParams(OptLevel &gt; 2 ? InlineConstants::OptAggressiveThreshold
+                                   : DefaultThreshold);
+  // At O3, use the value of -locally-hot-callsite-threshold option to populate
+  // Params.LocallyHotCallSiteThreshold. Below O3, this flag has effect only
+  // when it is specified explicitly.
+  if (OptLevel &gt; 2)
+    Params.LocallyHotCallSiteThreshold = LocallyHotCallSiteThreshold;
+  return Params;</code></pre>
+          <p>
+            So 250 at O3 and 225 otherwise. Size has its own numbers: 50 for an <code>optsize</code> caller and 5 for
+            <code>minsize</code>. The values date from 2016, when they replaced 75 and 25. What 23.1.0 changed is who picks
+            them. Until <code>b8fdc59d2f94</code> the pipeline level did, <code>-Os</code> giving 50 and <code>-Oz</code>
+            5 for every call; now the caller's own attribute caps the threshold, before an inline hint or profile can lift
+            an <code>optsize</code> caller back to 325 (<code>InlineCost.cpp:2118-2129</code>). Their test, <code>inline-optsize.ll</code>,
+            still quotes the old values and cannot detect an inlining change at all,
+            because its <code>CHECK-NOT: call</code> precedes a <code>CHECK: call</code> that the callee's own call satisfies
+            (<a href="../project/#D83">D83</a>). clang's driver has no general threshold flag; outside CUDA and HIP device
+            code only <code>-mllvm -inline-threshold=</code> reaches it.
+          </p>
+          <h3>Pricing <code>sum</code></h3>
+          <p>
+            Cost is counted in units of <code>InstrCost</code> = 5. A call site the inliner removes is credited first: 5 per
+            argument, 5 for the call and the 25-point call penalty, which X86 leaves at the default, so a two-argument call
+            starts at −40. The walk then charges 5 for each instruction it cannot simplify. Of the 16 instructions
+            <code>sum</code> has after the walk, seven are charged: the guard compare and its branch, the load, both adds,
+            the exit compare and its branch. PHIs, unconditional branches, the first <code>ret</code>, a free
+            <code>zext</code> and a GEP that folds into an x86 address cost nothing <span class="recon">reconstruction</span>.
+            −40 + 35 = −5 (<code>inline_cost.py</code> → <code>inline_cost.out</code>).
+          </p>
+          <figure class="figure" id="fig-p3-inline-ledger">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">The inline cost of <code>sum</code>, instruction by instruction, against three thresholds</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 430" role="img" aria-label="A waterfall of sum&#39;s inline cost at a typical call site. It starts at minus 40, the call-site credit of two arguments times 5, plus 5 for the call, plus the 25 call penalty. Seven charged instructions add 5 each: the guard compare and its branch, the load, both adds, the exit compare and its branch. Nine free instructions add nothing. The cost ends at minus 5. Vertical lines mark thresholds: 225 for a typical caller, with a 112-point single-block bonus drawn and withdrawn; 50 for an optsize caller; 5 for a minsize caller; only a minsize caller is charged the 25-point loop penalty, which takes the cost to 20, refused.">
+                <defs><marker id="fig-p3-inline-ledger-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <text x="20" y="20" class="svg-lane">INLINE COST OF SUM AT A TYPICAL -O2 CALL SITE</text>
+                <line x1="349.0" y1="56" x2="349.0" y2="382" stroke="#ad4b43" stroke-width="1.5"/>
+                <text x="353.0" y="38" class="svg-sub">minsize 5</text>
+                <line x1="430.0" y1="56" x2="430.0" y2="382" stroke="#765b98" stroke-width="1.5"/>
+                <text x="434.0" y="52" class="svg-sub">optsize 50</text>
+                <line x1="745.0" y1="56" x2="745.0" y2="382" stroke="#252525" stroke-width="1.5"/>
+                <text x="749.0" y="38" class="svg-sub">threshold 225</text>
+                <line x1="745.0" y1="60" x2="946.6" y2="60" stroke="#8a8a84" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <text x="754.0" y="74" class="svg-sub">+112 single-block</text>
+                <text x="754.0" y="88" class="svg-sub">bonus, withdrawn</text>
+                <line x1="340.0" y1="56" x2="340.0" y2="382" stroke="#b8b8b1" stroke-width="1" stroke-dasharray="2 3"/>
+                <text x="20" y="112" class="svg-sub">call-site credit (2×5 + 5 + 25)</text>
+                <rect x="268.0" y="100" width="72.0" height="16" fill="#dfede5" stroke="#367f59"/>
+                <text x="262.0" y="112" class="svg-num" text-anchor="end">−40</text>
+                <text x="20" y="138" class="svg-sub">guard icmp sgt</text>
+                <rect x="268.0" y="126" width="9.0" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="262.0" y="138" class="svg-num" text-anchor="end">+5</text>
+                <text x="20" y="164" class="svg-sub">its conditional br</text>
+                <rect x="277.0" y="152" width="9.0" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="271.0" y="164" class="svg-num" text-anchor="end">+5</text>
+                <text x="20" y="190" class="svg-sub">load i32</text>
+                <rect x="286.0" y="178" width="9.0" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="280.0" y="190" class="svg-num" text-anchor="end">+5</text>
+                <text x="20" y="216" class="svg-sub">add nsw i32 (s)</text>
+                <rect x="295.0" y="204" width="9.0" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="289.0" y="216" class="svg-num" text-anchor="end">+5</text>
+                <text x="20" y="242" class="svg-sub">add nuw nsw i64 (iv)</text>
+                <rect x="304.0" y="230" width="9.0" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="298.0" y="242" class="svg-num" text-anchor="end">+5</text>
+                <text x="20" y="268" class="svg-sub">exit icmp</text>
+                <rect x="313.0" y="256" width="9.0" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="307.0" y="268" class="svg-num" text-anchor="end">+5</text>
+                <text x="20" y="294" class="svg-sub">its conditional br</text>
+                <rect x="322.0" y="282" width="9.0" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="316.0" y="294" class="svg-num" text-anchor="end">+5</text>
+                <text x="20" y="320" class="svg-sub">9 free: PHIs, br, ret, zext, GEP</text>
+                <line x1="331.0" y1="316" x2="332.0" y2="316" stroke="#252525"/>
+                <text x="325.0" y="320" class="svg-num" text-anchor="end">+0</text>
+                <text x="20" y="346" class="svg-step">cost −5 &lt; 225: inline</text>
+                <line x1="331.0" y1="330" x2="331.0" y2="350" stroke="#252525" stroke-width="2"/>
+                <text x="440.8" y="346" class="svg-sub">margin 230; optsize caller: −5 &lt; 50, inline</text>
+                <text x="20" y="376" class="svg-sub">minsize caller only: loop penalty</text>
+                <rect x="331.0" y="364" width="45.0" height="16" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="440.8" y="376" class="svg-sub">+25 per loop, minsize only → 20 ≥ 5: refused</text>
+                <text x="250.0" y="398" class="svg-sub" text-anchor="middle">−50</text>
+                <text x="340.0" y="398" class="svg-sub" text-anchor="middle">0</text>
+                <text x="430.0" y="398" class="svg-sub" text-anchor="middle">50</text>
+                <text x="520.0" y="398" class="svg-sub" text-anchor="middle">100</text>
+                <text x="610.0" y="398" class="svg-sub" text-anchor="middle">150</text>
+                <text x="700.0" y="398" class="svg-sub" text-anchor="middle">200</text>
+                <text x="790.0" y="398" class="svg-sub" text-anchor="middle">250</text>
+                <text x="880.0" y="398" class="svg-sub" text-anchor="middle">300</text>
+                <text x="970.0" y="398" class="svg-sub" text-anchor="middle">350</text>
+                <line x1="250.0" y1="382" x2="970.0" y2="382" stroke="#b8b8b1"/>
+                <text x="610.0" y="416" class="svg-note" text-anchor="middle">cost in InlineCost units (InstrCost = 5)</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              The arithmetic is a reconstruction over the
+              synthesised post-walk body of <code>sum</code>; every rule is read in the source, X86's TTI included.
+              <code>-Rpass=inline</code> on a file with a caller prints the real
+              <code>(cost=…, threshold=…)</code>.
+            </p>
+          </figure>
+          <p>
+            The bonuses are taken speculatively and withdrawn. The +50 % single-block bonus goes because the entry block
+            already has two successors; the +150 % vector bonus goes because <code>sum</code> has no vector instruction
+            until after the walk. The decision is strict, <code>Cost &lt; max(1, Threshold)</code>, so Figure
+            7 reads: inline with a margin of 230 from a typical caller, inline from an
+            <code>optsize</code> caller, and refused only by a <code>minsize</code> caller. Only for that caller does
+            <code>finalizeAnalysis</code> charge 25 per loop of the callee, so its threshold of 5 meets a cost of 20
+            (<code>llvm/lib/Analysis/InlineCost.cpp:1087-1098</code>) <span class="src">from the code</span>. A caller passing a constant <code>n</code> pays less, −15, because the guard
+            folds. An inlined copy is vectorised later as part of the caller; <code>sum</code>'s own external definition
+            is still compiled as <a href="#p3-handoff-and-lto">section 8</a> shows.
+          </p>
+
+          <h2 id="p3-vectorizer"><span class="secnum">07</span>Vectorizing <code>sum</code>: VF 4 × IC 2 on x86-64</h2>
+          <p class="lede">
+            LoopVectorize (c#97) is the pass that takes <code>sum</code> from 16 instructions towards the 36 it leaves the middle end with. It processes four elements per
+            vector operation, the vectorization factor (VF), and keeps two independent vector sums, the interleave count
+            (IC). VF 4 comes from SSE2's 128-bit registers; IC 2 comes from a cap X86 sets for CPUs without AVX, not from
+            register pressure. Because 4 × 2 is less than 16, no vector epilogue follows.
+          </p>
+          <p>
+            The vectorisers run in the optimisation half, after the CGSCC walk, behind a second LoopRotate, LoopDistribute
+            and InjectTLIMappings. clang turns the loop vectoriser on for -O2 and above by passing
+            <code>-vectorize-loops</code>, as it has since LLVM 3.4 (<code>7dd8210b7186</code>; the
+            <a href="https://releases.llvm.org/3.3/docs/ReleaseNotes.html">3.3 notes</a> say -O3 only, the
+            <a href="https://releases.llvm.org/3.4/docs/ReleaseNotes.html">3.4 notes</a> -O2 and -Os); at -O1 the pass is in the list but acts only on loops that ask for it with a
+            pragma (<a href="../project/#D133">D133</a>). Inside, <code>processLoop</code> checks legality, builds VPlans,
+            picks the best VF by costing them, then picks IC, then costs runtime checks.
+          </p>
+          <h3>The target, read through <code>sum</code>'s own attributes</h3>
+          <p>
+            The cost model asks TargetTransformInfo, and X86 builds that per function from <code>sum</code>'s
+            <code>"target-cpu"="x86-64"</code>, <code>"tune-cpu"="generic"</code> and its <code>+sse2</code> feature
+            string (<code>llvm/lib/Target/X86/X86TargetMachine.cpp:217-231</code>) <span class="src">from the code</span>.
+            An <code>opt</code> run on <code>sum</code>'s IR reproduces clang's choice only because the IR carries those
+            attributes. SSE2 means 128-bit vectors and 16 vector registers; the only scalar type in the loop is
+            <code>i32</code>, so the maximum VF is 128 / 32 = 4. Among VF 1, 2 and 4, the load and the add cost 1 at every
+            width SSE2 offers: <code>load i32</code>, <code>load &lt;2 x i32&gt;</code> and <code>load &lt;4 x i32&gt;</code>
+            at <code>llvm/test/Analysis/CostModel/X86/load_store.ll:3753</code>, <code>:4038</code> and <code>:3765</code>
+            (its SSE2 run), <code>add i32</code> and <code>add &lt;4 x i32&gt;</code> at <code>arith-int.ll:20-21</code>
+            in the same directory (its SSSE3 run), all recorded upstream by <code>update_analyze_test_checks.py</code>
+            <span class="src">from the tests</span>; <code>add &lt;2 x i32&gt;</code> has no golden line. So four lanes are
+            cheapest per element <span class="recon">reconstruction</span>. The middle block's
+            <code>llvm.vector.reduce.add.v4i32</code>, cost 3, is charged afterwards.
+          </p>
+          <h3>Three bounds on the interleave count</h3>
+          <p>
+            Register pressure gives the first bound. LV counts values live at each recipe; for <code>sum</code> at VF 4 the
+            peak is two vector registers, the accumulator and the loaded vector at the add. The bound is
+            <code>bit_floor((registers − loop-invariant − 1) / max(1, live − 1))</code>, a form that counts the induction
+            variable once and is on by default (<code>llvm/lib/Transforms/Vectorize/LoopVectorize.cpp:3744-3749</code>,
+            <code>-enable-ind-var-reg-heur</code> at <code>:330-332</code>) <span class="src">from the code</span>. With 16
+            vector registers, none invariant and two live, that is <code>bit_floor(15 / 1) = 8</code>
+            (<code>vf_ic.py</code> → <code>vf_ic.out</code>) <span class="recon">reconstruction</span>. The
+            target's cap is the second, <code>llvm/lib/Target/X86/X86TargetTransformInfo.cpp:236-253</code>:
+          </p>
+<pre><code>unsigned X86TTIImpl::getMaxInterleaveFactor(ElementCount VF,
+                                            bool HasUnorderedReductions) const {
+  // If the loop will not be vectorized, don't interleave the loop.
+  // Let regular unroll to unroll the loop, which saves the overflow
+  // check and memory check cost.
+  if (VF.isScalar())
+    return 1;
+
+  if (ST-&gt;isAtom())
+    return 1;
+
+  // Sandybridge and Haswell have multiple execution ports and pipelined
+  // vector units.
+  if (ST-&gt;hasAVX())
+    return 4;
+
+  return 2;
+}</code></pre>
+          <p>
+            The trip-count bound, from SCEV's maximum of 2<sup>31</sup> − 1 iterations, leaves 2 standing. Then
+            <code>llvm/lib/Transforms/Vectorize/LoopVectorize.cpp:3839-3854</code> clamps and, because <code>sum</code> has
+            a reduction, returns at once:
+          </p>
+<pre><code>  // Clamp the calculated IC to be between the 1 and the max interleave count
+  // that the target and trip count allows.
+  if (IC &gt; MaxInterleaveCount)
+    IC = MaxInterleaveCount;
+  else
+    // Make sure IC is greater than 0.
+    IC = std::max(1u, IC);
+
+  assert(IC &gt; 0 &amp;&amp; "Interleave count must be greater than 0.");
+
+  // Interleave if we vectorized this loop and there is a reduction that could
+  // benefit from interleaving.
+  if (VF.isVector() &amp;&amp; HasReductions) {
+    LLVM_DEBUG(dbgs() &lt;&lt; "LV: Interleaving because of reductions.\n");
+    return IC;
+  }</code></pre>
+          <p>
+            So IC is 2, and it is the cap, not the registers, that decides (<a href="../project/#D139">D139</a>):
+            <code>-march=x86-64-v3</code> or <code>-mllvm -force-target-max-vector-interleave=4</code> moves it. Epilogue
+            vectorisation needs VF × IC ≥ 16, so <code>sum</code> on SSE2 keeps a scalar remainder while AVX2 and AVX-512
+            builds get a vector epilogue (<a href="../project/#D134">D134</a>). Figure 8 sets the same
+            arithmetic out for four targets.
+          </p>
+          <figure class="figure wide" id="fig-p3-ic-funnel">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">One loop, four targets: how each narrows the interleave count</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1080 320" role="img" aria-label="Interleave count as a funnel, one row per target. x86-64 with SSE2, clang&#39;s default: VF 4; register bound 8, target cap 2, trip-count bound 2; IC 2; 4 times 2 is 8, below 16, so a scalar remainder. x86-64-v3 with AVX2: VF 8; 8, 4, 4; IC 4; 32 at least 16, a vector epilogue. AArch64 generic CPU at the pin: VF 4; 16, 4, 4; IC 4; 16 at least 16, a VF-4 epilogue. AArch64 generic before commit d445267fbb56: VF 4; 16, 2, 2; IC 2; no epilogue.">
+                <defs><marker id="fig-p3-ic-funnel-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker></defs>
+                <text x="20" y="22" class="svg-lane">INTERLEAVE COUNT: THREE BOUNDS, THEN THE EPILOGUE TEST</text>
+                <text x="330" y="48" class="svg-lane" text-anchor="middle">REGISTER BOUND</text>
+                <text x="520" y="48" class="svg-lane" text-anchor="middle">TARGET CAP</text>
+                <text x="710" y="48" class="svg-lane" text-anchor="middle">TRIP-COUNT BOUND</text>
+                <text x="900" y="48" class="svg-lane" text-anchor="middle">RESULT</text>
+                <text x="20" y="82" class="svg-step">x86-64, SSE2 (clang default)</text>
+                <text x="20" y="99" class="svg-sub">VF 4</text>
+                <rect x="294.0" y="70" width="72" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="330" y="89" class="svg-step" text-anchor="middle">8</text>
+                <rect x="511.0" y="70" width="18" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="535.0" y="89" class="svg-step">2</text>
+                <line x1="370.0" y1="84" x2="507.0" y2="84" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <rect x="701.0" y="70" width="18" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="725.0" y="89" class="svg-step">2</text>
+                <line x1="551.0" y1="84" x2="697.0" y2="84" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <text x="810" y="82" class="svg-sub">IC 2 · 4×2 = 8 < 16</text>
+                <text x="810" y="99" class="svg-step">scalar remainder</text>
+                <text x="20" y="140" class="svg-step">x86-64-v3, AVX2</text>
+                <text x="20" y="157" class="svg-sub">VF 8</text>
+                <rect x="294.0" y="128" width="72" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="330" y="147" class="svg-step" text-anchor="middle">8</text>
+                <rect x="502.0" y="128" width="36" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="520" y="147" class="svg-step" text-anchor="middle">4</text>
+                <line x1="370.0" y1="142" x2="498.0" y2="142" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <rect x="692.0" y="128" width="36" height="28" rx="2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="710" y="147" class="svg-step" text-anchor="middle">4</text>
+                <line x1="542.0" y1="142" x2="688.0" y2="142" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <text x="810" y="140" class="svg-sub">IC 4 · 8×4 = 32 ≥ 16</text>
+                <text x="810" y="157" class="svg-step">vector epilogue</text>
+                <text x="20" y="198" class="svg-step">AArch64 generic, at the pin</text>
+                <text x="20" y="215" class="svg-sub">VF 4</text>
+                <rect x="258.0" y="186" width="144" height="28" rx="2" fill="#dfede5" stroke="#367f59"/>
+                <text x="330" y="205" class="svg-step" text-anchor="middle">16</text>
+                <rect x="502.0" y="186" width="36" height="28" rx="2" fill="#dfede5" stroke="#367f59"/>
+                <text x="520" y="205" class="svg-step" text-anchor="middle">4</text>
+                <line x1="406.0" y1="200" x2="498.0" y2="200" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <rect x="692.0" y="186" width="36" height="28" rx="2" fill="#dfede5" stroke="#367f59"/>
+                <text x="710" y="205" class="svg-step" text-anchor="middle">4</text>
+                <line x1="542.0" y1="200" x2="688.0" y2="200" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <text x="810" y="198" class="svg-sub">IC 4 · 4×4 = 16 ≥ 16</text>
+                <text x="810" y="215" class="svg-step">VF-4 epilogue</text>
+                <text x="20" y="256" class="svg-step">AArch64 generic, before</text>
+                <text x="20" y="273" class="svg-sub">VF 4 · d445267fbb56</text>
+                <rect x="258.0" y="244" width="144" height="28" rx="2" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="330" y="263" class="svg-step" text-anchor="middle">16</text>
+                <rect x="511.0" y="244" width="18" height="28" rx="2" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="535.0" y="263" class="svg-step">2</text>
+                <line x1="406.0" y1="258" x2="507.0" y2="258" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <rect x="701.0" y="244" width="18" height="28" rx="2" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="725.0" y="263" class="svg-step">2</text>
+                <line x1="551.0" y1="258" x2="697.0" y2="258" stroke="#3c6f97" stroke-width="1" marker-end="url(#fig-p3-ic-funnel-a)"/>
+                <text x="810" y="256" class="svg-sub">IC 2 · 4×2 = 8 < 16</text>
+                <text x="810" y="273" class="svg-step">no epilogue</text>
+                <text x="20" y="306" class="svg-note">apple-m1 and other FeatureMaxInterleaveFactor4 cores have used a cap of 4 since LLVM 16; register bounds assume two live vector registers.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              A reconstruction, every input cited to a code line in <code>vf_ic.py</code>; the AVX2 row is not checked
+              against a golden. Two goldens show the x86 row with nothing forced: <code>LoopVectorize/X86/pr39160.ll</code>,
+              an <code>or</code> reduction (<code>update_test_checks.py</code>), and the hand-written remark test
+              <code>vectorization-remarks.ll:5</code>, "vectorization width: 4, interleaved count: 2".
+            </p>
+          </figure>
+          <h3>The skeleton it builds</h3>
+          <p>
+            With VF 4 × IC 2 chosen, LV lays out a guard on the iteration count, <code>vector.ph</code>, a body with two
+            <code>&lt;4 x i32&gt;</code> accumulators started at <code>zeroinitializer</code> (the identity of
+            <code>add</code>, with <code>s = 0</code> folded into lane 0), and a <code>middle.block</code> that adds the two
+            parts as <code>bin.rdx</code> and calls <code>llvm.vector.reduce.add.v4i32</code>. The InstCombine at c#101
+            gives it final arithmetic: <code>n.vec</code> is the trip count masked with 2<sup>31</sup> − 8 = 2147483640, and
+            the minimum-iterations test narrows back to <code>icmp ult i32 %n, 8</code>. Here is that stretch of the
+            hand-off IR. It is a reconstruction: of the full listing's 59 lines, 54 are tied to a line some golden recorded,
+            mostly the AArch64 whole-pipeline test, <code>reduction.ll</code> and two x86 PhaseOrdering tests, and no
+            compiler printed it <span class="recon">reconstruction</span>. Every line of this stretch is among the 54; the
+            five without a golden lie outside it, and <a href="#p3-handoff-and-lto">section 8</a> marks the two it shows. Name suffixes
+            such as the <code>7</code> of <code>for.body.preheader7</code> and the <code>5</code> of
+            <code>%vec.phi5</code> are the counter <code>ValueSymbolTable::makeUniqueName</code> appends when a name is
+            taken (<code>llvm/lib/IR/ValueSymbolTable.cpp:58-64</code>); their values are the reconstruction's, and a real
+            build may print others:
+          </p>
+<pre><code>for.body.preheader:
+  %wide.trip.count = zext nneg i32 %n to i64
+  %min.iters.check = icmp ult i32 %n, 8
+  br i1 %min.iters.check, label %for.body.preheader7, label %vector.ph
+vector.ph:
+  %n.vec = and i64 %wide.trip.count, 2147483640
+  br label %vector.body
+vector.body:
+  %index = phi i64 [ 0, %vector.ph ], [ %index.next, %vector.body ]
+  %vec.phi = phi &lt;4 x i32&gt; [ zeroinitializer, %vector.ph ], [ %2, %vector.body ]
+  %vec.phi5 = phi &lt;4 x i32&gt; [ zeroinitializer, %vector.ph ], [ %3, %vector.body ]
+  %0 = getelementptr inbounds nuw [4 x i8], ptr %a, i64 %index
+  %1 = getelementptr inbounds nuw i8, ptr %0, i64 16
+  %wide.load = load &lt;4 x i32&gt;, ptr %0, align 4, !tbaa !4
+  %wide.load6 = load &lt;4 x i32&gt;, ptr %1, align 4, !tbaa !4
+  %2 = add &lt;4 x i32&gt; %wide.load, %vec.phi
+  %3 = add &lt;4 x i32&gt; %wide.load6, %vec.phi5
+  %index.next = add nuw i64 %index, 8
+  %4 = icmp eq i64 %index.next, %n.vec
+  br i1 %4, label %middle.block, label %vector.body, !llvm.loop !8
+middle.block:
+  %bin.rdx = add &lt;4 x i32&gt; %3, %2
+  %5 = tail call i32 @llvm.vector.reduce.add.v4i32(&lt;4 x i32&gt; %bin.rdx)
+  %cmp.n = icmp eq i64 %n.vec, %wide.trip.count
+  br i1 %cmp.n, label %for.cond.cleanup, label %for.body.preheader7</code></pre>
+          <p>
+            The vector <code>add</code>s carry no <code>nsw</code>, though clang's scalar add did. After building the plan,
+            LV drops the wrap flags from every user of an add reduction,
+            <code>llvm/lib/Transforms/Vectorize/VPlanTransforms.cpp:2495-2511</code>:
+          </p>
+<pre><code>void VPlanTransforms::clearReductionWrapFlags(VPlan &amp;Plan) {
+  for (VPRecipeBase &amp;R :
+       Plan.getVectorLoopRegion()-&gt;getEntryBasicBlock()-&gt;phis()) {
+    auto *PhiR = dyn_cast&lt;VPReductionPHIRecipe&gt;(&amp;R);
+    if (!PhiR)
+      continue;
+    RecurKind RK = PhiR-&gt;getRecurrenceKind();
+    if (RK != RecurKind::Add &amp;&amp; RK != RecurKind::Mul &amp;&amp; RK != RecurKind::Sub &amp;&amp;
+        RK != RecurKind::AddChainWithSubs)
+      continue;
+
+    for (VPUser *U : collectUsersRecursively(PhiR))
+      if (auto *RecWithFlags = dyn_cast&lt;VPRecipeWithIRFlags&gt;(U)) {
+        RecWithFlags-&gt;dropPoisonGeneratingFlags();
+      }
+  }
+}</code></pre>
+          <p>
+            Summing across lanes reorders the additions, and a reordered partial sum can overflow where the source order
+            did not; the scalar remainder keeps its <code>add nsw</code> (<a href="../project/#D138">D138</a>). The code
+            states no motive; that one is a reading. LV also rewrites both loop IDs. Both loops gain
+            <code>llvm.loop.isvectorized</code> and <code>llvm.loop.unroll.runtime.disable</code>: the vector loop because X86
+            leaves <code>UnrollVectorizedLoop</code> false, the remainder because no runtime checks were needed; that is
+            what stops the late LoopUnroll. <code>sum</code> needs
+            no runtime alias checks, because it only loads, so at run time the one gate is <code>min.iters.check</code>:
+            <code>n ≤ 0</code> returns from the guard, 1 to 7 elements run only the scalar loop, and from 8 up the vector
+            loop takes ⌊n/8⌋ iterations and the scalar loop finishes <code>n mod 8</code>.
+          </p>
+          <h3>What a remark would show, and what AArch64 does</h3>
+          <p>
+            The cheapest real check is a remark. <code>clang -O2 -c sum.c -Rpass=loop-vectorize</code> should print
+            "vectorized loop (vectorization width: 4, interleaved count: 2)", the string
+            <code>LoopVectorizationPlanner.cpp:127-133</code> builds; that is a prediction, not an observation. But remarks
+            change the build: <code>-Rpass*</code> silently turns on location-only debug info, and since 23.1.0 LV adds
+            <code>llvm.loop.vectorize.body</code> and <code>.epilogue</code> metadata only when remarks are on
+            (<a href="../project/#D132">D132</a>). Real 23.1.4 code of the same shape does exist: a libFuzzer loop from the
+            attested 23.1.4 release tarball is VF 4 × IC 2, with two <code>movdqu</code> per iteration and an index step of 8
+            (<code>fuzzer_loop_facts.py</code>, read as data, never run) <span class="recon">measured here</span>. It counts non-zero elements rather than adding them, was built at
+            -O3 by a PGO + ThinLTO release, and is not <code>sum</code>: no byte of it is <code>clang -O2 -c sum.c</code>
+            output. Its bytes are
+            <a href="../machine-code/#p5-release-and-linker">Part 5's</a>.
+          </p>
+          <p>
+            The AArch64 whole-pipeline golden, <code>PhaseOrdering/AArch64/hoist-runtime-checks.ll</code>
+            (<code>update_test_checks.py</code>, <code>default&lt;O3&gt;</code> on <code>arm64-apple-macosx11.0.0</code> with
+            the generic CPU), recorded upstream and not run here, prints four accumulators, an index step of 16 and a VF-4 epilogue
+            <span class="src">from the tests</span>. That is the same code under another cap. AArch64 returns 4 for
+            unordered reductions at VF ≤ 4 since <code>d445267fbb56</code> (2026-06-26, first in 23.1.0), and 4 × 4 = 16
+            meets the epilogue minimum (<a href="../project/#D157">D157</a>). Before that commit the same golden recorded
+            VF 4 × IC 2 with no epilogue. apple-m1, clang's default CPU on arm64 macOS, already had a cap of 4 since LLVM
+            16. x86 does not vectorise an unannotated <code>float</code> sum at all without reassociation, while AArch64 and
+            RISC-V use in-order reductions (<a href="../project/#D135">D135</a>).
+          </p>
+
+          <h2 id="p3-handoff-and-lto"><span class="secnum">08</span>The hand-off, the other levels, and the thin link</h2>
+          <p class="lede">
+            After c#128 the middle end is done with <code>sum</code>: 36 instructions in 8 blocks go to the code generator.
+            The new pass manager hands them over; by default the legacy one receives them. With <code>-flto=thin</code> the same O2 work is split in two, and a serial step in the linker,
+            the thin link, decides from summaries alone which bodies each module may import before the second half runs.
+          </p>
+          <h3>What codegen receives</h3>
+          <p>
+            The rest of the hand-off is below: the guard in
+            <code>entry</code>, the remainder's preheader with two PHIs that take either 0 or the vector results, the
+            shared exit, and the scalar loop with the flags IndVarSimplify and InstCombine wrote. Like the vector part it is
+            a reconstruction anchored on goldens, with test-style names; a release clang numbers its values, and
+            <code>clang -O2 -S -emit-llvm sum.c -o -</code> prints the real thing <span class="recon">reconstruction</span>. Of the
+            two lines marked <code>; no golden</code>, the brace has no anchor and the <code>declare</code> is tied only to
+            <code>llvm/include/llvm/IR/Intrinsics.td:2917</code>:
+          </p>
+<pre><code>entry:
+  %cmp4 = icmp sgt i32 %n, 0
+  br i1 %cmp4, label %for.body.preheader, label %for.cond.cleanup
+for.body.preheader7:
+  %indvars.iv.ph = phi i64 [ 0, %for.body.preheader ], [ %n.vec, %middle.block ]
+  %s.05.ph = phi i32 [ 0, %for.body.preheader ], [ %5, %middle.block ]
+  br label %for.body
+for.cond.cleanup:
+  %s.0.lcssa = phi i32 [ 0, %entry ], [ %5, %middle.block ], [ %add, %for.body ]
+  ret i32 %s.0.lcssa
+for.body:
+  %indvars.iv = phi i64 [ %indvars.iv.next, %for.body ], [ %indvars.iv.ph, %for.body.preheader7 ]
+  %s.05 = phi i32 [ %add, %for.body ], [ %s.05.ph, %for.body.preheader7 ]
+  %arrayidx = getelementptr inbounds nuw [4 x i8], ptr %a, i64 %indvars.iv
+  %6 = load i32, ptr %arrayidx, align 4, !tbaa !4
+  %add = add nsw i32 %6, %s.05
+  %indvars.iv.next = add nuw nsw i64 %indvars.iv, 1
+  %exitcond.not = icmp eq i64 %indvars.iv.next, %wide.trip.count
+  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !12
+}                                                        ; no golden
+declare i32 @llvm.vector.reduce.add.v4i32(&lt;4 x i32&gt;) #1   ; no golden
+attributes #1 = { nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none) }</code></pre>
+          <p>
+            The hand-off point is the end of <code>RunOptimizationPipeline</code>. For <code>-c</code>, clang then picks
+            a codegen pipeline in <code>clang/lib/CodeGen/BackendUtil.cpp:1252-1256</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>  if (CodeGenOpts.EnableNewPMCodeGen) {
+    RunCodegenPipelineNewPM(Action, OS, DwoOS, CGFT);
+  } else {
+    RunCodegenPipelineLegacy(Action, OS, DwoOS, CGFT);
+  }</code></pre>
+          <p>
+            <code>-fenable-new-pm-codegen</code> is a cc1-only flag and defaults to off, so <code>sum</code>'s
+            LoopStrengthReduce and CodeGenPrepare, <a href="../isel/#p4-ir-stage">Part 4's subject</a>, run under the
+            legacy manager. The new-PM codegen pipeline is not finished: at the pin <code>FuncletLayoutPass</code>, which it
+            schedules unconditionally, and <code>ImplicitNullChecksPass</code> are no-op stand-ins
+            (<a href="../project/#D85">D85</a>; fixed on main (<code>c4063048b3</code> and 1 more, #216965, 2026-08-19); not
+            in 23.1.5, 23.1.6 or 23.1.7). So are <code>StackMapLivenessPass</code> and the machine outliner
+            (<a href="../project/#D120">D120</a>): StackMapLiveness was ported on main by <code>72c655e140</code> (#247671,
+            2026-12-04; main only), and the outliner is still a stand-in on main (8 Dec 2026).
+          </p>
+          <h3>The same function at -O0, -O1 and -O3</h3>
+          <p>
+            At -O1 clang runs 108 executions, the golden's 110 minus LoopInterchange and the printer. LoopRotate and
+            IndVarSimplify still run, but the driver passes no <code>-vectorize-loops</code> below -O2, so LoopVectorize
+            only looks at loops that ask for it, and unrolling is off. <code>sum</code> reaches codegen as the scalar loop,
+            still carrying IRGen's <code>llvm.loop.unroll.disable</code> <span class="recon">reconstruction</span>. At -O0
+            clang runs six passes, none of which applies; <code>sum</code> is <code>optnone noinline</code>
+            anyway, and codegen gets IRGen's -O0 module, 28 instructions with every local in an alloca. It is 28, not 33,
+            because at -O0 IRGen emits neither the four lifetime calls nor the <code>for.cond.cleanup</code> block
+            (<a href="../clang/#p2-o-levels">Part 2</a>). At -O3 <code>sum</code> would leave in the -O2 shape
+            <span class="recon">reconstruction</span>. The O3 golden's 133 executions are O2's 130 plus exactly three
+            passes, CallSiteSplitting, ArgumentPromotion and ControlHeightReduction, which find no call site, no pointer
+            argument to promote and no profile. O3's other changes are parameters, none of which <code>sum</code>
+            reaches.
+          </p>
+          <h3>ThinLTO: the O2 pipeline cut in two</h3>
+          <p>
+            With <code>-flto=thin</code> each compile runs the pre-link pipeline. Its golden pins 87 executions: all of the
+            simplification half including the inliner walk, none of the optimisation half
+            (<code>llvm/test/Other/new-pm-thinlto-prelink-defaults.ll</code>, hand-written CHECK lines)
+            <span class="src">from the tests</span>. The post-link golden, <code>thinlto&lt;O2&gt;</code> (<code>new-pm-thinlto-postlink-defaults.ll</code>, hand-written CHECK lines), pins 124: it
+            starts at indirect-call promotion, skips the frontend cleanup and runs the inliner walk again. That log is not
+            what the linker runs. The <code>opt</code> alias passes no summary, while the linker passes the combined index,
+            so WholeProgramDevirt and LowerTypeTests also run there (<a href="../project/#D143">D143</a>).
+          </p>
+          <p>
+            Full LTO cuts in a different place. Its pre-link, <code>lto-pre-link&lt;O2&gt;</code>, is the whole per-module
+            pipeline, vectoriser included, less six passes and plus three, 127 executions. Among the dropped is
+            <code>EliminateAvailableExternally</code>, because bodies must survive for link-time inlining; the added are the
+            three required pre-link passes (<code>new-pm-defaults.ll:228-291</code>, hand-written CHECK lines) <span class="src">from the tests</span>. The link itself,
+            <code>lto&lt;O2&gt;</code>, is a different design of 90 executions: whole-module IPO first, an inliner with no
+            function simplification inside its walk, then flat function clean-up and the vector passes once more
+            (<code>llvm/test/Other/new-pm-lto-defaults.ll:34-168</code>, hand-written CHECK lines) <span class="src">from the tests</span>.
+          </p>
+          <p>
+            What links the halves is a summary the compile writes beside the bitcode. Per function it holds an instruction
+            count (computed once at compile time, and the only size measure the thin link has), one call edge per direct callee with a 3-bit hotness that is <code>Unknown</code>
+            whenever there is no profile count, the references, and flags. For <code>sum</code> that is one record with no
+            call edge and no reference, so its module imports nothing; another module that calls <code>sum</code> would
+            import it if the count fits the budget <span class="recon">reconstruction</span>.
+          </p>
+          <figure class="figure wide" id="fig-p3-thin-link">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">Between the 87-pass pre-link run and the 124-pass post-link run</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1090 432" role="img" aria-label="ThinLTO from compile to code. Each compile runs the 87-pass pre-link pipeline and writes a summary record: instruction count, call edges, references, flags. For sum the record has no call edge and no reference, so its module imports nothing; a module that calls sum would import it if the count of sum fits the budget of 100. In the thin link, serial and over summaries only: the linker supplies resolutions; liveness is a flood fill from preserved symbols; import uses budgets 100, 70, 49, 34, 23 per level, times 10 on hot edges and 0 on cold; exports widen to what imported bodies call; exported locals are promoted to name.llvm.hash and made hidden; prevailing linkonce copies become weak and others available_externally. Then each backend, in parallel: renames and drops dead bodies, imports lazily as available_externally, runs the 124-pass post-link pipeline plus WholeProgramDevirt and LowerTypeTests, and generates code. Below: the link-time level is 2 in lld and gold, with lld generating code at 2 or 3 even at --lto-O0, 3 in libLTO&#39;s ThinLTO, and clang forwards a level only when the link line has -O; lto O1 runs only for a level-1 full-LTO link.">
+                <defs><marker id="fig-p3-thin-link-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <text x="22" y="22" class="svg-lane">COMPILE, THEN THE THIN LINK (SERIAL, OVER SUMMARIES ONLY)</text>
+                <rect x="22" y="40" width="140" height="92" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="30" y="60" class="svg-step">compile</text>
+                <text x="30" y="80" class="svg-sub">87-pass pre-link</text>
+                <text x="30" y="95" class="svg-sub">+ summary record:</text>
+                <text x="30" y="110" class="svg-sub">count, calls, refs</text>
+                <rect x="172" y="40" width="140" height="92" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="180" y="60" class="svg-step">resolutions</text>
+                <text x="180" y="80" class="svg-sub">from the linker:</text>
+                <text x="180" y="95" class="svg-sub">who prevails,</text>
+                <text x="180" y="110" class="svg-sub">who is visible</text>
+                <line x1="163" y1="86" x2="170" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="322" y="40" width="140" height="92" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="330" y="60" class="svg-step">liveness</text>
+                <text x="330" y="80" class="svg-sub">flood fill from</text>
+                <text x="330" y="95" class="svg-sub">preserved symbols</text>
+                <line x1="313" y1="86" x2="320" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="472" y="40" width="140" height="92" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="480" y="60" class="svg-step">import</text>
+                <text x="480" y="80" class="svg-sub">budget per level</text>
+                <text x="480" y="95" class="svg-sub">100, 70, 49, 34, 23</text>
+                <text x="480" y="110" class="svg-sub">hot ×10, cold ×0</text>
+                <line x1="463" y1="86" x2="470" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="622" y="40" width="140" height="92" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="630" y="60" class="svg-step">export</text>
+                <text x="630" y="80" class="svg-sub">widen to what</text>
+                <text x="630" y="95" class="svg-sub">imported bodies</text>
+                <text x="630" y="110" class="svg-sub">call or reference</text>
+                <line x1="613" y1="86" x2="620" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="772" y="40" width="140" height="92" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="780" y="60" class="svg-step">promote</text>
+                <text x="780" y="80" class="svg-sub">locals become</text>
+                <text x="780" y="95" class="svg-sub">name.llvm.&lt;hash&gt;,</text>
+                <text x="780" y="110" class="svg-sub">hidden</text>
+                <line x1="763" y1="86" x2="770" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="922" y="40" width="152" height="92" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="930" y="60" class="svg-step">prevailing</text>
+                <text x="930" y="80" class="svg-sub">linkonce → weak;</text>
+                <text x="930" y="95" class="svg-sub">other copies</text>
+                <text x="930" y="110" class="svg-sub">available_externally</text>
+                <line x1="913" y1="86" x2="920" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <text x="1074" y="204" class="svg-lane" text-anchor="end">THEN EACH BACKEND (PARALLEL, ONE THREAD PER PHYSICAL CORE)</text>
+                <rect x="22" y="216" width="248" height="86" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="32" y="236" class="svg-step">set up the module</text>
+                <text x="32" y="256" class="svg-sub">rename promoted locals,</text>
+                <text x="32" y="271" class="svg-sub">drop dead bodies,</text>
+                <text x="32" y="286" class="svg-sub">apply linkages, internalize</text>
+                <rect x="290" y="216" width="248" height="86" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="300" y="236" class="svg-step">import lazily</text>
+                <text x="300" y="256" class="svg-sub">bodies arrive as</text>
+                <text x="300" y="271" class="svg-sub">available_externally</text>
+                <text x="300" y="286" class="svg-sub">(inline, never emit)</text>
+                <line x1="271" y1="259" x2="288" y2="259" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="558" y="216" width="248" height="86" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="568" y="236" class="svg-step">post-link pipeline</text>
+                <text x="568" y="256" class="svg-sub">124 passes: simplification</text>
+                <text x="568" y="271" class="svg-sub">runs a second time,</text>
+                <text x="568" y="286" class="svg-sub">+ WPD, LowerTypeTests</text>
+                <line x1="539" y1="259" x2="556" y2="259" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="826" y="216" width="248" height="86" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="836" y="236" class="svg-step">codegen</text>
+                <text x="836" y="256" class="svg-sub">one native object</text>
+                <text x="836" y="271" class="svg-sub">per module</text>
+                <line x1="807" y1="259" x2="824" y2="259" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <path d="M992.0,132 L992.0,190 L146.0,190 L146.0,214" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <text x="22" y="152" class="svg-sub" style="fill:#3c6f97">sum.o: one record, no call edge, no reference</text>
+                <text x="22" y="168" class="svg-sub" style="fill:#3c6f97">→ its own module imports nothing</text>
+                <text x="472" y="152" class="svg-sub" style="fill:#a35f17">a module that calls sum imports it</text>
+                <text x="472" y="168" class="svg-sub" style="fill:#a35f17">if sum's count ≤ the budget (100 at depth 1)</text>
+                <rect x="22" y="322" width="1052" height="94" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="34" y="342" class="svg-lane">THE LINK-TIME LEVEL FOLLOWS THE LINK COMMAND</text>
+                <text x="34" y="364" class="svg-sub">lld: IR level 2 by default; code generation at 2 or 3, even at --lto-O0 · gold plugin: 2 · libLTO ThinLTO: 3, aggressive codegen</text>
+                <text x="34" y="381" class="svg-sub">clang forwards -plugin-opt=O&lt;n&gt; only when the link line itself carries -O</text>
+                <text x="34" y="398" class="svg-sub">lto&lt;O1&gt;, 14 passes with no inlining, runs only for a full-LTO link at level 1</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Read from <code>llvm/lib/LTO/LTO.cpp</code>, <code>LTOBackend.cpp</code>,
+              <code>llvm/lib/Transforms/IPO/FunctionImport.cpp</code> and the lld, gold and libLTO option code at the pin.
+              The <code>sum</code> tags are a reconstruction; budgets are the <code>cl::opt</code> defaults.
+            </p>
+          </figure>
+          <p>
+            <code>LTO::run</code> works in a fixed order: dead-symbol analysis over the combined index, then any full-LTO
+            partition, then ThinLTO. Liveness is a flood fill from the symbols the linker's resolutions preserve. Import
+            then walks each module serially, starting from its live definitions with a budget of 100 instructions; every
+            function it takes is pushed with a smaller one,
+            <code>llvm/lib/Transforms/IPO/FunctionImport.cpp:1059-1073</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    auto GetAdjustedThreshold = [](unsigned Threshold, bool IsHotCallsite) {
+      // Adjust the threshold for next level of imported functions.
+      // The threshold is different for hot callsites because we can then
+      // inline chains of hot calls.
+      if (IsHotCallsite)
+        return Threshold * ImportHotInstrFactor;
+      return Threshold * ImportInstrFactor;
+    };
+
+    const auto AdjThreshold = GetAdjustedThreshold(Threshold, IsHotCallsite);
+
+    ImportCount++;
+
+    // Insert the newly imported function to the worklist.
+    Worklist.emplace_back(ResolvedCalleeSummary, AdjThreshold);</code></pre>
+          <p>
+            At the default factor of 0.7 the budgets run 100, 70, 49, 34, 23 down a call chain; a hot edge multiplies the
+            caller's budget by 10, a critical one by 100, and a cold one by 0. A function of exactly the budget is imported,
+            although the option's help says "less than N" (<a href="../project/#D112">D112</a>). Exports then widen to
+            whatever the imported bodies call or reference, an exported local is promoted, and prevailing
+            <code>linkonce</code> copies become <code>weak</code>. <code>llvm/test/Transforms/FunctionImport/funcimport.ll:59-69</code> shows the result in the
+            importing module (hand-written CHECK lines, recorded upstream) <span class="src">from the tests</span>; the
+            <code>declare</code> line is the test input:
+          </p>
+<pre><code>; INSTLIMDEF-DAG: Import referencestatics
+; INSTLIMDEF-DAG: define available_externally i32 @referencestatics(i32 %i) !guid !&#123;&#123;.*}} !thinlto_src_module ![[MOD:[0-9]+]] !thinlto_src_file ![[SRC:[0-9]+]] {
+; INSTLIM5-DAG: declare i32 @referencestatics(...)
+declare i32 @referencestatics(...) #1
+
+; The import of referencestatics will expose call to staticfunc that
+; should in turn be imported as a promoted/renamed and hidden function.
+; Ensure that the call is to the properly-renamed function.
+; INSTLIMDEF-DAG: Import staticfunc
+; INSTLIMDEF-DAG: %call = call i32 @staticfunc.llvm.
+; INSTLIMDEF-DAG: define available_externally hidden i32 @staticfunc.llvm.&#123;&#123;.*}} !guid !&#123;&#123;.*}} !thinlto_src_module ![[MOD:[0-9]+]] !thinlto_src_file ![[SRC:[0-9]+]] {</code></pre>
+          <p>
+            An imported body arrives <code>available_externally</code>: the inliner may use it, nothing emits it. A
+            promoted local is renamed <code>&lt;name&gt;.llvm.&lt;hash&gt;</code> and made hidden. That is why simplification
+            runs a second time: the imported bodies exist only after the thin link. Each backend then runs the post-link
+            pipeline in parallel, one thread per physical core in lld (Figure 9). The ThinLTO cache silently does nothing for a module without a hash, and
+            <code>opt -module-summary</code> writes none unless asked (<a href="../project/#D144">D144</a>).
+          </p>
+          <h3>The link-time level is the link command's</h3>
+          <p>
+            If you build with LTO, the compile's <code>-O3</code> does not reach the link unless the link line says
+            <code>-O3</code> too. clang forwards a <code>plugin-opt=O&lt;n&gt;</code> argument to the linker only when the
+            link command itself carries an <code>-O</code> (<code>clang/lib/Driver/ToolChains/CommonArgs.cpp:1124-1131</code>)
+            <span class="src">from the code</span>, so objects compiled at -O3 and linked without one get the linker's
+            default, level 2 (<a href="../project/#D142">D142</a>). <code>clang -flto=thin -fuse-ld=lld a.o b.o -###</code>
+            prints the link job without running it. lld's
+            own test pins that default. In <code>lld/test/ELF/lto/opt-level.ll</code>, RUN lines 9-10 (test input)
+            <span class="src">from the code</span> link with no level and check against the O2 prefix:
+          </p>
+<pre><code>; RUN: ld.lld -o %t2a -e main %t.o
+; RUN: llvm-nm %t2a | FileCheck --check-prefix=CHECK-O2 %s</code></pre>
+          <p>
+            Lines 34-35, hand-written CHECK lines that an upstream run satisfied, say what the prefixes mean:
+            <code>foo</code> survives at O0 and is inlined away at O2 <span class="src">from the tests</span>:
+          </p>
+<pre><code>; CHECK-O0: foo
+; CHECK-O2-NOT: foo</code></pre>
+          <p>
+            A link with no level behaves like <code>--lto-O2</code>. lld then code-generates at 2 or 3 even for
+            <code>--lto-O0</code>, where gold follows the IR level (<a href="../project/#D140">D140</a>); libLTO's ThinLTO
+            path defaults to level 3 with aggressive codegen (<a href="../project/#D141">D141</a>). <code>lto&lt;O1&gt;</code>,
+            whose golden is 14 entries with no inlining, runs only for a full-LTO link at level 1
+            (<a href="../project/#D118">D118</a>), and full LTO's "late" OpenMPOptCGSCC actually runs before the main
+            function pipeline (<a href="../project/#D115">D115</a>). lld reads a fat object's
+            <code>.llvm.lto</code> section only under <code>--fat-lto-objects</code>. And the attested 23.1.4 Linux release tarball ships no
+            <code>LLVMgold.so</code> (<code>release_lto_census.py</code>, a listing of its members, nothing run)
+            <span class="recon">measured here</span>, so <code>clang -flto</code> from it needs <code>-fuse-ld=lld</code>
+            (<a href="../project/#D234">D234</a>). The objects that come out of either path are
+            <a href="../machine-code/#p5-arrival">Part 5's</a>.
+          </p>
+
+          <h2 id="p3-sources"><span class="secnum">09</span>Sources and how to check this</h2>
+          <p>
+            <strong>Code and tests.</strong> <code>llvm-project</code> at <code>llvmorg-23.1.4</code>
+            (<code>7a941dfb2877</code>) and its docs, by path and line. Research ran 30 October to 27 November 2026, with
+            freshness re-checks to 8 December 2026; upstream status is as of 8 December 2026.
+          </p>
+          <p>
+            <strong>Measured here</strong> (lab scripts, unpublished). <code>strip.py</code> reads the <code>Running pass:</code> CHECK lines that the O2 RUN line's prefixes
+            select in <code>new-pm-defaults.ll</code> (130) and drops <code>LoopInterchange</code> and the printer (128).
+            <code>vf_ic.py</code> and <code>inline_cost.py</code> do sections 6 and 7's arithmetic; their results are
+            reconstructions. <code>anchor_check.py</code> ties listing lines to golden lines; <code>gvn_counts.sh</code>
+            greps <code>llvm/test/Transforms/GVN</code>.
+          </p>
+          <p>
+            <strong>Web.</strong> <a href="https://doi.org/10.1145/3453483.3454030">Alive2</a> (Lopes et al., PLDI '21;
+            section 3); the <a href="https://releases.llvm.org/3.3/docs/ReleaseNotes.html">3.3</a>,
+            <a href="https://releases.llvm.org/3.4/docs/ReleaseNotes.html">3.4</a> (section 7) and
+            <a href="https://releases.llvm.org/23.1.0/docs/ReleaseNotes.html">23.1.0</a> notes; commit
+            <a href="https://github.com/llvm/llvm-project/commit/d445267fbb56"><code>d445267fbb56</code></a>; main at
+            <code>864e76e9f16e</code> (8 December 2026) for every "on main" status.
+          </p>
+          <p>
+            <strong>To check on your own LLVM 23.1.4 build</strong> (none of this was run here; the expectations are this
+            part's predictions):
+          </p>
+<pre><code># caller.c, for the inliner: sum.c plus one caller
+int sum(int *a, int n) { int s = 0; for (int i = 0; i &lt; n; i++) s += a[i]; return s; }
+int f(int *a) { return sum(a, 100); }
+
+clang -O2 -c sum.c -Xclang -fdebug-pass-manager 2&gt;&amp;1 | grep -c 'Running pass:'
+    # expect 129
+clang -O2 -c sum.c -fno-discard-value-names -mllvm -print-changed=quiet -mllvm -filter-print-funcs=sum
+    # expect a dump after each of Figure 1's 17 coloured cells, plus any of the 3 open ones
+clang -O2 -S -emit-llvm sum.c -o -
+    # expect section 7 and 8's listing, up to value names
+clang -O2 -c sum.c -Rpass=loop-vectorize
+    # expect "vectorized loop (vectorization width: 4, interleaved count: 2)"
+clang -O2 -S -emit-llvm -Rpass=inline -Rpass-missed=inline caller.c
+    # expect sum inlined into f with (cost=-15, threshold=225): n is the constant 100
+clang -O2 -flto=thin -c sum.c -o sum.o &amp;&amp; llvm-bcanalyzer -dump sum.o | grep PERMODULE_PROFILE
+    # expect one record for sum; op2 is the instruction count the thin link sees
+    # (llvm/lib/Bitcode/Writer/BitcodeWriter.cpp:4660-4671)</code></pre>
+          <div class="footnote">
+            <p>
+              <strong>Provenance.</strong> No LLVM binary ran: every listing of <code>sum</code> is a reconstruction, and
+              the only tool output shown is goldens recorded upstream. <em>Sourced:</em> excerpts, paths, constants and
+              pass lists from the pinned tree; goldens; counts measured over them; two facts read as data from the
+              attested 23.1.4 release tarball, never executed: a PGO + ThinLTO + BOLT build whose archives were stripped of their LTO sections, so no byte of it is <code>clang -O2 -c sum.c</code> output. <em>Mine:</em> the strip's
+              verdicts, the checkpoint counts, the hand-off listing (54 of 59 lines anchored), the inline-cost and VF × IC
+              arithmetic, and the figures. <em>Not verified:</em> <code>sum</code>'s verbatim -O2 IR, the three open
+              verdicts (c#30, c#48, c#74), the remark text, what a thin link does with <code>sum</code>, the class A readings
+              (<a href="../project/#D78">D78</a>, <a href="../project/#D80">D80</a>, <a href="../project/#D81">D81</a>,
+              <a href="../project/#D82">D82</a>, <a href="../project/#D83">D83</a>), none of them reproduced, and main's status where the register says "not re-checked". Findings are
+              in the register in <a href="../project/#p6-findings">Part 6</a>; none was reported upstream. The commands above are for your own 23.1.4 build.
+            </p>
+          </div>
+        </section>
+      </article>

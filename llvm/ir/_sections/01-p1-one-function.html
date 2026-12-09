@@ -1,0 +1,195 @@
+          <h2 id="p1-one-function"><span class="secnum">{{S}}</span>One function, one IR</h2>
+          <p class="lede">
+            Between <code>sum.c</code> and <code>sum.o</code>, LLVM 23.1.4 is a chain of data structures: tokens, an AST,
+            the IR, a SelectionDAG, machine instructions, <code>MCInst</code>s, fragments and finally an ELF file. Only one
+            of them sits between every frontend, the optimiser and every backend, and it is the only form the optimiser
+            reads. That one is the IR. This collection follows one six-line C function through each structure in turn,
+            to show what each stage keeps, what it adds, what it throws away, and how much of the result is decided by
+            defaults and generated tables. This first part holds the IR still and looks at it three ways.
+          </p>
+          <p>What this part tells you that <code>clang -O2</code> hides:</p>
+          <ul>
+            <li><code>-emit-llvm</code> at -O2 prints the module after the pipeline; only
+              <code>-Xclang -disable-llvm-passes</code> shows what the optimiser receives (<a href="#p1-handover">§02</a>,
+              <a href="../project/#D64">D64</a>).</li>
+            <li>A release clang numbers every local and does not verify its own output (<a href="#p1-handover">§02</a>,
+              <a href="../project/#D21">D21</a>, <a href="../project/#D29">D29</a>).</li>
+            <li>The official toolchain has no <code>V-&gt;dump()</code>; <code>V-&gt;print(errs())</code> still works
+              (<a href="#p1-rules">§06</a>, <a href="../project/#D22">D22</a>).</li>
+            <li>Textual IR carries no compatibility promise, and 23 changed how floating-point constants print (<a href="#p1-text">§07</a>,
+              <a href="../project/#D42">D42</a>).</li>
+            <li>The Verifier does not check dominance in blocks unreachable from entry (<a href="#p1-rules">§06</a>,
+              <a href="../project/#D20">D20</a>).</li>
+          </ul>
+          <p>The function is the same in every part:</p>
+<pre><code>int sum(int *a, int n) {
+  int s = 0;
+  for (int i = 0; i &lt; n; i++)
+    s += a[i];
+  return s;
+}</code></pre>
+          <p>
+            It is compiled, on paper, with <code>clang -O2 -c sum.c</code> for <code>x86_64-unknown-linux-gnu</code>.
+            The function is small enough to read whole at every stage. It still has a loop, a load per iteration, a
+            signed add that C says may not overflow, and a pointer argument. Those four details drive most of what
+            happens to it.
+          </p>
+          <p>
+            The parts follow the compile in order, and Figure {{fig-p1-stage-map}} is the map.
+            <a href="../clang/">Part 2</a> takes <code>sum.c</code> from the driver through the lexer, the parser and
+            IRGen to the module clang hands over. This part dissects that module. <a href="../optimizer/">Part 3</a> follows
+            it through the O2 pipeline, where it becomes SSA and is vectorised. <a href="../isel/">Part 4</a> selects
+            x86-64 instructions for it, and reads the TableGen records the selector is generated from.
+            <a href="../machine-code/">Part 5</a> allocates registers, decides there is no frame, and encodes, on paper, 35
+            instructions into 127 bytes. <a href="../project/">Part 6</a> is the project that builds the compiler, and
+            holds the findings register.
+          </p>
+          <h3>Why the IR is the centre</h3>
+          <p>
+            LLVM's own account puts it there. Chris Lattner's chapter on LLVM in <em>The Architecture of Open Source
+            Applications</em> (2011) calls the IR "the most important aspect" of the design and "the only interface to
+            the optimizer", and says it exists in three isomorphic forms: text, in memory, and bitcode (§11.3,
+            §11.4.1). The in-tree LangRef says the same at the pin: one IR, three forms, "all equivalent"
+            (<code>llvm/docs/LangRef.md:19-27</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Part 1's claim is that those three forms are one graph seen three ways. <code>sum</code> reaches the
+            optimiser as 33 instructions in six blocks. In memory each is built from 24-byte <code>Value</code> headers
+            and 32-byte <code>Use</code> nodes, around types and constants that one <code>LLVMContext</code> keeps a
+            single copy of (it interns them). <a href="#p1-context">§04</a> adds up what that costs. As text, values are named by one counter per function, which is
+            why a release clang prints <code>%3</code> for the first instruction. As bitcode, operands are named by how
+            far back their definition is. The sections that follow take those claims one at a time: the module itself
+            (<a href="#p1-handover">§02</a>), its objects (<a href="#p1-values">§03</a>), the context that owns them (<a href="#p1-context">§04</a>), the side tables (<a href="#p1-side-tables">§05</a>), the rules (<a href="#p1-rules">§06</a>), the text
+            (<a href="#p1-text">§07</a>) and the bitcode (<a href="#p1-bitcode">§08</a>).
+          </p>
+
+          <figure class="figure wide" id="fig-p1-stage-map">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One function, six structures: where each part of the collection picks <code>sum</code> up</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 330" style="min-width: 700px" role="img" aria-label="A left-to-right chain of boxes for sum: sum.c, then tokens and AST in Part 2 at 1,480 bytes, then the LLVM IR hand-over module in Part 1 drawn larger with 33 instructions, 6 blocks, 4,912 bytes at -O2 and 4,088 at -O0, then the O2 pipeline in Part 3, then SelectionDAG and machine instructions in Parts 4 and 5, then MC and bytes in Part 5 with 35 instructions and 127 bytes, then sum.o. Each box names the evidence kind of its listing. Under the IR box, three smaller boxes show its three forms: in memory, as text, as bitcode.">
+                <defs>
+                  <marker id="fig-p1-stage-map-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-stage-map-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <rect x="10" y="40" width="84" height="120" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="20" y="58" class="svg-lane">INPUT</text>
+                <text x="20" y="80" class="svg-step">sum.c</text>
+                <text x="20" y="98" class="svg-sub">C source</text>
+                <text x="20" y="150" class="svg-note">source</text>
+
+                <rect x="116" y="40" width="150" height="120" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="126" y="58" class="svg-lane">PART 2</text>
+                <text x="126" y="80" class="svg-step">Tokens, AST</text>
+                <text x="126" y="98" class="svg-sub">41 tokens, 29 nodes</text>
+                <text x="126" y="114" class="svg-sub">AST 1,480 B</text>
+                <text x="126" y="134" class="svg-note">tokens synthesised;</text>
+                <text x="126" y="150" class="svg-note">AST anchored</text>
+
+                <rect x="288" y="30" width="230" height="140" rx="6" fill="#f7e3c8" stroke="#d98226" stroke-width="1.5"/>
+                <text x="300" y="50" class="svg-lane">PART 1</text>
+                <text x="300" y="72" class="svg-step">LLVM IR, hand-over module</text>
+                <text x="300" y="92" class="svg-sub">33 instructions, 6 blocks</text>
+                <text x="300" y="108" class="svg-sub">4,912 B at -O2</text>
+                <text x="300" y="124" class="svg-sub">4,088 B at -O0</text>
+                <text x="300" y="158" class="svg-note">synthesised (anchored); sizes measured</text>
+
+                <rect x="540" y="40" width="140" height="120" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="550" y="58" class="svg-lane">PART 3</text>
+                <text x="550" y="80" class="svg-step">The O2 pipeline</text>
+                <text x="550" y="98" class="svg-sub">128 pass runs</text>
+                <text x="550" y="114" class="svg-sub">8 transform sum</text>
+                <text x="550" y="134" class="svg-note">list measured;</text>
+                <text x="550" y="150" class="svg-note">verdicts synthesised</text>
+
+                <rect x="702" y="40" width="150" height="120" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="712" y="58" class="svg-lane">PART 4 (+5)</text>
+                <text x="712" y="80" class="svg-step">DAG, MachineInstrs</text>
+                <text x="712" y="98" class="svg-sub">one DAG per block</text>
+                <text x="712" y="114" class="svg-sub">12 of 91 machine</text>
+                <text x="712" y="130" class="svg-sub">passes change it</text>
+                <text x="712" y="150" class="svg-note">synthesised</text>
+
+                <rect x="874" y="40" width="130" height="120" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="884" y="58" class="svg-lane">PART 5</text>
+                <text x="884" y="80" class="svg-step">MC and bytes</text>
+                <text x="884" y="98" class="svg-sub">35 instructions</text>
+                <text x="884" y="114" class="svg-sub">127 bytes</text>
+                <text x="884" y="134" class="svg-note">synthesised, then</text>
+                <text x="884" y="150" class="svg-note">assembled by GNU as</text>
+
+                <rect x="1020" y="40" width="72" height="120" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="1030" y="58" class="svg-lane">OUTPUT</text>
+                <text x="1030" y="80" class="svg-step">sum.o</text>
+                <text x="1030" y="98" class="svg-sub">ELF64</text>
+                <text x="1030" y="150" class="svg-note">predicted</text>
+
+                <line x1="94" y1="100" x2="114" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p1-stage-map-ink)"/>
+                <line x1="266" y1="100" x2="286" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p1-stage-map-ink)"/>
+                <line x1="518" y1="100" x2="538" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p1-stage-map-ink)"/>
+                <line x1="680" y1="100" x2="700" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p1-stage-map-ink)"/>
+                <line x1="852" y1="100" x2="872" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p1-stage-map-ink)"/>
+                <line x1="1004" y1="100" x2="1018" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p1-stage-map-ink)"/>
+
+                <path d="M340,170 L283,208" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p1-stage-map-blue)"/>
+                <path d="M403,170 L403,208" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p1-stage-map-blue)"/>
+                <path d="M466,170 L523,208" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p1-stage-map-blue)"/>
+                <rect x="228" y="210" width="110" height="60" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="238" y="230" class="svg-step">in memory</text>
+                <text x="238" y="246" class="svg-sub">Value graph</text>
+                <text x="238" y="262" class="svg-sub">§03–§06</text>
+                <rect x="348" y="210" width="110" height="60" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="358" y="230" class="svg-step">as text</text>
+                <text x="358" y="246" class="svg-sub">.ll</text>
+                <text x="358" y="262" class="svg-sub">§07</text>
+                <rect x="468" y="210" width="110" height="60" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="478" y="230" class="svg-step">as bitcode</text>
+                <text x="478" y="246" class="svg-sub">.bc</text>
+                <text x="478" y="262" class="svg-sub">§08</text>
+                <text x="600" y="230" class="svg-note">No bitcode of sum exists here: it needs a run. §08 shows a real</text>
+                <text x="600" y="246" class="svg-note">23.1.4 module from the release tarball instead, which is not sum.</text>
+
+                <line x1="20" y1="308" x2="60" y2="308" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p1-stage-map-ink)"/>
+                <text x="70" y="312" class="svg-sub">stage order</text>
+                <line x1="180" y1="308" x2="220" y2="308" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-stage-map-blue)"/>
+                <text x="230" y="312" class="svg-sub">the same IR, another form</text>
+                <text x="460" y="312" class="svg-note">Italic line in each box: the evidence kind of that stage's listing of sum.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              No LLVM compiler ran; each stage of <code>sum</code> is rebuilt from upstream's recorded tests and its code, and each box
+              carries the kind its running-example ledger row gives. Sizes are arithmetic over <code>sizeof</code>s gcc
+              15.2 measured on the pinned headers (<code style="white-space:normal;overflow-wrap:anywhere">lab/results/gap-sum-clang/ast_sizeprobe.py</code> and
+              <code>ir_footprint.py</code>) <span class="recon">measured here</span>; the listings they multiply
+              are reconstructions <span class="recon">reconstruction</span>. Part 3 counts runs of the passes on clang's O2
+              list, 8 of which transform <code>sum</code> by reading; the "12 of 91" are machine passes, read in Part 5.
+            </p>
+          </figure>
+
+          <h3>The rules this collection keeps</h3>
+          <p>
+            No LLVM binary ran for this collection. No clang, opt, llc or lld output of <code>sum</code> appears
+            here. Each listing of <code>sum</code> is rebuilt by hand, where possible line by line from goldens: CHECK lines a
+            test expects, recorded by an upstream build (or written by hand) for some other function. Each anchored
+            line names the golden, or the code line, it rests on. Each in-memory size is measured: gcc 15.2 compiled
+            probes against the pinned headers with <code>-fsyntax-only</code> (<code>lab/results/ir-core/sizeprobe.py</code>),
+            so the sizes are gcc's layout of LLVM's classes.
+          </p>
+          <p>
+            The only real 23.1.4 bytes come from the attested 23.1.4 release tarball, read as data and never executed.
+            They are never <code>sum</code>: the release was built with PGO + ThinLTO, its <code>clang</code> binary
+            BOLT-optimised, and its archives stripped of their LTO sections. The release ships 95 loose MLIR C-API objects that still carry their
+            <code>.llvm.lto</code> bitcode section; <a href="#p1-bitcode">§08</a> opens one of them, <code>SMT.cpp.o</code>
+            (<code>lab/results/gap-thinlto/release_lto_census.py</code>, <code>smt_readelf.sh</code>)
+            <span class="recon">measured here</span>. Where a listing or a number needs a run, the post gives the
+            command a reader with a built LLVM 23.1.4 can use. For this part that is
+            <code>clang -O2 -S -emit-llvm -Xclang -disable-llvm-passes sum.c -o -</code>, the module of <a href="#p1-handover">§02</a>.
+          </p>
+          <p>
+            Every claim carries a badge saying where it comes from: the code, the tests, a measurement made here, or a
+            reconstruction. Where something looks wrong, the text links a finding in Part 6's register, such as
+            <a href="../project/#D29">D29</a>. The pin is 23.1.4. Status "on main" means as of commit
+            <code>864e76e9f16e</code> on 8 December 2026, when 23.1.7 (1 December) was the newest tag.
+          </p>

@@ -1,0 +1,211 @@
+          <h2 id="p5-allocation"><span class="secnum">{{S}}</span>Greedy, and the allocator -O0 uses instead</h2>
+          <p>
+            Above -O0 the allocator is Greedy; at -O0 it is the fast allocator. <code>-regalloc=</code> overrides the
+            choice, and on the fast path anything but <code>fast</code> or the default is a fatal usage error
+            (<code>TargetPassConfig.cpp:1403-1408</code>, <code>:1437-1442</code>) <span class="src">from the code</span>.
+            Before Greedy runs, the pre-RA machine scheduler reorders instructions inside the allocation stage, after
+            coalescing. It runs only because x86 opts in, and it schedules bottom-up by default
+            (<code>MachineScheduler.cpp:645-655</code>, <code>:3674-3719</code>). For <code>sum</code> its ordering of the
+            two loads and two adds is one of the seven open verdicts.
+          </p>
+
+          <h3>Greedy's loop</h3>
+          <p>
+            The driver is one loop. It dequeues the live range with the highest priority, calls
+            <code>selectOrSplit</code>, records the register it returns and enqueues whatever splitting or spilling
+            produced (<code>RegAllocBase.cpp:88-153</code>). The priority is a packed 32-bit word. Bit 31 is clear only
+            for ranges waiting to be split, so they come last. Bit 30 marks a range with a register preference. The low
+            24 bits hold the size, so long global ranges go first, while local ranges on their first round are coloured
+            in instruction order (<code>RegAllocGreedy.cpp:443-513</code>) <span class="src">from the code</span>. Each
+            range moves through six stages, and split products skip earlier ones, which the comment says is what makes
+            splitting terminate (<code>RegAllocEvictionAdvisor.h:38-72</code>). The decision to split waits on purpose.
+            <code>llvm/lib/CodeGen/RegAllocGreedy.cpp:2701-2724</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>  // The first time we see a live range, don't try to split or spill.
+  // Wait until the second time, when all smaller ranges have been allocated.
+  // This gives a better picture of the interference to split around.
+  if (Stage &lt; RS_Split) {
+    ExtraInfo-&gt;setStage(VirtReg, RS_Split);
+    LLVM_DEBUG(dbgs() &lt;&lt; "wait for second round\n");
+    NewVRegs.push_back(VirtReg.reg());
+    return MCRegister();
+  }
+
+  if (Stage &lt; RS_Spill &amp;&amp; !VirtReg.empty()) {
+    // Try splitting VirtReg or interferences.
+    unsigned NewVRegSizeBefore = NewVRegs.size();
+    MCRegister PhysReg = trySplit(VirtReg, Order, NewVRegs, FixedRegisters);
+    if (PhysReg || (NewVRegs.size() - NewVRegSizeBefore))
+      return PhysReg;
+  }
+
+  // If we couldn't allocate a register from spilling, there is probably some
+  // invalid inline assembly. The base class will report it.
+  if (Stage &gt;= RS_Done || !VirtReg.isSpillable()) {
+    return tryLastChanceRecoloring(VirtReg, Order, NewVRegs, FixedRegisters,
+                                   RecolorStack, Depth);
+  }</code></pre>
+          <p>
+            Before that point Greedy tries a free register, then eviction. A range may evict an assigned one with a
+            lower spill weight: the sum, over its instructions, of reads and writes weighted by block frequency, divided by
+            its size plus a constant, so short, hot ranges are the dearest to spill (<code>CalcSpillWeights.cpp:318-391</code>,
+            <code>CalcSpillWeights.h:34-41</code>). Cascade numbers, which an evicting range passes on to the ranges it
+            evicts (<code>RegAllocGreedy.cpp:627-656</code>), stop two ranges evicting each other in turn: no range may
+            evict one of its own cascade, or of a newer one unless the eviction is urgent; ranges produced by spilling are never evicted, and a register unit with 10 or more
+            interfering ranges is skipped (<code>RegAllocEvictionAdvisor.cpp:211-212</code>, <code>:276-300</code>,
+            <code>:50-56</code>). A range confined to one block tries a local split, then a per-instruction split; a
+            multi-block range tries region splitting, which asks <code>SpillPlacement</code> which edges should carry
+            the value in a register, then per-block splits (<code>RegAllocGreedy.cpp:1972-2006</code>). The spiller,
+            <code>InlineSpiller</code>, rematerialises what it can and puts the rest in one stack slot shared by every
+            piece of the original range (<code>InlineSpiller.cpp:1442-1468</code>). The virtual register rewriter then
+            replaces each vreg with its physical register, deletes identity copies and sets <code>NoVRegs</code>
+            (<code>VirtRegMap.cpp:752-773</code>) <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-greedy">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Greedy's queue, stages and spill weight, the short path <code>sum</code> takes, and the -O0 allocator below</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1100 520" role="img" aria-label="Greedy's loop. Left: a priority queue of live ranges, with one 32-bit priority word opened: bit 31 set unless the range is in RS_Split, bit 30 for a known physical-register preference, bits 24 to 29 a global bit and the register class's 5-bit AllocationPriority, bits 0 to 23 the size, or for a local range on its first round its distance to the function end. Centre: the stages RS_New, RS_Assign, RS_Split, RS_Split2, RS_Spill and RS_Done joined by thick control edges: assign a free register or evict cheaper interference, bounded by cascade numbers and a cutoff of 10; on first failure requeue and wait; then region, block, local and per-instruction splits; then the spiller. A formula card gives the spill weight. sum's path is one short green arrow: a free register on the first try, every time. Bottom lane: the -O0 fast allocator walks each block bottom-up; a value used outside its block, or with 8 or more uses, is treated as live-out; a PHI of two constants pays a spill in each predecessor and a reload at the join.">
+                <defs>
+                  <marker id="fig-p5-greedy-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p5-greedy-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">priority queue</text>
+                <rect x="20" y="40" width="250" height="34" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="30" y="62" class="svg-sub">(priority, ~vreg) pairs</text>
+                <text x="20" y="98" class="svg-lane">one priority word</text>
+                <rect x="20" y="112" width="34" height="30" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="54" y="112" width="34" height="30" fill="#ece6f3" stroke="#765b98"/>
+                <rect x="88" y="112" width="70" height="30" fill="#dfede5" stroke="#367f59"/>
+                <rect x="158" y="112" width="112" height="30" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="29" y="132" class="svg-sub">31</text>
+                <text x="63" y="132" class="svg-sub">30</text>
+                <text x="100" y="132" class="svg-sub">29-24</text>
+                <text x="190" y="132" class="svg-sub">23-0</text>
+                <text x="20" y="166" class="svg-sub">31: not RS_Split</text>
+                <text x="20" y="184" class="svg-sub">30: has a hint</text>
+                <text x="20" y="202" class="svg-sub">29-24: global, class prio</text>
+                <text x="20" y="220" class="svg-sub">23-0: size, or (local, first</text>
+                <text x="20" y="238" class="svg-sub">round) distance to the end</text>
+                <text x="20" y="262" class="svg-note">Ties: lower vreg number first.</text>
+              
+                <text x="320" y="26" class="svg-lane">six stages per live range</text>
+                <rect x="320" y="40" width="120" height="34" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="332" y="62" class="svg-step">RS_New</text>
+                <rect x="320" y="104" width="300" height="52" rx="5" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text x="332" y="124" class="svg-step">RS_Assign</text>
+                <text x="332" y="144" class="svg-sub">free register, or evict cheaper ranges</text>
+                <rect x="320" y="186" width="300" height="52" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="332" y="206" class="svg-step">RS_Split</text>
+                <text x="332" y="226" class="svg-sub">2nd round: region, block, local splits</text>
+                <rect x="320" y="268" width="300" height="52" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="332" y="288" class="svg-step">RS_Split2</text>
+                <text x="332" y="308" class="svg-sub">split products: no region split again</text>
+                <rect x="320" y="350" width="140" height="34" rx="5" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="332" y="372" class="svg-step">RS_Spill</text>
+                <rect x="480" y="350" width="140" height="34" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="492" y="372" class="svg-step">RS_Done</text>
+                <line x1="380" y1="74" x2="380" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-greedy-ink)"/>
+                <line x1="380" y1="156" x2="380" y2="182" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-greedy-ink)"/>
+                <line x1="380" y1="238" x2="380" y2="264" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-greedy-ink)"/>
+                <line x1="380" y1="320" x2="380" y2="346" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-greedy-ink)"/>
+                <line x1="460" y1="367" x2="476" y2="367" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-greedy-ink)"/>
+                <text x="392" y="94" class="svg-note">enqueued</text>
+                <text x="392" y="176" class="svg-note">no register, no eviction: requeued</text>
+                <text x="392" y="258" class="svg-note">split products</text>
+                <text x="392" y="340" class="svg-note">nothing split usefully</text>
+                <text x="630" y="124" class="svg-note">cascades forbid</text>
+                <text x="630" y="140" class="svg-note">ping-pong; cutoff 10</text>
+                <path d="M440,62 L560,62 L560,100" fill="none" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-greedy-green)"/>
+                <text x="466" y="54" class="svg-step" style="fill:#367f59">sum: a free register,</text>
+                <text x="470" y="88" class="svg-sub" style="fill:#367f59">every time</text>
+              
+                <text x="790" y="26" class="svg-lane">spill weight</text>
+                <rect x="790" y="40" width="290" height="150" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="802" y="62" class="svg-sub">sum over instructions of</text>
+                <text x="802" y="80" class="svg-sub">(defs + uses) x block frequency</text>
+                <text x="802" y="98" class="svg-sub">x3   loop-exit IV write</text>
+                <text x="802" y="116" class="svg-sub">x1.01  has copy hints</text>
+                <text x="802" y="134" class="svg-sub">x0.5   all defs rematerialisable</text>
+                <text x="802" y="152" class="svg-sub">÷ (size + 25 x 16)</text>
+                <text x="802" y="176" class="svg-note">optsize drops the frequency.</text>
+                <text x="790" y="222" class="svg-lane">sum at -O2</text>
+                <text x="790" y="244" class="svg-sub">at most 4 vectors live</text>
+                <text x="790" y="262" class="svg-sub">16 XMM registers</text>
+                <text x="790" y="280" class="svg-sub">GPRs fit argument and</text>
+                <text x="790" y="298" class="svg-sub">scratch registers</text>
+                <text x="790" y="316" class="svg-sub">callee-saved: none used</text>
+              
+                <line x1="20" y1="404" x2="1080" y2="404" stroke="#deded9"/>
+                <text x="20" y="428" class="svg-lane">-O0: RegAllocFast</text>
+                <rect x="20" y="440" width="250" height="52" rx="5" fill="#ece6f3" stroke="#765b98"/>
+                <text x="32" y="460" class="svg-sub">one block at a time,</text>
+                <text x="32" y="480" class="svg-sub">walked bottom-up</text>
+                <line x1="270" y1="466" x2="306" y2="466" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-greedy-ink)"/>
+                <rect x="310" y="440" width="320" height="52" rx="5" fill="#ece6f3" stroke="#765b98"/>
+                <text x="322" y="460" class="svg-sub">live-out if used outside the block</text>
+                <text x="322" y="480" class="svg-sub">or 8+ uses (Limit = 8)</text>
+                <line x1="630" y1="466" x2="666" y2="466" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-greedy-ink)"/>
+                <rect x="670" y="440" width="410" height="52" rx="5" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="682" y="460" class="svg-sub">PHI of 0 and 1: a spill in each predecessor,</text>
+                <text x="682" y="480" class="svg-sub">a reload at the join (pr49587.ll)</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Stages, priority bits and weights from <code>RegAllocGreedy.cpp</code>, <code>RegAllocEvictionAdvisor.*</code>,
+              <code>CalcSpillWeights.cpp:318-391</code> and <code>RegAllocFast.cpp:557-566</code>
+              <span class="src">from the code</span>; the -O0 lane's outcome is the golden <code>pr49587.ll:11-18</code>
+              (<code>update_llc_test_checks.py</code>, recorded upstream) <span class="src">from the tests</span>. <code>sum</code>'s path is a reading of its register pressure
+              <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <p>
+            <code>sum</code> uses almost none of this. At most four vector values are live in the vector body, two
+            accumulators and two loads, out of 16 XMM registers. The pointer, <code>n</code>, the trip count,
+            <code>n.vec</code>, the index and the sum fit in argument and scratch registers, and the x86-64 SysV
+            callee-saved set is only <code>rbx</code>, <code>rbp</code> and <code>r12</code>–<code>r15</code>
+            (<code>X86CallingConv.td:1130</code>). By reading, every range gets a free register on its first try, so
+            nothing is evicted, split, spilled or saved, and a stats-enabled (assertions) build running
+            <code>llc -O2 -stats</code> should print no line for <code>NumEvicted</code>, <code>NumGlobalSplits</code> or
+            <code>NumLocalSplits</code> (<code>RegAllocGreedy.cpp:82-84</code>), since a counter that is never incremented is
+            never registered for printing (<code>Statistic.cpp:98-118</code>) <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>-O0: every value that crosses a block goes through memory</h3>
+          <p>
+            The fast allocator walks one block at a time, bottom-up, and reloads at the top of the block every value
+            still live there (<code>RegAllocFast.cpp:1792-1830</code>). Its live-out test is short.
+            <code>llvm/lib/CodeGen/RegAllocFast.cpp:557-566</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>  // See if the first \p Limit uses of the register are all in the current
+  // block.
+  static const unsigned Limit = 8;
+  unsigned C = 0;
+  for (const MachineInstr &amp;UseInst : MRI-&gt;use_nodbg_instructions(VirtReg)) {
+    if (UseInst.getParent() != MBB || ++C &gt;= Limit) {
+      MayLiveAcrossBlocks.set(VirtReg.virtRegIndex());
+      // Cannot be live-out if there are no successors.
+      return !MBB-&gt;succ_empty();
+    }</code></pre>
+          <p>
+            A value that leaves its block is spilled after its definition and reloaded where another block needs it.
+            The golden <code>llvm/test/CodeGen/X86/pr49587.ll:11-18</code> (<code>update_llc_test_checks.py</code>,
+            <code>llc -O0 -fast-isel</code>, recorded upstream) shows the cost: a PHI of the constants 0 and 1 becomes a
+            <code>4-byte Spill</code> in each predecessor and a <code>4-byte Reload</code> at the join
+            <span class="src">from the tests</span>. That is gotcha <a href="../project/#D225">D225</a>; present. On main (8 Dec 2026), x86 -O0 also stopped running the two-address pass, because the fast allocator now lowers
+            tied operands itself (<code>82046be33777</code>, 2026-10-06; main only, not in 23.1.5–23.1.7). For <code>sum</code> at -O0 the IR
+            already loads <code>i</code>, <code>n</code>, <code>a</code>, <code>a[i]</code> and <code>s</code> and stores
+            <code>s</code> and <code>i</code> back on every iteration, so the allocator adds no register state across
+            blocks <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            The algorithms are old. Greedy began as a stub on 2010-12-08 and shipped in 2.9, and linear scan was deleted
+            in 2011 because "RegAllocGreedy has been the default for six months now". The fast allocator dates from 2010
+            and was rewritten in September 2020 to walk blocks in reverse and track register units. That rewrite shipped in
+            LLVM 12; its commit message reports an average 5.1 % smaller x86 code and 4.9 % smaller AArch64 code on the
+            test-suite, a figure not re-measured here (behaviour change <a href="../project/#D235">D235</a>; dates from the pinned clone's history).
+          </p>

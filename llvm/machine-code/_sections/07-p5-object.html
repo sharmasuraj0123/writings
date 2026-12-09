@@ -1,0 +1,270 @@
+          <h2 id="p5-object"><span class="secnum">{{S}}</span>Layout, fixups and the file</h2>
+          <p>
+            Compiled functions wait in fragments until
+            <code>AsmPrinter::doFinalization</code> reaches <code>MCAssembler::Finish</code>, once per module. Layout runs in a fixed order: number the sections,
+            lay each one out, call <code>relaxOnce</code> until no section changes, let the backend finish, bind
+            symbols, resolve <code>.reloc</code> directives, and evaluate every fixup
+            (<code>MCAssembler.cpp:657-788</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>One fused pass</h3>
+          <p>
+            At the pin, offsets and relaxation share one forward walk.
+            <code>llvm/lib/MC/MCAssembler.cpp:1109-1133</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    for (;;) {
+      bool Changed = false;
+      uint64_t Offset = 0;
+      for (MCFragment &amp;F : Sec) {
+        if (F.Offset != Offset)
+          Changed = true;
+        Stretch = Offset - F.Offset;
+        F.Offset = Offset;
+        if (F.getKind() != MCFragment::FT_Data)
+          relaxFragment(F);
+        Offset += computeFragmentSize(F);
+      }
+      ++Iters;
+
+      if (!Changed)
+        break;
+      // If any fragment changed size, it might impact the layout of subsequent
+      // sections. Therefore, we must re-evaluate all sections.
+      FirstStable = Sections.size();
+      Res = I;
+      // Assume each iteration finalizes at least one extra fragment. If the
+      // layout does not converge after N+1 iterations, bail out.
+      if (Iters &gt; Sec.curFragList()-&gt;Tail-&gt;getLayoutOrder())
+        break;
+    }</code></pre>
+          <p>
+            Each fragment takes its offset from the running total, and every non-data fragment is relaxed in place. The loop is capped: a section gives up after as many
+            passes as it has fragments, because alignment padding is recomputed from the current offset and can shrink
+            while branches grow. A PC-relative fixup to a later fragment, not yet moved this pass,
+            adds <code>Stretch</code>, how far the current fragment has moved, so a forward branch is not relaxed on
+            stale offsets (<code>:172-185</code>). The fused pass is LLVM 23 work: landed
+            2026-03-03, reverted 2026-03-31, relanded 2026-04-09 (<code>e9c78be31618</code>, #190318).
+            <code>llvm/test/MC/ELF/relax-branch-align.s</code> pins the visible effect in three steps. First, an early
+            <code>je</code> grows from 2 to 6 bytes. Second, a <code>.p2align 4</code> further on shrinks by the same
+            4 bytes, so the loop after it does not move. Third, a backward <code>jmp</code> across that span, whose
+            displacement in the all-short starting layout is −129, sees −125 with fresh offsets and stays 2 bytes; the
+            test pins <code>after</code> at 0x83 (hand-written CHECK lines) <span class="src">from the tests</span>
+            (behaviour change <a href="../project/#D236">D236</a>; holds). The test's comment says "not 0x86", the
+            address a layout that relaxed the <code>jmp</code> first would give; LLVM 22 itself was not checked. Each
+            relaxable branch still costs a fragment of its own (gotcha <a href="../project/#D232">D232</a>; present).
+            For <code>sum</code> there is nothing to grow: all six branches fit a byte
+            <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Fixups become bytes or relocations</h3>
+          <p>
+            Each fixup's expression becomes a value, <code>SymA − SymB + C</code>. A PC-relative fixup on ELF counts as
+            resolved only if its target is a local, non-ifunc symbol in the same section; then the backend patches the
+            bytes. Otherwise it becomes a relocation (<code>MCAssembler.cpp:155-203</code>, <code>MCAsmBackend.cpp:116-121</code>)
+            <span class="src">from the code</span>. All of <code>sum</code>'s fixups are its branches to its own labels,
+            so all are patched and <code>.text</code> needs no <code>.rela.text</code>. Calls are different.
+            <code>llvm/lib/Target/X86/MCTargetDesc/X86ELFObjectWriter.cpp:78-89</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>  case FK_Data_4:
+  case X86::reloc_riprel_4byte:
+  case X86::reloc_riprel_4byte_relax:
+  case X86::reloc_riprel_4byte_relax_rex:
+  case X86::reloc_riprel_4byte_relax_rex2:
+  case X86::reloc_riprel_4byte_movq_load:
+  case X86::reloc_riprel_4byte_movq_load_rex2:
+  case X86::reloc_riprel_4byte_relax_evex:
+    return RT64_32;
+  case X86::reloc_branch_4byte_pcrel:
+    Specifier = X86::S_PLT;
+    return RT64_32;</code></pre>
+          <p>
+            The branch fixup silently gets the <code>@PLT</code> specifier, so every <code>call foo</code> becomes
+            <code>R_X86_64_PLT32</code>, written or not, even for a function in the same file; the linker decides whether a
+            PLT entry is needed (gotcha <a href="../project/#D228">D228</a>; present). Any specifier
+            on a resolved branch also forces the long form, so <code>jmp local@plt</code> takes five bytes where GNU as
+            would take two, and the code says so (gotcha <a href="../project/#D229">D229</a>; present).
+            <code>@GOTPCREL</code> becomes a linker-relaxable <code>GOTPCRELX</code> form unless
+            <code>-Wa,-mrelax-relocations=no</code>. x86-64 uses RELA, so the field in the section stays zero, and a
+            relocation against a local symbol is by default rewritten to the section symbol with the offset folded into the addend
+            (<code>X86ELFObjectWriter.cpp:215-235</code>, <code>:52-58</code>; <code>ELFObjectWriter.cpp:1246-1296</code>). Branch alignment for Intel's JCC erratum
+            is implemented here but off unless <code>-mbranches-within-32B-boundaries</code> or <code>-malign-branch*</code> is given
+            (gotcha <a href="../project/#D230">D230</a>; present; on main (8 Dec 2026) the options are <code>X86MCOptions.td</code> fields,
+            <code>2771c75ba87b</code>, still off).
+          </p>
+
+          <h3>The writer, and what sum.o would hold</h3>
+          <p>
+            <code>ELFWriter::writeObject</code> writes in one forward pass: a header with <code>e_shoff</code> zero, each
+            section's data, group bodies, <code>.symtab</code>, the relocation sections, <code>.llvm_addrsig</code>,
+            <code>.strtab</code>, the section headers, then a <code>pwrite</code> of <code>e_shoff</code>. One string table serves section and symbol names, and it is section 1; there is no
+            <code>.shstrtab</code>. That dates from 2015 (3.7). The header's <code>EI_OSABI</code> turns from NONE to GNU as soon as
+            one ifunc, <code>STB_GNU_UNIQUE</code> symbol or <code>SHF_GNU_RETAIN</code> section appears, as in profile
+            and coverage builds (gotcha <a href="../project/#D231">D231</a>; present).
+          </p>
+          <p>
+            The release's <code>clang_rt.crtbegin.o</code> shows the order: 2,728 bytes, 17 section headers,
+            <code>.strtab</code> as section 1, then data, <code>.symtab</code>, the relocations,
+            <code>.llvm_addrsig</code>, <code>.strtab</code>, and the header table at 0x668
+            (<code>lab/results/gap-sum-codegen/sections.py</code>) <span class="recon">measured here</span>, from the attested 23.1.4 release tarball read as data. Those bytes
+            are crtbegin.c built with the runtimes' own flags in a PGO + ThinLTO release, not <code>sum.o</code>.
+            <code>sum.o</code> would hold less, by reading the writer
+            (<code>ELFObjectWriter.cpp:1074-1078</code>) <span class="recon">reconstruction</span>;
+            <code>llvm-readelf -S -s -r sum.o</code> settles it:
+          </p>
+<pre><code>section            bytes  holds
+.strtab            —      section 1; section and symbol names
+.text              127    sum, 16-aligned; no .rela.text
+.comment           102    NUL, "clang version 23.1.4 (…7a941dfb…)", NUL
+.note.GNU-stack    —
+.eh_frame          48     CIE 24 + FDE 24
+.rela.eh_frame     —      one R_X86_64_PC32 against .text + 0
+.llvm_addrsig      0      empty: sum is not address-significant
+.symtab            —      null, FILE, the .text section symbol, global FUNC sum</code></pre>
+
+          <h3>Functions stop being padded to 16</h3>
+          <p>
+            LLVM 23 changed function alignment on ELF with the integrated assembler.
+            <code>llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp:1042-1061</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>  if (MAI.hasFunctionAlignment()) {
+    Align PrefAlign = MF-&gt;getPreferredAlignment();
+    if (MAI.useIntegratedAssembler() &amp;&amp; MAI.hasPreferredAlignment()) {
+      // Emit .p2align for the effective minimum alignment (which accounts for
+      // F's own align attribute via getGVAlignment), then emit .prefalign only
+      // when the preferred alignment is greater. The end symbol must be
+      // created here, before the function body, so that .prefalign can
+      // reference it; emitFunctionBody will emit the label at the function
+      // end.
+      Align MinAlign = emitAlignment(MF-&gt;getAlignment(), &amp;F);
+      if (MinAlign &lt; PrefAlign) {
+        CurrentFnEnd = createTempSymbol("func_end");
+        OutStreamer-&gt;emitPrefAlign(PrefAlign, *CurrentFnEnd,
+                                   /*EmitNops=*/true, /*Fill=*/0,
+                                   getSubtargetInfo());
+      }
+    } else {
+      emitAlignment(PrefAlign, &amp;F);
+    }
+  }</code></pre>
+          <p>
+            <code>.prefalign</code> aligns the body to min(bit_ceil(size), 16), computed as a fragment during relaxation
+            that only lets the alignment grow, which breaks the cycle with padding inside the body
+            (<code>MCAssembler.cpp:823-852</code>; golden <code>prefalign.ll:1-11</code>, hand-written CHECK lines)
+            <span class="src">from the tests</span>. For <code>sum</code>, 127 bytes gives 16, as its loop headers would anyway.
+            Figure {{fig-p5-prefalign}} counts the small functions it moved in the release's <code>fuzzer.o</code>
+            (behaviour change <a href="../project/#D238">D238</a>; holds). Also new in 23: no object is
+            written after a layout error (2026-01-19), and <code>.reloc</code> relocations are grouped in offset order
+            (behaviour change <a href="../project/#D237">D237</a>; holds). The release notes name none of LLVM 23's four MC changes: fused
+            relaxation, <code>.prefalign</code>, the layout-error rule and the text streamer owning an <code>MCAssembler</code> (doc drift
+            <a href="../project/#D219">D219</a>; present in 23.1.5–23.1.7, not applicable on main as of 8&nbsp;December 2026).
+          </p>
+
+          <figure class="figure wide" id="fig-p5-prefalign">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The <code>.prefalign</code> rule, and the small functions it moved in a real release object</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1100 520" role="img" aria-label="Left: the alignment .prefalign gives a function, min(bit_ceil(size), 16), as a staircase over sizes 1 to 20 bytes: 1 byte gets 1, 2 bytes 2, 3 to 4 bytes 4, 5 to 8 bytes 8, 9 bytes and up 16; a dashed line at 16 is what LLVM 22 gave every function; a marker at 1 byte, alignment 2, for C++ methods, whose minimum is 2; sum at 127 bytes gets 16, as before. Right: in the release's fuzzer.o, the 225 single-function sections under 16 bytes, one bar per size: 1 byte 7 at alignment 2, 2 bytes 5 at 2, 3 bytes 12 at 4, 4 bytes 14 at 4, 5 bytes 86 at 8, 6 bytes 32 at 8, 7 bytes 4 at 8, 8 bytes 28 at 8, 9 bytes 10, 10 bytes 4, 11 bytes 1, 12 bytes 6, 13 bytes 11, 14 bytes 1 and 15 bytes 4, all at 16. 188 sit below 16. 1,045 of the 1,052 sections match the rule; the 7 exceptions are the 1-byte C++ methods.">
+<text x="20" y="30" class="svg-lane">the rule: min(bit_ceil(size), 16)</text>
+<line x1="90" y1="370.0" x2="510" y2="370.0" stroke="#deded9" stroke-width="1"/>
+<text x="78" y="374.0" text-anchor="end" class="svg-num">1</text>
+<line x1="90" y1="295.0" x2="510" y2="295.0" stroke="#deded9" stroke-width="1"/>
+<text x="78" y="299.0" text-anchor="end" class="svg-num">2</text>
+<line x1="90" y1="220.0" x2="510" y2="220.0" stroke="#deded9" stroke-width="1"/>
+<text x="78" y="224.0" text-anchor="end" class="svg-num">4</text>
+<line x1="90" y1="145.0" x2="510" y2="145.0" stroke="#deded9" stroke-width="1"/>
+<text x="78" y="149.0" text-anchor="end" class="svg-num">8</text>
+<line x1="90" y1="70.0" x2="510" y2="70.0" stroke="#deded9" stroke-width="1"/>
+<text x="78" y="74.0" text-anchor="end" class="svg-num">16</text>
+<text x="78" y="52" text-anchor="end" class="svg-sub">align</text>
+<text x="100.5" y="392" text-anchor="middle" class="svg-num">1</text>
+<text x="121.5" y="392" text-anchor="middle" class="svg-num">2</text>
+<text x="163.5" y="392" text-anchor="middle" class="svg-num">4</text>
+<text x="247.5" y="392" text-anchor="middle" class="svg-num">8</text>
+<text x="331.5" y="392" text-anchor="middle" class="svg-num">12</text>
+<text x="415.5" y="392" text-anchor="middle" class="svg-num">16</text>
+<text x="499.5" y="392" text-anchor="middle" class="svg-num">20</text>
+<text x="300.0" y="414" text-anchor="middle" class="svg-sub">function size, bytes</text>
+<line x1="90" y1="64.0" x2="510" y2="64.0" stroke="#252525" stroke-width="1.2" stroke-dasharray="6 4"/>
+<text x="510" y="56.0" text-anchor="end" class="svg-note">LLVM 22: every function on 16</text>
+<rect x="90.0" y="365.0" width="21.0" height="10" rx="2" fill="#f7f7f5" stroke="#252525" stroke-width="1.5"/>
+<rect x="111.0" y="290.0" width="21.0" height="10" rx="2" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+<rect x="132.0" y="215.0" width="42.0" height="10" rx="2" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+<rect x="174.0" y="140.0" width="84.0" height="10" rx="2" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+<rect x="258.0" y="65.0" width="252.0" height="10" rx="2" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<circle cx="100.5" cy="295.0" r="6" fill="#ffffff" stroke="#765b98" stroke-width="2"/>
+<text x="114.5" y="285.0" class="svg-note">C++ method: minimum 2</text>
+<text x="90" y="450" class="svg-sub">sum: 127 bytes, 16, as in LLVM 22 (and its loops need 16 anyway)</text>
+<text x="600" y="30" class="svg-lane">fuzzer.o: the 225 functions under 16 bytes</text>
+<rect x="640" y="347.2" width="22" height="22.8" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+<text x="651.0" y="341.2" text-anchor="middle" class="svg-num">7</text>
+<text x="651.0" y="392" text-anchor="middle" class="svg-num">1</text>
+<rect x="670" y="353.7" width="22" height="16.3" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+<text x="681.0" y="347.7" text-anchor="middle" class="svg-num">5</text>
+<text x="681.0" y="392" text-anchor="middle" class="svg-num">2</text>
+<rect x="700" y="330.9" width="22" height="39.1" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+<text x="711.0" y="324.9" text-anchor="middle" class="svg-num">12</text>
+<text x="711.0" y="392" text-anchor="middle" class="svg-num">3</text>
+<rect x="730" y="324.4" width="22" height="45.6" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+<text x="741.0" y="318.4" text-anchor="middle" class="svg-num">14</text>
+<text x="741.0" y="392" text-anchor="middle" class="svg-num">4</text>
+<rect x="760" y="90.0" width="22" height="280.0" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+<text x="771.0" y="84.0" text-anchor="middle" class="svg-num">86</text>
+<text x="771.0" y="392" text-anchor="middle" class="svg-num">5</text>
+<rect x="790" y="265.8" width="22" height="104.2" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+<text x="801.0" y="259.8" text-anchor="middle" class="svg-num">32</text>
+<text x="801.0" y="392" text-anchor="middle" class="svg-num">6</text>
+<rect x="820" y="357.0" width="22" height="13.0" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+<text x="831.0" y="351.0" text-anchor="middle" class="svg-num">4</text>
+<text x="831.0" y="392" text-anchor="middle" class="svg-num">7</text>
+<rect x="850" y="278.8" width="22" height="91.2" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+<text x="861.0" y="272.8" text-anchor="middle" class="svg-num">28</text>
+<text x="861.0" y="392" text-anchor="middle" class="svg-num">8</text>
+<rect x="880" y="337.4" width="22" height="32.6" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<text x="891.0" y="331.4" text-anchor="middle" class="svg-num">10</text>
+<text x="891.0" y="392" text-anchor="middle" class="svg-num">9</text>
+<rect x="910" y="357.0" width="22" height="13.0" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<text x="921.0" y="351.0" text-anchor="middle" class="svg-num">4</text>
+<text x="921.0" y="392" text-anchor="middle" class="svg-num">10</text>
+<rect x="940" y="366.7" width="22" height="3.3" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<text x="951.0" y="360.7" text-anchor="middle" class="svg-num">1</text>
+<text x="951.0" y="392" text-anchor="middle" class="svg-num">11</text>
+<rect x="970" y="350.5" width="22" height="19.5" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<text x="981.0" y="343.7" text-anchor="middle" class="svg-num">6</text>
+<text x="981.0" y="392" text-anchor="middle" class="svg-num">12</text>
+<rect x="1000" y="334.2" width="22" height="35.8" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<text x="1011.0" y="327.4" text-anchor="middle" class="svg-num">11</text>
+<text x="1011.0" y="392" text-anchor="middle" class="svg-num">13</text>
+<rect x="1030" y="366.7" width="22" height="3.3" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<text x="1041.0" y="360.7" text-anchor="middle" class="svg-num">1</text>
+<text x="1041.0" y="392" text-anchor="middle" class="svg-num">14</text>
+<rect x="1060" y="357.0" width="22" height="13.0" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<text x="1071.0" y="351.0" text-anchor="middle" class="svg-num">4</text>
+<text x="1071.0" y="392" text-anchor="middle" class="svg-num">15</text>
+<line x1="634" y1="370" x2="1090" y2="370" stroke="#252525" stroke-width="1"/>
+<text x="865.0" y="414" text-anchor="middle" class="svg-sub">function size, bytes</text>
+<rect x="600" y="440" width="14" height="14" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+<text x="620" y="452" class="svg-sub">align 2: 12</text>
+<rect x="720" y="440" width="14" height="14" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+<text x="740" y="452" class="svg-sub">align 4: 26</text>
+<rect x="840" y="440" width="14" height="14" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+<text x="860" y="452" class="svg-sub">align 8: 150</text>
+<rect x="960" y="440" width="14" height="14" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+<text x="980" y="452" class="svg-sub">align 16: 37</text>
+<text x="600" y="482" class="svg-note">188 below 16: 181 by the rule, plus the 7 one-byte C++ methods at 2.</text>
+<text x="600" y="502" class="svg-note">1,045 of fuzzer.o&#8217;s 1,052 single-function sections match the rule exactly.</text>
+<text x="634" y="204" class="svg-note">1 byte: 7 C++</text>
+<text x="634" y="220" class="svg-note">methods, their</text>
+<text x="634" y="236" class="svg-note">minimum is 2</text>
+<line x1="651.0" y1="244" x2="651.0" y2="325.2" stroke="#8a8a84" stroke-width="1"/>
+</svg>
+            </div>
+            <p class="figure-caption">
+              Below 9 bytes a function now gets only the alignment its size can use; 1,045 of <code>fuzzer.o</code>'s 1,052
+              single-function sections match the rule exactly; the other 7 are 1-byte C++ methods held at 2. The census is measured here by <code>sections.py</code>, from the attested 23.1.4 release tarball read as data: <code>libclang_rt.fuzzer.a</code>'s
+              single <code>fuzzer.o</code>, built at -O3 with libFuzzer's own flags in a PGO + ThinLTO release, not
+              <code>sum</code> output <span class="recon">measured here</span>.
+            </p>
+          </figure>

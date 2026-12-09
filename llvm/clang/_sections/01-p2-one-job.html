@@ -1,0 +1,189 @@
+          <h2 id="p2-one-job"><span class="secnum">{{S}}</span>One binary, one job</h2>
+          <p class="lede">
+            Clang's frontend is a streaming translator, and -O2 changes it less than you would expect. Follow
+            <code>clang -O2 -c sum.c</code> for <code>int sum(int *a, int n)</code> on x86-64 Linux, up to the
+            moment the optimiser of <a href="../optimizer/">Part 3</a> takes over, and four things are not what a
+            long-time user assumes. The compiler proper runs inside the driver's process, so a profiler or debugger
+            sees one PID (<a href="../project/#D49">finding&nbsp;D49</a>). A release clang skips the IR verifier and
+            throws away local value names (<a href="../project/#D21">finding&nbsp;D21</a>). <code>clang -O2 -S
+            -emit-llvm</code> prints the IR after the optimisation pipeline, not what the frontend made
+            (<a href="../project/#D64">finding&nbsp;D64</a>). And since 23.1.0, <code>-Os</code> and <code>-Oz</code>
+            run the O2 pipeline (<a href="../project/#D65">finding&nbsp;D65</a>). <a href="../ir/">Part 1</a> took apart
+            the IR as a language; this part shows how clang writes it for <code>sum</code>.
+          </p>
+          <p>
+            The running example is six lines of C, shown here on one:
+          </p>
+<pre><code>int sum(int *a, int n) { int s = 0; for (int i = 0; i &lt; n; i++) s += a[i]; return s; }</code></pre>
+          <p>
+            No LLVM binary ran for this collection: no clang, opt, llc, lld, TableGen or <code>llvm-*</code> tool. (Python, gcc 15.2 and GNU binutils did.) Each listing of <code>sum</code> below is rebuilt, and each says from what:
+            the cc1 line from the driver's push sites, the tokens from a python model of the lexer, the AST and the
+            IR line by line from <em>goldens</em>, the expected outputs (CHECK lines) that upstream builds recorded
+            into tests. Each section names the command that shows the real thing on a built LLVM 23.1.4.
+          </p>
+
+          <h3>Two roles in one executable</h3>
+          <p>
+            <code>clang</code> is one program with two jobs. <code>clang_main</code> looks at <code>argv[1]</code>:
+            if it starts with <code>-cc1</code>, the process is the compiler proper and goes straight to
+            <code>ExecuteCC1Tool</code>; otherwise it is the driver (<code>clang/tools/driver/driver.cpp:270-278</code>)
+            <span class="src">from the code</span>. Typing <code>clang sum.c</code> gets the driver. The program name picks its
+            personality: <code>clang++</code> means g++ mode, <code>clang-cl</code> cl mode
+            (<code>clang/lib/Driver/ToolChain.cpp:571-593</code>).
+          </p>
+          <p>
+            <code>Driver::BuildCompilation</code> is the driver's whole plan in one function: parse the arguments,
+            load config files, pick a <code>ToolChain</code> from the computed triple, build the input list, build
+            actions, then <code>BuildJobs</code> (<code>clang/lib/Driver/Driver.cpp:1444-1467</code>,
+            <code>:1842-1859</code>) <span class="src">from the code</span>. There are seven phases, in order:
+            Preprocess, Precompile, Compile, Backend, Assemble, Link, IfsMerge
+            (<code>clang/include/clang/Driver/Phases.h:17-25</code>). Which ones an input takes is a property of its
+            file type in <code>Types.def</code>: a <code>.c</code> file runs Preprocess, Compile, Backend, Assemble,
+            Link, and <code>-c</code> stops before Link. A driver test pins the resulting graph for one C input
+            <span class="src">from the tests</span> (hand-written CHECK lines,
+            recorded upstream, not run here); <code>clang/test/Driver/phases.c:2-7</code>:
+          </p>
+<pre><code>// RUN: %clang -target i386-unknown-unknown -ccc-print-phases -x c %s … | FileCheck -check-prefix=BASIC %s
+// BASIC: 0: input, "&#123;&#123;.*&#125;&#125;phases.c", c
+// BASIC: 1: preprocessor, {0}, cpp-output
+// BASIC: 2: compiler, {1}, ir
+// BASIC: 3: backend, {2}, assembler
+// BASIC: 4: assembler, {3}, object</code></pre>
+          <p>
+            (The RUN line is cut at the ellipsis; it lists five more inputs.) Five actions, then; the input is
+            only a node, and four do work. One process runs them all.
+          </p>
+
+          <h3>Folding the chain</h3>
+          <p>
+            <code>ToolSelector</code> turns action chains into tools, and it is greedy. It first tries to cover
+            Assemble, Backend and Compile with one tool, then Assemble and Backend, then Backend and Compile, and
+            finally folds the Preprocess action in when the chosen tool has an integrated preprocessor;
+            <code>clang/lib/Driver/Driver.cpp:5983-5995</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    const Tool *T = combineAssembleBackendCompile(ActionChain, Inputs,
+                                                  CollapsedOffloadAction);
+    if (!T)
+      T = combineAssembleBackend(ActionChain, Inputs, CollapsedOffloadAction);
+    if (!T)
+      T = combineBackendCompile(ActionChain, Inputs, CollapsedOffloadAction);
+    if (!T) {
+      Inputs = BaseAction-&gt;getInputs();
+      T = TC.SelectTool(*BaseAction);
+    }
+
+    combineWithPreprocessor(T, Inputs, CollapsedOffloadAction);
+    return T;</code></pre>
+          <p>
+            Folding the assembler in needs the integrated assembler and no <code>-save-temps</code>; folding the
+            preprocessor needs no <code>-no-integrated-cpp</code>, <code>-traditional-cpp</code> or
+            <code>-save-temps</code> (<code>:5758-5771</code>). That is why <code>-save-temps</code> leaves
+            <code>sum.i</code>, <code>sum.bc</code> and <code>sum.s</code> behind: it blocks every fold. For
+            <code>sum.c</code> nothing blocks them, and four steps become one <code>clang -cc1 -emit-obj</code>
+            job whose command line <code>Clang::ConstructJob</code> writes.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-one-job">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Five planned actions, one folded tool, one in-process job, and two ways to change it: a link job forks cc1, -save-temps unfolds it</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1040 450" style="min-width: 700px" role="img" aria-label="Left column: the five-node action graph from the phases.c golden, input, preprocessor, compiler, backend, assembler. Two brackets show ToolSelector folding assembler, backend and compiler into one clang tool, then folding the preprocessor in. Middle: one job, clang -cc1 -emit-obj. Right: the job is a CC1Command with InProcess true, run as D.CC1Main inside a CrashRecoveryContext in the driver's own process. Bottom: clang sum.c adds a link job, so there are two jobs; the compile steps stay folded but cc1 is forked; -save-temps blocks every fold and leaves sum.i, sum.bc and sum.s.">
+                <defs>
+                  <marker id="fig-p2-one-job-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-one-job-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">PLANNED (phases.c GOLDEN)</text>
+                <rect x="20" y="40" width="250" height="36" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="32" y="63" class="svg-sub">0: input sum.c (a node, not a job)</text>
+                <rect x="20" y="96" width="250" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="119" class="svg-sub">1: preprocessor → cpp-output</text>
+                <rect x="20" y="152" width="250" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="175" class="svg-sub">2: compiler → ir</text>
+                <rect x="20" y="208" width="250" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="231" class="svg-sub">3: backend → assembler</text>
+                <rect x="20" y="264" width="250" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="287" class="svg-sub">4: assembler → object</text>
+                <line x1="145" y1="76" x2="145" y2="94" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-one-job-data)"/>
+                <line x1="145" y1="132" x2="145" y2="150" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-one-job-data)"/>
+                <line x1="145" y1="188" x2="145" y2="206" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-one-job-data)"/>
+                <line x1="145" y1="244" x2="145" y2="262" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-one-job-data)"/>
+                <path d="M282,152 L292,152 L292,300 L282,300" fill="none" stroke="#d98226" stroke-width="2"/>
+                <path d="M300,96 L312,96 L312,300 L300,300" fill="none" stroke="#d98226" stroke-width="2"/>
+                <text x="326" y="24" class="svg-lane">FOLDED BY TOOLSELECTOR</text>
+                <text x="326" y="54" class="svg-sub">combineAssembleBackendCompile</text>
+                <text x="326" y="71" class="svg-sub">+ combineWithPreprocessor</text>
+                <text x="326" y="88" class="svg-sub">(Driver.cpp:5983-5995)</text>
+                <line x1="312" y1="196" x2="344" y2="196" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p2-one-job-ctl)"/>
+                <rect x="348" y="160" width="290" height="72" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="362" y="186" class="svg-step">one job: clang -cc1 -emit-obj</text>
+                <text x="362" y="206" class="svg-sub">argv written by</text>
+                <text x="362" y="222" class="svg-sub">Clang::ConstructJob</text>
+                <text x="680" y="24" class="svg-lane">HOW IT RUNS</text>
+                <line x1="638" y1="196" x2="676" y2="196" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p2-one-job-ctl)"/>
+                <rect x="680" y="40" width="340" height="62" rx="5" fill="#dfede5" stroke="#367f59"/>
+                <text x="694" y="64" class="svg-step">jobs.size() == 1</text>
+                <text x="694" y="84" class="svg-sub">InProcess stays true (Driver.cpp:5563)</text>
+                <rect x="680" y="160" width="340" height="72" rx="5" fill="#dfede5" stroke="#367f59"/>
+                <text x="694" y="186" class="svg-step">CC1Command::Execute</text>
+                <text x="694" y="206" class="svg-sub">CRC.RunSafely(D.CC1Main(Argv))</text>
+                <text x="694" y="222" class="svg-sub">no fork, no exec (Job.cpp:440-446)</text>
+                <rect x="680" y="264" width="340" height="44" rx="5" fill="#dfede5" stroke="#367f59"/>
+                <text x="694" y="291" class="svg-step">same PID as the driver</text>
+                <line x1="850" y1="102" x2="850" y2="156" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p2-one-job-ctl)"/>
+                <line x1="850" y1="232" x2="850" y2="260" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-p2-one-job-ctl)"/>
+                <line x1="20" y1="338" x2="1020" y2="338" stroke="#deded9"/>
+                <text x="20" y="364" class="svg-lane">TWO WAYS TO CHANGE IT</text>
+                <rect x="20" y="378" width="490" height="56" rx="5" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="34" y="401" class="svg-step">clang sum.c: compile + link = 2 jobs</text>
+                <text x="34" y="421" class="svg-sub">still folded, but InProcess = false → cc1 forked</text>
+                <rect x="530" y="378" width="490" height="56" rx="5" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="544" y="401" class="svg-step">-save-temps: the chain is not folded</text>
+                <text x="544" y="421" class="svg-sub">sum.i, sum.bc, sum.s are written</text>
+              </svg>
+            </div>
+            <p class="figure-caption">The plan has the shape of the <code>phases.c</code> golden (an i386 run; hand-written CHECK lines, not run here) <span class="src">from the tests</span>; the folds and the in-process run are read in <code>Driver.cpp</code> and <code>Job.cpp</code> <span class="src">from the code</span>. What the driver hands on is one argv, not four processes.</p>
+          </figure>
+
+          <h3>Why the job stays in the driver's process</h3>
+          <p>
+            A job is a <code>CC1Command</code> when the driver has a <code>CC1Main</code> callback
+            (<code>clang/lib/Driver/ToolChains/Clang.cpp:8559-8568</code>), and <code>CC1Command::Execute</code>
+            calls <code>D.CC1Main(Argv)</code> inside a <code>CrashRecoveryContext</code> instead of fork and exec
+            (<code>clang/lib/Driver/Job.cpp:440-446</code>); <code>-###</code> marks such a job with
+            <code> (in-process)</code> <span class="src">from the code</span>. The default comes from the CMake
+            option <code>CLANG_SPAWN_CC1</code>, <code>OFF</code>; the shipped 23.1.4 <code>config.h:83</code> reads
+            <code>#define CLANG_SPAWN_CC1 0</code> <span class="recon">measured here</span>, from the attested 23.1.4
+            release tarball, a configuration header that says nothing about any compiled byte. Then one rule
+            decides; <code>clang/lib/Driver/Driver.cpp:5561-5565</code>:
+          </p>
+<pre><code>  // If we have more than one job, then disable integrated-cc1 for now. Do this
+  // also when we need to report process execution statistics.
+  if (C.getJobs().size() &gt; 1 || CCPrintProcessStats)
+    for (auto &amp;J : C.getJobs())
+      J.InProcess = false;</code></pre>
+          <p>
+            <code>clang -c sum.c</code> is one job, so cc1 runs in the driver's process. <code>clang sum.c</code>
+            adds a link job, and cc1 is forked again. <code>clang/test/Driver/cc1-spawnprocess.c:26-35</code>
+            pins both cases with hand-written CHECK lines, recorded upstream and not run here: "Only one TU, one job, thus integrated-cc1 is enabled",
+            and "Only one TU, but we're linking, two jobs, thus integrated-cc1 is disabled"
+            <span class="src">from the tests</span>. That changes what a profiler, a debugger or a crash report sees
+            (<a href="../project/#D49">finding&nbsp;D49</a>; present in 23.1.5–23.1.7 and on main as of 8&nbsp;December 2026). The FIXME in
+            <code>CC1Command::Execute</code> points at Phabricator review D74447 for the reason, which this research
+            did not read.
+          </p>
+          <p>
+            In-process cc1 arrived on 2020-01-13 (<code>b4a99a061f51</code>, Phabricator review D69825) to cut
+            process start-up cost on Windows and ease debugging, and shipped in LLVM 10. Since LLVM 22 every cc1
+            also runs inside an "IO sandbox" scope that turns direct filesystem access into a fatal error, but only
+            when <code>LLVM_ENABLE_IO_SANDBOX</code> is on, which follows the assertions setting. The shipped
+            <code>llvm-config.h</code> defines it as 0 <span class="recon">measured here</span> (from the attested 23.1.4
+            release tarball, read as data: a configuration header, not compiled code), so in the official binaries both sandbox scopes are no-ops
+            (<a href="../project/#D76">finding&nbsp;D76</a>; present in 23.1.5–23.1.7 and on main as of 8&nbsp;December 2026).
+          </p>
+          <p>
+            On your build: <code>clang -ccc-print-phases -c sum.c</code> prints the planned actions, and
+            <code>clang -### -c sum.c</code> prints the one job, marked <code>(in-process)</code>; add a link
+            step and the mark goes.
+          </p>

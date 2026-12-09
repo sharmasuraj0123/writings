@@ -1,0 +1,211 @@
+          <h2 id="p5-leaving-ssa"><span class="secnum">{{S}}</span>Leaving SSA: PHIs, ties and copies</h2>
+          <p>
+            Register allocation above -O0 starts with a fixed sequence that takes the function out of SSA form.
+            <code>llvm/lib/CodeGen/TargetPassConfig.cpp:1492-1514</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>  // LiveVariables currently requires pure SSA form.
+  //
+  // FIXME: Once TwoAddressInstruction pass no longer uses kill flags,
+  // LiveVariables can be removed completely, and LiveIntervals can be directly
+  // computed. (We still either need to regenerate kill flags after regalloc, or
+  // preferably fix the scavenger to not depend on them).
+  // FIXME: UnreachableMachineBlockElim is a dependant pass of LiveVariables.
+  // When LiveVariables is removed this has to be removed/moved either.
+  // Explicit addition of UnreachableMachineBlockElim allows stopping before or
+  // after it with -stop-before/-stop-after.
+  addPass(&amp;UnreachableMachineBlockElimID);
+  addPass(&amp;LiveVariablesID);
+
+  // Edge splitting is smarter with machine loop info.
+  addPass(&amp;MachineLoopInfoID);
+  addPass(&amp;PHIEliminationID);
+
+  // Eventually, we want to run LiveIntervals before PHI elimination.
+  if (EarlyLiveIntervals)
+    addPass(&amp;LiveIntervalsID);
+
+  addPass(&amp;TwoAddressInstructionPassID);
+  addPass(&amp;RegisterCoalescerID);</code></pre>
+          <p>
+            The FIXME states the reason <code>LiveVariables</code> is still there. It computes kill flags with SSA
+            dominance, and the two-address pass reads them; nothing else needs it (gotcha <a href="../project/#D226">D226</a>;
+            fixed on main). That holds at the pin and in 23.1.5–23.1.7. On main (8 Dec 2026), <code>LiveIntervals</code> moved ahead of two-address
+            and then of PHI elimination, and <code>LiveVariables</code> left the -O1+ pipeline (<code>6286f77214be</code>,
+            <code>8e5a934bdd7d</code>, <code>659035ac256d</code>, 2026-09-29 to 10-21). It was deleted from the tree on
+            2026-10-30 (<code>93f05d753ad3</code>). None of these commits is in 23.1.5, 23.1.6 or 23.1.7.
+          </p>
+          <p>
+            One pass before this stage already changes <code>sum</code>. MachineSink splits two critical edges, from
+            <code>for.body.preheader</code> into the scalar preheader <code>for.body.preheader7</code> and from <code>entry</code> into <code>for.cond.cleanup</code>, because
+            their zero constants feed only PHIs. It sinks the zeros into the new blocks, which become the two
+            <code>xorl</code>s at <code>0x0b</code> and <code>0x0d</code> and the <code>xorl</code> at <code>0x7c</code> of the listing in
+            <a href="#p5-encoding">§06</a> <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>PHIs become copies</h3>
+          <p>
+            <code>PHIElimination</code> gives each PHI a fresh virtual register. It puts one COPY into that register at the
+            end of each predecessor, before the terminators, and one COPY out of it at the head of the PHI's block. A PHI
+            whose inputs are all undefined becomes an <code>IMPLICIT_DEF</code>
+            (<code>PHIElimination.cpp:386-422</code>, <code>:612-636</code>). It splits a critical edge when the source
+            stays live past it, but skips loop back edges unless
+            <code>-phi-elim-split-all-critical-edges</code> is given, so no out-of-line block lands inside a loop
+            (<code>:242-276</code>) <span class="src">from the code</span>. The golden
+            <code>llvm/test/CodeGen/X86/phielim-undef.mir</code> shows all three outcomes: a COPY in the defining
+            predecessor, a COPY at the head of the block and an <code>IMPLICIT_DEF</code> on the undefined edge
+            (<code>:29-52</code>, <code>update_mir_test_checks.py</code>, recorded upstream) <span class="src">from the tests</span>. All eight
+            of <code>sum</code>'s PHIs, from the vector and scalar loops the vectoriser of
+            <a href="../optimizer/#p3-vectorizer">Part 3</a> built, go this way, and the pass sets <code>NoPHIs</code>
+            <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Ties become copies</h3>
+          <p>
+            x86 arithmetic is two-address: <code>PADDDrr</code> writes its result over its first source. The two-address
+            pass satisfies the tie by putting <code>RegA = COPY RegB</code> in front and renaming the tied use to
+            <code>RegA</code> (<code>TwoAddressInstructionPass.cpp:1644-1650</code>, <code>:1705</code>). Above -O0 it first tries
+            to make the copy unnecessary, by commuting or by converting to a three-address form
+            (<code>:1355-1380</code>) <span class="src">from the code</span>. The golden <code>twoaddr-mul2.mir:18</code> (<code>update_mir_test_checks.py</code>,
+            recorded upstream) turns <code>ADD32rr %0, %0</code> into <code>LEA64_32r</code> with no tied copy left
+            <span class="src">from the tests</span>. The file's header says "the duplicate operand of the two address
+            instruction is removed" (<code>:24-25</code>). The code keeps that operand and renames it, as
+            the golden <code>distancemap.mir:58</code> (same script, recorded upstream) records: <code>IMUL32rr [[IMUL32rr]], …</code>
+            <span class="src">from the tests</span> (comment drift <a href="../project/#D211">D211</a>; present).
+          </p>
+
+          <figure class="figure wide" id="fig-p5-leaving-ssa">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title"><code>sum</code>'s vector loop leaving SSA: PHIs and ties become copies, and the coalescer joins them all</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1100 534" role="img" aria-label="Three panels of sum's vector loop in MIR. Panel 1, after finalize-isel: three PHIs for the index and the two accumulators, two MOVUPSrm loads, two PADDDrr adds, the index add, compare and branch. Panel 2, after PHI elimination and two-address: a COPY into a fresh register at the end of each predecessor, a COPY out of it at the head of the block, and in front of each tied add a COPY that satisfies the tie. Panel 3, after the coalescer: every COPY joined away, the loop back to two loads, two adds, the index add, compare and branch. Below, a slot-index ruler in steps of 16 with four sub-slots, and the two accumulator intervals as bars that run across the back edge.">
+              <defs><marker id="fig-p5-leaving-ssa-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+              <text x="20" y="28" class="svg-step">1 · after finalize-isel (SSA)</text>
+              <rect x="20" y="42" width="330" height="229" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+              <text x="30" y="64" class="svg-lane">bb.4.vector.body:</text>
+              <text x="38" y="83" class="svg-sub" style="fill:#d98226">%10 = PHI %9, %bb.3, %11, %bb.4</text>
+              <text x="38" y="102" class="svg-sub" style="fill:#d98226">%12 = PHI %13, %bb.3, %14, %bb.4</text>
+              <text x="38" y="121" class="svg-sub" style="fill:#d98226">%15 = PHI %16, %bb.3, %17, %bb.4</text>
+              <text x="38" y="140" class="svg-sub">%18 = MOVUPSrm %1, 4, %10, 0</text>
+              <text x="38" y="159" class="svg-sub">%19 = MOVUPSrm %1, 4, %10, 16</text>
+              <text x="38" y="178" class="svg-sub">%14 = PADDDrr %18, %12</text>
+              <text x="38" y="197" class="svg-sub">%17 = PADDDrr %19, %15</text>
+              <text x="38" y="216" class="svg-sub">%11 = ADD64ri32 %10, 8</text>
+              <text x="38" y="235" class="svg-sub">CMP64rr %3, %11</text>
+              <text x="38" y="254" class="svg-sub">JCC_1 %bb.4, ne</text>
+              <text x="385" y="28" class="svg-step">2 · after PHI elimination and two-address</text>
+              <rect x="385" y="42" width="330" height="324" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+              <text x="395" y="64" class="svg-lane">end of bb.3 and of the latch:</text>
+              <text x="403" y="83" class="svg-sub" style="fill:#765b98">%30 = COPY %9 / %11</text>
+              <text x="403" y="102" class="svg-sub" style="fill:#765b98">%31 = COPY %13 / %14</text>
+              <text x="403" y="121" class="svg-sub" style="fill:#765b98">%32 = COPY %16 / %17</text>
+              <text x="395" y="140" class="svg-lane">bb.4.vector.body:</text>
+              <text x="403" y="159" class="svg-sub" style="fill:#765b98">%10 = COPY %30</text>
+              <text x="403" y="178" class="svg-sub" style="fill:#765b98">%12 = COPY %31</text>
+              <text x="403" y="197" class="svg-sub" style="fill:#765b98">%15 = COPY %32</text>
+              <text x="403" y="216" class="svg-sub">%18, %19 = MOVUPSrm ... (as before)</text>
+              <text x="403" y="235" class="svg-sub" style="fill:#765b98">%14 = COPY %12</text>
+              <text x="403" y="254" class="svg-sub">%14 = PADDDrr %14, %18</text>
+              <text x="403" y="273" class="svg-sub" style="fill:#765b98">%17 = COPY %15</text>
+              <text x="403" y="292" class="svg-sub">%17 = PADDDrr %17, %19</text>
+              <text x="403" y="311" class="svg-sub" style="fill:#765b98">%11 = COPY %10</text>
+              <text x="403" y="330" class="svg-sub">%11 = ADD64ri32 %11, 8</text>
+              <text x="403" y="349" class="svg-sub">CMP64rr %3, %11 · JCC_1</text>
+              <text x="750" y="28" class="svg-step">3 · after the coalescer</text>
+              <rect x="750" y="42" width="330" height="210" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+              <text x="760" y="64" class="svg-lane">bb.4.vector.body:</text>
+              <text x="768" y="83" class="svg-sub">%18 = MOVUPSrm %1, 4, %10, 0</text>
+              <text x="768" y="102" class="svg-sub">%19 = MOVUPSrm %1, 4, %10, 16</text>
+              <text x="768" y="121" class="svg-sub">%12 = PADDDrr %12, %18</text>
+              <text x="768" y="140" class="svg-sub">%15 = PADDDrr %15, %19</text>
+              <text x="768" y="159" class="svg-sub">%10 = ADD64ri32 %10, 8</text>
+              <text x="768" y="178" class="svg-sub">CMP64rr %3, %10 · JCC_1</text>
+              <text x="768" y="197" class="svg-note">all twelve COPYs joined away:</text>
+              <text x="768" y="216" class="svg-note">one vreg per accumulator and</text>
+              <text x="768" y="235" class="svg-note">one per index, across the back edge</text>
+              <line x1="352" y1="150" x2="381" y2="150" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-leaving-ssa-ink)"/>
+              <line x1="717" y1="150" x2="746" y2="150" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p5-leaving-ssa-ink)"/>
+              <g transform="translate(0,14)">
+              <text x="20" y="374" class="svg-lane">slot indexes and two live intervals, panel 3 (InstrDist = 16)</text>
+              <line x1="60" y1="410" x2="840" y2="410" stroke="#252525" stroke-width="1"/>
+              <line x1="120" y1="404" x2="120" y2="416" stroke="#252525"/>
+              <text x="120" y="400" text-anchor="middle" class="svg-sub">16</text>
+              <text x="120" y="432" text-anchor="middle" class="svg-sub">%18 load</text>
+              <line x1="150.0" y1="407" x2="150.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="180.0" y1="407" x2="180.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="210.0" y1="407" x2="210.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="240" y1="404" x2="240" y2="416" stroke="#252525"/>
+              <text x="240" y="400" text-anchor="middle" class="svg-sub">32</text>
+              <text x="240" y="432" text-anchor="middle" class="svg-sub">%19 load</text>
+              <line x1="270.0" y1="407" x2="270.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="300.0" y1="407" x2="300.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="330.0" y1="407" x2="330.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="360" y1="404" x2="360" y2="416" stroke="#252525"/>
+              <text x="360" y="400" text-anchor="middle" class="svg-sub">48</text>
+              <text x="360" y="432" text-anchor="middle" class="svg-sub">%12 add</text>
+              <line x1="390.0" y1="407" x2="390.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="420.0" y1="407" x2="420.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="450.0" y1="407" x2="450.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="480" y1="404" x2="480" y2="416" stroke="#252525"/>
+              <text x="480" y="400" text-anchor="middle" class="svg-sub">64</text>
+              <text x="480" y="432" text-anchor="middle" class="svg-sub">%15 add</text>
+              <line x1="510.0" y1="407" x2="510.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="540.0" y1="407" x2="540.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="570.0" y1="407" x2="570.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="600" y1="404" x2="600" y2="416" stroke="#252525"/>
+              <text x="600" y="400" text-anchor="middle" class="svg-sub">80</text>
+              <text x="600" y="432" text-anchor="middle" class="svg-sub">%10 add</text>
+              <line x1="630.0" y1="407" x2="630.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="660.0" y1="407" x2="660.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="690.0" y1="407" x2="690.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="720" y1="404" x2="720" y2="416" stroke="#252525"/>
+              <text x="720" y="400" text-anchor="middle" class="svg-sub">96</text>
+              <text x="720" y="432" text-anchor="middle" class="svg-sub">cmp/jcc</text>
+              <line x1="750.0" y1="407" x2="750.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="780.0" y1="407" x2="780.0" y2="413" stroke="#b8b8b1"/>
+              <line x1="810.0" y1="407" x2="810.0" y2="413" stroke="#b8b8b1"/>
+              <text x="60" y="400" class="svg-sub">block</text>
+              <text x="852" y="414" class="svg-note">back edge</text>
+              <rect x="60" y="446" width="780" height="16" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+              <text x="68" y="458" class="svg-sub" style="font-size:10.5px">%12: two values · PHI-def at block start, the add's def at 48</text>
+              <rect x="60" y="472" width="780" height="16" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+              <text x="68" y="484" class="svg-sub" style="font-size:10.5px">%15: two values · PHI-def at block start, the add's def at 64</text>
+              <text x="852" y="458" class="svg-note">Sub-slots per index:</text>
+              <text x="852" y="476" class="svg-note">Block, EarlyClobber,</text>
+              <text x="852" y="494" class="svg-note">Register, Dead.</text>
+              </g>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Panel 1 is Part 4's reconstructed MIR; panels 2 and 3 apply the code's rules to it. The shapes follow the goldens
+              <code>phielim-undef.mir</code>, <code>twoaddr-mul2.mir</code> and <code>distancemap.mir</code>. Registers
+              <code>%30</code>–<code>%32</code> are invented, and the commuted operand order in panel 2 is chosen to match the
+              final <code>paddd %xmm2, %xmm0</code> <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h3>Liveness, then the coalescer</h3>
+          <p>
+            Every non-debug instruction gets a <code>SlotIndex</code> with four sub-slots (block, early-clobber,
+            register, dead), numbered in steps of 16. Debug instructions get none, so they cannot change allocation
+            (<code>SlotIndexes.h:69-116</code>, <code>SlotIndexes.cpp:97-111</code>). A live interval is a sorted list of <code>[start,end)</code> segments
+            tagged with value numbers, plus a spill weight. Physical registers are tracked per register unit, so
+            <code>al</code>, <code>eax</code> and <code>rax</code> interfere correctly (<code>LiveInterval.h:54-62</code>, <code>:705-733</code>,
+            <code>LiveIntervals.h:97-99</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The coalescer then removes copies. It visits blocks deepest loop first, so copies in hot loops are joined
+            while intervals are short (<code>RegisterCoalescer.cpp:4031-4050</code>). Its interference test compares
+            values, not ranges: <code>JoinVals</code> resolves each overlap of value numbers as keep, erase, merge,
+            replace, unresolved or impossible (<code>:2526-2551</code>) <span class="src">from the code</span>. Two of its
+            knobs mislead. <code>-join-globalcopies</code> is described as "Coalesce copies that span blocks", but
+            cross-block copies are coalesced whatever its value; it only decides whether single-block copies wait in a
+            per-depth list (misleading option text <a href="../project/#D216">D216</a>; present). Its default
+            comes from <code>enableMachineScheduler()</code>, so turning off a target's scheduler also changes the
+            coalescer's copy order (gotcha <a href="../project/#D223">D223</a>; present in 23.1.5–23.1.7, main not
+            re-checked).
+            For <code>sum</code> every PHI copy and tie copy joins. Each accumulator keeps one register across the back
+            edge, and neither loop keeps a move, as in the final <code>paddd %xmm2, %xmm0</code> and
+            <code>paddd %xmm3, %xmm1</code> <span class="recon">reconstruction</span>.
+          </p>

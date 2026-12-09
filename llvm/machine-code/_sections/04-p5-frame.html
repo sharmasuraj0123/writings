@@ -1,0 +1,337 @@
+          <h2 id="p5-frame"><span class="secnum">{{S}}</span>The frame that is not there, and the unwind entry that is</h2>
+          <p>
+            <code>PrologEpilogInserter</code> turns abstract frame indices into offsets. It must run after register
+            allocation, and after it no frame-index operand may be created (<code>PrologEpilogInserter.cpp:9-15</code>).
+            Its run order is fixed: compute call-frame sizes, choose save and restore blocks, spill callee-saved
+            registers, lay out the frame objects, insert the prologue and epilogue, replace frame indices, then scavenge
+            registers (<code>:214-308</code>) <span class="src">from the code</span>. The layout puts callee-saved slots
+            first and, with a stack protector, the guard before large arrays, small arrays and address-taken objects, so
+            an overflow hits the guard first (<code>:886-925</code>, <code>:978-985</code>, <code>:1047-1052</code>).
+          </p>
+          <p>
+            The save and restore blocks come from shrink-wrapping when it found points; otherwise the entry block saves
+            and every return block restores (<code>:417-448</code>). The comment above the call still says "place all
+            spills in the entry block, all restores in return blocks" (<code>:232-234</code>;
+            comment drift <a href="../project/#D215">D215</a>; present). Shrink-wrapping looks for a save
+            point that dominates every frame-related instruction and a restore point that post-dominates them, both
+            colder than the entry by block frequency (<code>ShrinkWrap.cpp:9-45</code>). x86 enables it unless compact
+            unwind, HiPE or split stacks forbid it (<code>X86FrameLowering.cpp:4121-4134</code>). The golden
+            <code>x86-shrink-wrapping.ll</code> (<code>update_llc_test_checks.py</code>, a Darwin triple) shows the effect:
+            with it, <code>pushq %rbx</code> moves into <code>%for.preheader</code> and the <code>%if.else</code> path
+            returns with no frame; without it, the push sits in <code>%bb.0</code> <span class="src">from the tests</span>.
+          </p>
+
+          <h3><code>sum</code> at -O2: nothing to emit</h3>
+          <p>
+            For <code>sum</code> at -O2 this pass emits nothing. <code>hasFP</code> is false: the function carries no
+            <code>frame-pointer</code> attribute at -O2, and none of the other triggers applies (realignment,
+            variable-sized objects, <code>llvm.frameaddress</code>, stack-adjusting calls, funclets, stackmaps)
+            (<code>X86FrameLowering.cpp:124-134</code>). There are no stack objects and no callee-saved registers, so the
+            frame size is 0. No <code>push</code>, no <code>sub %rsp</code> and no CFA directive is built, and the red zone
+            is not used either (<code>:1973-1976</code>, <code>:2151-2152</code>, <code>:1790</code>)
+            <span class="src">from the code</span>. The verdict for <code>sum</code> is a reading of those lines <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            The function still gets an unwind entry. The GCC-family driver asks for asynchronous unwind tables on x86-64
+            (<code>-funwind-tables=2</code>, <code>clang/lib/Driver/ToolChains/Gnu.cpp:3083-3102</code>), so clang marks
+            <code>sum</code> <code>uwtable</code> (<a href="../clang/#p2-cc1-line">Part 2</a>);
+            <code>-fno-asynchronous-unwind-tables</code> turns that off. And
+            <code>Function::needsUnwindTableEntry</code> is true for <code>uwtable</code> even on a <code>nounwind</code>
+            function (<code>llvm/include/llvm/IR/Function.h:663-665</code>). That selects the <code>.eh_frame</code> CFI
+            section, and <code>DwarfCFIException</code> brackets the body with <code>.cfi_startproc</code> and
+            <code>.cfi_endproc</code> (<code>AsmPrinter.cpp:1395-1397</code>; <code>DwarfCFIException.cpp:120</code>,
+            <code>:145</code>) <span class="src">from the code</span>. With no frame setup there is nothing in between.
+            The CIE is x86-64's standard one: augmentation <code>zR</code>, code alignment 1, data alignment −8, return
+            address in column 16, and the initial rule "CFA is <code>rsp</code>+8, <code>rip</code> at CFA−8", which stays
+            true through a frameless function (<code>MCDwarf.cpp:1911-1916</code>; <code>X86MCTargetDesc.cpp:543-555</code>).
+            The CIE pads to 24 bytes. The FDE is 17 bytes of length, CIE pointer, start, range and a zero augmentation
+            length, padded to 24 because the last FDE in a section pads to the pointer size
+            (<code>MCDwarf.cpp:2072-2076</code>). Figure {{fig-p5-frames}} shows the 48 bytes. GNU as 2.46, given the same
+            listing with the two directives, emits the same 48 bytes, and the release's <code>crtbegin.o</code> has the
+            same CIE byte for byte <span class="recon">measured here</span>
+            (<code>lab/results/gap-sum-codegen/ehframe.py</code>, from the attested 23.1.4 release tarball; crtbegin.c's
+            code from a PGO + ThinLTO release, not <code>sum</code>). On a built toolchain,
+            <code>llvm-dwarfdump --eh-frame sum.o</code> prints the real entry.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-frames">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">-O2 against -O0: no frame and a 48-byte unwind entry, then the classic frame in the red zone</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1100 640" role="img" aria-label="Left, -O2: sum's first and last instructions with nothing between the label and testl, the only CFI being .cfi_startproc and .cfi_endproc, and below it the synthesised 48-byte .eh_frame as two rows of bytes: a 24-byte CIE with augmentation zR, code alignment 1, data alignment minus 8, return-address column 16, def_cfa rsp plus 8 and rip at cfa minus 8, then a 24-byte FDE with length 20, a pointer 0x1c back to the CIE, pc_begin under one R_X86_64_PC32 relocation to .text (each field lettered, with a key below), range 0x7f and seven DW_CFA_nop. Right, -O0: push rbp and mov rsp to rbp with their three CFI rows, and the stack below: return address at CFA minus 8, saved rbp at CFA minus 16, then four locals at rbp minus 8, 12, 16 and 20, all below rsp inside the 128-byte red zone, with no sub. Bottom: the real CIE of crtbegin.o from the release, byte-identical, and one of its FDEs with the frame-pointer program; and an inset on shrink-wrapping moving a push off the entry block.">
+<defs><marker id="fig-p5-frames-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker></defs>
+<text x="20" y="26" class="svg-lane">-O2: no prologue, no epilogue</text>
+<text x="30" y="50" class="svg-step" style="white-space:pre">sum:</text>
+<text x="30" y="69" class="svg-sub" style="white-space:pre">  .cfi_startproc</text>
+<text x="30" y="88" class="svg-sub" style="white-space:pre">  testl %esi, %esi    # first instruction</text>
+<text x="30" y="107" class="svg-note" style="white-space:pre">  ...  33 more, no push, no sub</text>
+<text x="30" y="126" class="svg-sub" style="white-space:pre">  retq</text>
+<text x="30" y="145" class="svg-sub" style="white-space:pre">  .cfi_endproc</text>
+<rect x="20" y="36" width="500" height="126" rx="5" fill="none" stroke="#b8b8b1"/>
+<text x="20" y="196" class="svg-lane">sum's .eh_frame, 48 bytes</text>
+<text x="20" y="214" class="svg-sub">CIE, 24 bytes (22 + 2 padding)</text>
+<rect x="20" y="222" width="80" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<rect x="100" y="222" width="80" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<rect x="180" y="222" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<rect x="200" y="222" width="60" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<rect x="260" y="222" width="20" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<rect x="280" y="222" width="20" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<rect x="300" y="222" width="20" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<rect x="320" y="222" width="40" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<rect x="360" y="222" width="60" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<rect x="420" y="222" width="40" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<rect x="460" y="222" width="40" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="30.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">14</text>
+<text x="50.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="70.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="90.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="110.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="130.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="150.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="170.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="190.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">01</text>
+<text x="210.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">7a</text>
+<text x="230.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">52</text>
+<text x="250.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="270.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">01</text>
+<text x="290.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">78</text>
+<text x="310.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">10</text>
+<text x="330.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">01</text>
+<text x="350.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">1b</text>
+<text x="370.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">0c</text>
+<text x="390.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">07</text>
+<text x="410.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">08</text>
+<text x="430.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">90</text>
+<text x="450.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">01</text>
+<text x="470.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="490.0" y="238" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="60.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">a</text>
+<text x="20" y="282" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">a</tspan> length 20</text>
+<text x="140.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">b</text>
+<text x="188" y="282" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">b</tspan> CIE id 0</text>
+<text x="190.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">c</text>
+<text x="356" y="282" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">c</tspan> version 1</text>
+<text x="230.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">d</text>
+<text x="20" y="298" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">d</tspan> augmentation &quot;zR&quot;</text>
+<text x="270.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">e</text>
+<text x="188" y="298" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">e</tspan> code align 1</text>
+<text x="290.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">f</text>
+<text x="356" y="298" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">f</tspan> data align -8</text>
+<text x="310.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">g</text>
+<text x="20" y="314" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">g</tspan> return addr: col 16</text>
+<text x="340.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">h</text>
+<text x="188" y="314" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">h</tspan> aug data: 1b</text>
+<text x="390.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">i</text>
+<text x="356" y="314" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">i</tspan> def_cfa rsp+8</text>
+<text x="440.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">j</text>
+<text x="20" y="330" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">j</tspan> rip at cfa-8</text>
+<text x="480.0" y="262" text-anchor="middle" class="svg-num" style="font-size:10.5px">k</text>
+<text x="188" y="330" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">k</tspan> 2 x DW_CFA_nop</text>
+<text x="20" y="348" class="svg-sub">FDE, 24 bytes (17 + 7 padding to 8)</text>
+<rect x="20" y="356" width="80" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<rect x="100" y="356" width="80" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<rect x="180" y="356" width="80" height="24" fill="#f7e3c8" stroke="#b8b8b1"/>
+<rect x="260" y="356" width="80" height="24" fill="#f7e3c8" stroke="#b8b8b1"/>
+<rect x="340" y="356" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<rect x="360" y="356" width="140" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="30.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">14</text>
+<text x="50.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="70.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="90.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="110.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">1c</text>
+<text x="130.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="150.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="170.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="190.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="210.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="230.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="250.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="270.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">7f</text>
+<text x="290.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="310.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="330.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="350.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="370.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="390.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="410.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="430.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="450.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="470.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="490.0" y="372" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="60.0" y="396" text-anchor="middle" class="svg-num" style="font-size:10.5px">a</text>
+<text x="20" y="416" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">a</tspan> length 20</text>
+<text x="140.0" y="396" text-anchor="middle" class="svg-num" style="font-size:10.5px">b</text>
+<text x="188" y="416" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">b</tspan> CIE 0x1c back</text>
+<text x="220.0" y="396" text-anchor="middle" class="svg-num" style="font-size:10.5px">c</text>
+<text x="356" y="416" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">c</tspan> pc_begin: PC32 reloc</text>
+<text x="300.0" y="396" text-anchor="middle" class="svg-num" style="font-size:10.5px">d</text>
+<text x="20" y="432" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">d</tspan> range 0x7f</text>
+<text x="350.0" y="396" text-anchor="middle" class="svg-num" style="font-size:10.5px">e</text>
+<text x="188" y="432" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">e</tspan> aug length 0</text>
+<text x="430.0" y="396" text-anchor="middle" class="svg-num" style="font-size:10.5px">f</text>
+<text x="356" y="432" class="svg-sub" style="font-size:10.5px"><tspan class="svg-num">f</tspan> 7 x DW_CFA_nop</text>
+<text x="580" y="26" class="svg-lane">-O0: the classic frame, in the red zone</text>
+<text x="590" y="50" class="svg-sub" style="white-space:pre">pushq %rbp</text>
+<text x="590" y="69" class="svg-sub" style="white-space:pre">  .cfi_def_cfa_offset 16</text>
+<text x="590" y="88" class="svg-sub" style="white-space:pre">  .cfi_offset %rbp, -16</text>
+<text x="590" y="107" class="svg-sub" style="white-space:pre">movq %rsp, %rbp</text>
+<text x="590" y="126" class="svg-sub" style="white-space:pre">  .cfi_def_cfa_register %rbp</text>
+<text x="590" y="145" class="svg-sub" style="white-space:pre">movq %rdi, -8(%rbp)   # no subq first</text>
+<rect x="580" y="36" width="500" height="126" rx="5" fill="none" stroke="#b8b8b1"/>
+<rect x="720" y="186" width="170" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="728" y="202" class="svg-sub">return address</text>
+<text x="900" y="202" class="svg-sub">CFA-8</text>
+<rect x="720" y="210" width="170" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="728" y="226" class="svg-sub">saved %rbp</text>
+<text x="900" y="226" class="svg-sub">CFA-16 = %rbp = %rsp</text>
+<rect x="720" y="234" width="170" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<text x="728" y="250" class="svg-sub">a.addr</text>
+<text x="900" y="250" class="svg-sub">-8(%rbp)</text>
+<rect x="720" y="258" width="170" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<text x="728" y="274" class="svg-sub">n.addr</text>
+<text x="900" y="274" class="svg-sub">-12(%rbp)</text>
+<rect x="720" y="282" width="170" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<text x="728" y="298" class="svg-sub">s</text>
+<text x="900" y="298" class="svg-sub">-16(%rbp)</text>
+<rect x="720" y="306" width="170" height="24" fill="#e0ebf2" stroke="#b8b8b1"/>
+<text x="728" y="322" class="svg-sub">i</text>
+<text x="900" y="322" class="svg-sub">-20(%rbp)</text>
+<rect x="720" y="330" width="170" height="60" fill="#ece6f3" stroke="#765b98" stroke-dasharray="4 3"/>
+<text x="728" y="352" class="svg-sub">rest of the</text>
+<text x="728" y="372" class="svg-sub">128-byte red zone</text>
+<line x1="700" y1="234" x2="720" y2="234" stroke="#252525" stroke-width="2"/>
+<text x="580" y="238" class="svg-sub">%rsp</text>
+<text x="580" y="310" class="svg-note">below %rsp:</text>
+<text x="580" y="328" class="svg-note">20 bytes</text>
+<line x1="20" y1="466" x2="1080" y2="466" stroke="#deded9"/>
+<text x="20" y="488" class="svg-lane">release clang_rt.crtbegin.o, read as data</text>
+<text x="20" y="508" class="svg-sub">CIE: the same 24 bytes, byte for byte. First FDE (32 bytes, range 0x38):</text>
+<rect x="20" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="30.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">1c</text>
+<rect x="40" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="50.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="60" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="70.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="80" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="90.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="100" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="110.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">1c</text>
+<rect x="120" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="130.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="140" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="150.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="160" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="170.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="180" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="190.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="200" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="210.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="220" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="230.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="240" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="250.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="260" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="270.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">38</text>
+<rect x="280" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="290.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="300" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="310.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="320" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="330.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="340" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="350.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="360" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="370.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">41</text>
+<rect x="380" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="390.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">0e</text>
+<rect x="400" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="410.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">10</text>
+<rect x="420" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="430.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">86</text>
+<rect x="440" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="450.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">02</text>
+<rect x="460" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="470.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">43</text>
+<rect x="480" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="490.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">0d</text>
+<rect x="500" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="510.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">06</text>
+<rect x="520" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="530.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">73</text>
+<rect x="540" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="550.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">0c</text>
+<rect x="560" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="570.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">07</text>
+<rect x="580" y="520" width="20" height="24" fill="#dfede5" stroke="#b8b8b1"/>
+<text x="590.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">08</text>
+<rect x="600" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="610.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="620" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="630.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<rect x="640" y="520" width="20" height="24" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="650.0" y="536" text-anchor="middle" class="svg-sub" style="font-size:10.5px">00</text>
+<text x="20" y="564" class="svg-sub" style="font-size:10.5px;white-space:pre">41        advance 1</text>
+<text x="20" y="580" class="svg-sub" style="font-size:10.5px;white-space:pre">0e 10     cfa = rsp+16</text>
+<text x="20" y="596" class="svg-sub" style="font-size:10.5px;white-space:pre">86 02     rbp at cfa-16</text>
+<text x="20" y="612" class="svg-sub" style="font-size:10.5px;white-space:pre">43        advance 3</text>
+<text x="280" y="564" class="svg-sub" style="font-size:10.5px;white-space:pre">0d 06     cfa = rbp</text>
+<text x="280" y="580" class="svg-sub" style="font-size:10.5px;white-space:pre">73        advance 51</text>
+<text x="280" y="596" class="svg-sub" style="font-size:10.5px;white-space:pre">0c 07 08  cfa = rsp+8</text>
+<rect x="700" y="480" width="380" height="110" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+<text x="712" y="500" class="svg-lane">inset: shrink-wrapping</text>
+<text x="712" y="522" class="svg-sub" style="font-size:10.5px">x86-shrink-wrapping.ll, freqSaveAndRestoreOutsideLoop:</text>
+<text x="712" y="540" class="svg-sub" style="font-size:10.5px">ENABLE: pushq %rbx in %for.preheader,</text>
+<text x="712" y="558" class="svg-sub" style="font-size:10.5px">popq in %for.end; %if.else has no frame.</text>
+<text x="712" y="576" class="svg-sub" style="font-size:10.5px">DISABLE: the push sits in %bb.0.</text>
+</svg>
+            </div>
+            <p class="figure-caption">
+              <code>sum</code>'s 48 bytes are built from MCDwarf's rules and agree with GNU as 2.46; the -O0 frame follows
+              <code>crash-O0.ll:78-82</code> and <code>pr39733.ll:29-30</code> (<code>update_llc_test_checks.py</code>), neither
+              of which keeps locals in the red zone (crash-O0's function has none; pr39733's realigns and subtracts). Both are reconstructions, not compiler output <span class="recon">reconstruction</span>.
+              The crtbegin.o row is measured here, from the attested 23.1.4 release tarball: crtbegin.c built with the runtimes'
+              own flags in a PGO + ThinLTO release, a frame-pointer function, not <code>sum</code>
+              <span class="recon">measured here</span>. The inset is <code>x86-shrink-wrapping.ll:69-131</code>
+              <span class="src">from the tests</span>.
+            </p>
+          </figure>
+
+          <h3>-O0: the classic frame, in the red zone</h3>
+          <p>
+            At -O0 clang adds <code>"frame-pointer"="all"</code> (<a href="../clang/#p2-o-levels">Part 2</a>), so <code>hasFP</code> is true and the prologue is
+            <code>push %rbp</code> then <code>mov %rsp, %rbp</code>, each with its CFI row. <code>sum</code>'s four locals,
+            20 bytes, need no <code>sub</code>: they sit below <code>%rsp</code> in the 128-byte red zone.
+            <code>llvm/lib/Target/X86/X86FrameLowering.cpp:1775-1793</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>  // If this is x86-64 and the Red Zone is not disabled, if we are a leaf
+  // function, and use up to 128 bytes of stack space, don't have a frame
+  // pointer, calls, or dynamic alloca then we do not need to adjust the
+  // stack pointer (we fit in the Red Zone). We also check that we don't
+  // push and pop from the stack.
+  if (has128ByteRedZone(MF) &amp;&amp; !TRI-&gt;hasStackRealignment(MF) &amp;&amp;
+      !MFI.hasVarSizedObjects() &amp;&amp;             // No dynamic alloca.
+      !MFI.adjustsStack() &amp;&amp;                   // No calls.
+      !EmitStackProbeCall &amp;&amp;                   // No stack probes.
+      !MFI.hasCopyImplyingStackAdjustment() &amp;&amp; // Don't push and pop.
+      !MF.shouldSplitStack()) {                // Regular stack
+    uint64_t MinSize =
+        X86FI-&gt;getCalleeSavedFrameSize() - X86FI-&gt;getTCReturnAddrDelta();
+    if (HasFP)
+      MinSize += SlotSize;
+    X86FI-&gt;setUsesRedZone(MinSize &gt; 0 || StackSize &gt; 0);
+    StackSize = std::max(MinSize, StackSize &gt; 128 ? StackSize - 128 : 0);
+    MFI.setStackSize(StackSize);
+  }</code></pre>
+          <p>
+            The comment speaks of functions that "don't have a frame pointer". The condition never tests that; it adds
+            the pushed <code>rbp</code> slot to <code>MinSize</code> instead. So an -O0 leaf like <code>sum</code> keeps its
+            locals below <code>%rsp</code> with a frame pointer, and the comment states a narrower rule than the code
+            (comment drift <a href="../project/#D220">D220</a>; present).
+            The release's <code>crtbegin.o</code> shows that frame in real 23.1.4 bytes: both its functions start
+            <code>55 48 89 e5</code> and end <code>5d c3</code>, and their FDEs carry exactly that CFI
+            <span class="recon">measured here</span> (from the attested 23.1.4 release tarball: crtbegin.c built with the
+            runtimes' own flags in a PGO + ThinLTO release, not <code>sum</code>). No golden pins an x86-64 -O0 counted loop, so <code>sum</code>'s
+            -O0 offsets stay a reconstruction; <code>clang -O0 -S sum.c -o -</code> settles them.
+          </p>

@@ -1,0 +1,123 @@
+          <h2 id="p1-side-tables"><span class="secnum">{{S}}</span>Metadata, attributes, intrinsics, layout</h2>
+          <p class="lede">
+            Everything in <code>sum</code>'s module that is not an instruction lives in a side table with its own
+            uniquing: the 14 TBAA tags and the loop ID, the attribute groups, the lifetime intrinsics, the layout string.
+            LLVM 23.1 moved metadata attachments into one vector owned by the context, made <code>DebugLoc</code> a plain
+            pointer, and added a byte type that clang never emits.
+          </p>
+          <h3>Metadata is not a Value</h3>
+          <p>
+            Metadata has been outside the <code>Value</code> hierarchy since <code>5bf8fef58013</code> (2014-12-09, "IR:
+            Split Metadata from Value"), first shipped in LLVM 3.6. A <code>Metadata</code> is an 8-byte header with no
+            type and no use-list (<code>llvm/include/llvm/IR/Metadata.h:72-90</code>) <span class="src">from the code</span>.
+            The two worlds meet only through wrappers: <code>MetadataAsValue</code> lets metadata be an operand,
+            <code>ValueAsMetadata</code> lets a value sit inside a node. Uniqued tuples are hash-consed, so the seven nodes
+            of <code>sum</code>'s TBAA tree exist once per context however many functions use them. The loop ID
+            <code>!11</code> is <code>distinct</code> and skips the lookup, because merging two loops' IDs by content
+            would be wrong (<code>llvm/docs/LangRef.md:6568-6570</code>). Each context pre-registers 55 metadata kinds,
+            ids 0 to 54: <code>!dbg</code> is 0, <code>!tbaa</code> 1, and the newest, <code>!callgraph</code>, is 54 and
+            new in LLVM 23.
+          </p>
+          <p>
+            Since 23.1.0 an attachment such as <code>!tbaa</code> is a three-field record in a vector the context owns, and
+            an instruction keeps only the index of its first record (<code>282fb05292ca</code>, 2026-03-31, replacing a
+            hash map keyed by <code>Value*</code>). From <code>llvm/lib/IR/Metadata.cpp:1628-1646</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>void Value::addMetadata(unsigned KindID, MDNode &amp;MD) {
+  const LLVMContext &amp;Ctx = getContext();
+  unsigned &amp;Idx = getMetadataIndex();
+  unsigned NewIdx = Ctx.pImpl-&gt;MetadataRecycleHead;
+  if (NewIdx == 0) {
+    NewIdx = Ctx.pImpl-&gt;Metadatas.size();
+    if (NewIdx == 0)
+      NewIdx = 1;
+    Ctx.pImpl-&gt;Metadatas.resize(NewIdx + 1);
+  } else {
+    Ctx.pImpl-&gt;MetadataRecycleHead = Ctx.pImpl-&gt;Metadatas[NewIdx].Next;
+#ifndef NDEBUG
+    Ctx.pImpl-&gt;MetadataRecycleSize -= 1;
+#endif
+  }
+  Ctx.pImpl-&gt;Metadatas[NewIdx] =
+      MDAttachment{Idx, KindID, TrackingMDNodeRef(&amp;MD)};
+  Idx = NewIdx;
+}</code></pre>
+          <p>
+            Index 0 means "none", freed slots go on a recycle list, and each new record is pushed at the head of the
+            instruction's chain, so readers reverse it to get insertion order. <code>sum</code> contributes 14 records,
+            every one with <code>MDKind</code> 1. <code>!dbg</code> never enters this list: it lives in the
+            instruction's own <code>DbgLoc</code> field, a plain <code>DILocation*</code> since <code>91b77dc685cf</code>
+            (2026-06-01). Variable-location debug info is no longer made of instructions either: a
+            <code>DbgRecord</code> hangs off a marker on the instruction it precedes and prints as a
+            <code>#dbg_value(…)</code> line. <code>sum</code> compiled without <code>-g</code> has none. The docs lag:
+            <code>RemoveDIsDebugInfo.md</code> still recommends setters removed in June 2025
+            (<a href="../project/#D6">D6</a>), and <code>BasicBlock.h</code> documents a member that no longer exists
+            (<a href="../project/#D7">D7</a>).
+          </p>
+          <h3>Attributes</h3>
+          <p>
+            <code>Attributes.td</code> defines 114 attribute records at the pin: 84 enum attributes, 6 type, 13 integer,
+            one constant-range, one constant-range-list and 9 string-boolean. The generated
+            <code>Attributes.inc</code> in the attested 23.1.4 release tarball, a header and not compiler output, gives the same split <span class="recon">measured here</span> (<code>count_ir.py</code>, <code>release_tables.py incs</code>). The 105 that are
+            not strings get an <code>Attribute::AttrKind</code> number after <code>None</code> at 0, so the sentinel
+            <code>EndAttrKinds</code> is 106 (<code>llvm/include/llvm/IR/Attributes.h:124-129</code>); string
+            attributes have no number. Each attribute set carries a 128-bit presence bitmap over those kinds, guarded by
+            a <code>static_assert</code> (<code>llvm/lib/IR/AttributeImpl.h:275-281</code>). An
+            <code>AttributeList</code> is one pointer to a uniqued array with one set per slot; function attributes sit
+            in slot 0 because the public index <code>~0U</code> plus one wraps to zero
+            (<code>llvm/lib/IR/Attributes.cpp:1492-1493</code>). Nodes, sets and lists are all hash-consed in the
+            context, which is why <code>sum</code>'s module prints them as shared groups <code>#0</code>,
+            <code>#1</code> and <code>#2</code>.
+          </p>
+          <p>
+            Two of the register's entries here change what a reader sees. <code>nocapture</code> still parses, as
+            <code>captures(none)</code>, so old IR re-prints with a diff (<a href="../project/#D24">D24</a>, a gotcha,
+            present in 23.1.5 to 23.1.7). Four 23 changes a reader of <code>sum</code> meets only by name:
+            <code>denormal_fpenv</code> replaced the <code>"denormal-fp-math"</code> strings and <code>sum</code>
+            carries none, <code>dereferenceable</code> now holds only at the attribute's point, the new
+            <code>noipa</code> hides a definition from interprocedural passes, and a pointer spec can declare an
+            all-ones null (<a href="../project/#D43">D43</a>, a behaviour change). Smaller entries:
+            <a href="../project/#D4">D4</a> (a wrong storage comment for <code>align</code>),
+            <a href="../project/#D40">D40</a> (<code>noipa</code> has no clang spelling),
+            <a href="../project/#D17">D17</a> (a clang comment naming the old denormal strings).
+          </p>
+          <h3>Intrinsics are declarations</h3>
+          <p>
+            <code>@llvm.lifetime.start.p0</code> is an ordinary <code>Function</code> declaration whose name starts with
+            <code>llvm.</code>. Its numeric ID is cached in a field <code>GlobalValue</code> reserves for it, and the call
+            to it is a plain <code>CallInst</code> (<code>llvm/include/llvm/IR/GlobalValue.h:173-179</code>). Defining a
+            body for one is a Verifier error. Names come from TableGen records: <code>int_vector_reduce_add</code>
+            becomes <code>llvm.vector.reduce.add</code> by turning every <code>_</code> into <code>.</code>. The
+            <code>nocallback nofree nosync willreturn</code> in <code>sum</code>'s group <code>#1</code> is
+            what <code>DefaultAttrsIntrinsic</code> turns on (<code>llvm/include/llvm/IR/Intrinsics.td:208-218</code>).
+            LLVM 23.1.4 has 16,423 intrinsics: the release's <code>IntrinsicEnums.inc</code> ends at
+            <code>num_intrinsics = 16424</code>, counting <code>not_intrinsic</code>; 534 are target-independent, X86
+            has 1,685 and NVVM the most, 2,633 <span class="recon">measured here</span>, from the attested 23.1.4 release
+            tarball (<code>lab/results/gap-numbers/release_tables.py incs</code>). Those are generated headers, not compiler output.
+          </p>
+          <h3>The layout string</h3>
+          <p>
+            <code>target datalayout</code> is a contract with the code generator, not a request: LangRef says it must
+            match what the backend expects (<code>llvm/docs/LangRef.md:3662-3667</code>). Since LLVM 22 the per-target
+            strings are computed in <code>llvm/lib/TargetParser/TargetDataLayout.cpp:412-445</code>, and clang's test
+            checks the x86-64 one. Hand-written CHECK lines from
+            <code>clang/test/CodeGen/target-data.c:21-23</code>, recorded upstream, not run here <span class="src">from the tests</span>:
+          </p>
+<pre><code>// RUN: %clang_cc1 -triple x86_64-unknown-unknown -emit-llvm -o - %s | \
+// RUN:     FileCheck --check-prefix=X86_64 %s
+// X86_64: target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"</code></pre>
+          <p>
+            The RUN line's triple is <code>x86_64-unknown-unknown</code>; any ELF x86-64 triple except x32 gets the same string,
+            which is the one <code>sum</code>'s module carries. A module with no layout string gets a built-in default:
+            little-endian, 64-bit pointers aligned to 8, and no vector specs. LangRef still lists default
+            <code>v64</code> and <code>v128</code> specs that the code dropped on 2026-03-11
+            (<a href="../project/#D5">D5</a>).
+          </p>
+          <p>
+            Last, the byte type. <code>bN</code> landed on 2026-03-16 (<code>57568c288dbe</code>) with its own constants
+            and a bitcode type code, first in 23.1.0. Its RFC calls it "the final piece needed to eliminate undef values
+            from LLVM IR". At the pin nothing under <code>clang/lib</code> or <code>clang/include</code> calls a byte-type
+            API, so no clang output holds a <code>bN</code>. The 23 release notes mention it only under GlobalISel,
+            and omit most of this section's other changes (<a href="../project/#D18">D18</a>).
+          </p>

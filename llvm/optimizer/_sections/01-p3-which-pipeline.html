@@ -1,0 +1,354 @@
+          <h2 id="p3-which-pipeline"><span class="secnum">{{S}}</span>One builder, two drivers</h2>
+          <p class="lede">
+            The middle end is one fixed recipe run by a small machine: a list of passes that a C++ function
+            builds, and is a pass manager whose real work is caching analyses. For <code>clang -O2 -c sum.c</code>
+            the list has 128 entries, and, read against the code, eight of them transform <code>sum</code>. This part takes
+            <code>sum</code> where <a href="../clang/#p2-handoff">Part 2</a> leaves it, 33 instructions in six blocks of
+            allocas, loads and stores, and hands <a href="../isel/#p4-ir-stage">Part 4</a> 36 instructions in eight blocks
+            with two loops (both reconstructions: no LLVM compiler ran here). Surprises for daily <code>-O2</code> users: the interleave count of 2
+            is a cap X86 sets, not register pressure, and the vector adds lose clang's <code>nsw</code>
+            (<a href="#p3-vectorizer">section 7</a>); <code>-Os</code> has no pipeline of its own; and code
+            generation still runs on the legacy pass manager, while a ThinLTO link optimises at the link line's level, not
+            the compile's (<a href="#p3-handoff-and-lto">section 8</a>).
+          </p>
+          <p>
+            clang does not parse a pipeline. It maps <code>-O2</code> to <code>OptimizationLevel::O2</code>, fills a
+            <code>PipelineTuningOptions</code> from its own codegen options, and, without <code>-flto</code>, calls
+            <code>buildPerModuleDefaultPipeline</code> (<code>clang/lib/CodeGen/BackendUtil.cpp:1128-1139</code>)
+            <span class="src">from the code</span>. The options come from
+            <code>clang/lib/CodeGen/BackendUtil.cpp:906-915</code>:
+          </p>
+<pre><code>  PipelineTuningOptions PTO;
+  PTO.LoopUnrolling = CodeGenOpts.UnrollLoops;
+  PTO.LoopInterchange = CodeGenOpts.InterchangeLoops;
+  PTO.LoopFusion = CodeGenOpts.FuseLoops;
+  // For historical reasons, loop interleaving is set to mirror setting for loop
+  // unrolling.
+  PTO.LoopInterleaving = CodeGenOpts.UnrollLoops;
+  PTO.LoopVectorization = CodeGenOpts.VectorizeLoop;
+  PTO.SLPVectorization = CodeGenOpts.VectorizeSLP;
+  PTO.MergeFunctions = CodeGenOpts.MergeFunctions;</code></pre>
+          <p>
+            <code>opt -O2</code> takes the other road: it is the string <code>default&lt;O2&gt;</code> handed to the
+            <code>-passes=</code> parser, whose expansion switches the loop and SLP vectorizers on before the same builder runs
+            <span class="src">from the code</span>. One knob separates the two drivers at the pin: clang's
+            <code>InterchangeLoops</code> defaults to false (<code>clang/lib/Frontend/CompilerInvocation.cpp:1938-1939</code>),
+            <code>opt</code>'s <code>-enable-loopinterchange</code> to true, so only <code>opt</code> runs
+            <code>LoopInterchange</code> (<a href="../project/#D88">D88</a>; main (8 Dec 2026) has clang's default flipped
+            by <code>e448a89525</code>, 2026-08-31, not in 23.1.5 to 23.1.7). On <code>sum</code>'s single loop that changes the log,
+            not the IR.
+          </p>
+          <h3>The list, as a test records it</h3>
+          <p>
+            LLVM pins its default pipelines with <code>llvm/test/Other/new-pm-defaults.ll</code>, which runs
+            <code>opt -debug-pass-manager</code> over a module "crafted" so that no pass changes it and matches the log line
+            by line. Its CHECK lines are hand-written, with no <code>update_*_test_checks.py</code> note; nothing here ran the test. The vectoriser
+            stretch, lines 242-260
+            <span class="src">from the tests</span>:
+          </p>
+<pre><code>; CHECK-O-NEXT: Running pass: LoopSimplifyPass
+; CHECK-O-NEXT: Running pass: LCSSAPass
+; CHECK-O-NEXT: Running pass: LoopRotatePass
+; CHECK-O-NEXT: Running pass: LoopDeletionPass
+; CHECK-O-NEXT: Running pass: LoopInterchange
+; CHECK-O-NEXT: Running pass: LoopDistributePass
+; CHECK-O-NEXT: Running analysis: LoopAccessAnalysis on foo
+; CHECK-O-NEXT: Running pass: InjectTLIMappings
+; CHECK-O-NEXT: Running pass: LoopVectorizePass
+; CHECK-DEFAULT-NEXT: Running pass: DropUnnecessaryAssumesPass
+; CHECK-O-NEXT: Running pass: InferAlignmentPass
+; CHECK-O-NEXT: Running pass: LoopLoadEliminationPass
+; CHECK-O-NEXT: Running pass: InstCombinePass
+; CHECK-O-NEXT: Running pass: SimplifyCFGPass
+; CHECK-O23-NEXT: Running pass: SLPVectorizerPass
+; CHECK-O-NEXT: Running pass: VectorCombinePass
+; CHECK-O-NEXT: Running pass: InstCombinePass
+; CHECK-O-NEXT: Running pass: LoopUnrollPass
+; CHECK-O-NEXT: Running pass: WarnMissedTransformationsPass</code></pre>
+          <p>
+            Read in order for the O2 RUN line, the file pins 130 executions of 90 pass classes. Dropping
+            <code>LoopInterchange</code> (line 246) and <code>opt</code>'s own <code>-S</code> printer leaves clang's 128, of
+            88 distinct names (<code>golden_pipelines.py</code>; <code>strip.py</code> → <code>o2_clang_list.out</code>) <span class="recon">measured here</span>.
+            This part numbers clang's executions c#1 to c#128 and the golden's g#1 to g#130: <code>LoopVectorize</code> is
+            c#97, g#98. A real log of <code>sum</code> would show 129 "Running pass:" lines, because the late
+            <code>LICM</code> visits both loops the vectoriser leaves behind <span class="recon">reconstruction</span>.
+            Figure {{fig-p3-pass-counts}} has every level's count.
+          </p>
+          <figure class="figure wide" id="fig-p3-strip-barcode">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The strip: what each of clang's 128 executions does to <code>sum</code></p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1080 262" role="img" aria-label="A strip of 130 cells in run order. 128 are clang -O2 pass executions, coloured by what each does to sum: 8 transform it, 6 make small changes, 3 touch only attributes, 3 are open, 108 change nothing. The strip is split into three bands: module simplification, executions 1 to 17; the CGSCC walk, 18 to 80; after the walk, 81 to 128: the module clean-up to 84, then the optimisation half. Two hollow cells stand where opt runs LoopInterchange and its printer. The eight transforming executions are labelled: SROA at 8, InstCombine at 15, LoopRotate at 45, InstCombine at 49, IndVarSimplify at 53, LoopVectorize at 97, InstCombine at 101, SimplifyCFG at 102. Dots above the strip mark the eight InstCombine runs, at 15, 33, 49, 62, 75, 101, 105 and 110. The three open cells are CorrelatedValuePropagation at 30 and SimplifyCFG at 48 and 74.">
+                <text x="20" y="22" class="svg-lane">CLANG -O2 ON SUM: 128 PASS EXECUTIONS IN RUN ORDER</text>
+                <line x1="20" y1="52" x2="154" y2="52" stroke="#252525" stroke-width="1"/>
+                <text x="87" y="46" class="svg-sub" text-anchor="middle">MODULE · c#1–17</text>
+                <line x1="156" y1="52" x2="658" y2="52" stroke="#252525" stroke-width="1"/>
+                <text x="407" y="46" class="svg-sub" text-anchor="middle">CGSCC WALK · c#18–80</text>
+                <line x1="660" y1="52" x2="1050" y2="52" stroke="#252525" stroke-width="1"/>
+                <text x="855" y="46" class="svg-sub" text-anchor="middle">AFTER THE WALK · c#81–128</text>
+                <rect x="20" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="28" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="36" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="44" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="52" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="60" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="68" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="76" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="84" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="92" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="100" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="108" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="116" y="64" width="6" height="36" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <rect x="124" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="132" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="140" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="148" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="156" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="164" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="172" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="180" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="188" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="196" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="204" y="64" width="6" height="36" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <rect x="212" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="220" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="228" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="236" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="244" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="252" y="64" width="6" height="36" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <rect x="260" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="268" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="276" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="284" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="292" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="300" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="308" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="316" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="324" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="332" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="340" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="348" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="356" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="364" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="372" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="380" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="388" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="396" y="64" width="6" height="36" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <rect x="404" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="412" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="420" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="428" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="436" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="444" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="452" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="460" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="468" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="476" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="484" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="492" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="500" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="508" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="516" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="524" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="532" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="540" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="548" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="556" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="564" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="572" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="580" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="588" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="596" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="604" y="64" width="6" height="36" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <rect x="612" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="620" y="64" width="6" height="36" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <rect x="628" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="636" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="644" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="652" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="660" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="668" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="676" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="684" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="692" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="700" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="708" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="716" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="724" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="732" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="740" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="748" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="756" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="764" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="780" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="788" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="796" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="804" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="812" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="820" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="828" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="836" y="64" width="6" height="36" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="844" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="852" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="860" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="868" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="876" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="884" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="892" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="900" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="908" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="916" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="924" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="932" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="940" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="948" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="956" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="964" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="972" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="980" y="64" width="6" height="36" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="988" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="996" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1004" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1012" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1020" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1028" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1036" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="1044" y="64" width="6" height="36" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="772" y="64" width="6" height="36" fill="#ffffff" stroke="#252525" stroke-width="1" stroke-dasharray="2 2"/>
+                <rect x="1052" y="64" width="6" height="36" fill="#ffffff" stroke="#252525" stroke-width="1" stroke-dasharray="2 2"/>
+                <rect x="75" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="131" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="371" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="403" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="435" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="795" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="827" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <rect x="835" y="64" width="8" height="42" fill="#d98226" stroke="#8a4f12" stroke-width="0.8"/>
+                <circle cx="135" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="279" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="407" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="511" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="615" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="831" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="863" cy="59" r="2.6" fill="#252525"/>
+                <circle cx="903" cy="59" r="2.6" fill="#252525"/>
+                <line x1="79" y1="106" x2="79" y2="128" stroke="#d98226" stroke-width="1"/>
+                <text x="83" y="137" class="svg-sub">c#8 SROA</text>
+                <line x1="135" y1="106" x2="135" y2="111" stroke="#d98226" stroke-width="1"/>
+                <text x="139" y="120" class="svg-sub">c#15 InstCombine</text>
+                <line x1="375" y1="106" x2="375" y2="145" stroke="#d98226" stroke-width="1"/>
+                <text x="379" y="154" class="svg-sub">c#45 LoopRotate</text>
+                <line x1="407" y1="106" x2="407" y2="128" stroke="#d98226" stroke-width="1"/>
+                <text x="411" y="137" class="svg-sub">c#49 InstCombine</text>
+                <line x1="439" y1="106" x2="439" y2="111" stroke="#d98226" stroke-width="1"/>
+                <text x="443" y="120" class="svg-sub">c#53 IndVarSimplify</text>
+                <line x1="799" y1="106" x2="799" y2="145" stroke="#d98226" stroke-width="1"/>
+                <text x="803" y="154" class="svg-sub">c#97 LoopVectorize</text>
+                <line x1="831" y1="106" x2="831" y2="128" stroke="#d98226" stroke-width="1"/>
+                <text x="835" y="137" class="svg-sub">c#101 InstCombine</text>
+                <line x1="839" y1="106" x2="839" y2="111" stroke="#d98226" stroke-width="1"/>
+                <text x="843" y="120" class="svg-sub">c#102 SimplifyCFG</text>
+                <rect x="20" y="174" width="10" height="12" fill="#d98226" stroke="#d98226" stroke-width="0.8"/>
+                <text x="36" y="184" class="svg-sub">transforms (8)</text>
+                <rect x="151.60000000000002" y="174" width="10" height="12" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <text x="167.60000000000002" y="184" class="svg-sub">small change (6)</text>
+                <rect x="296.0" y="174" width="10" height="12" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <text x="312.0" y="184" class="svg-sub">attributes only (3)</text>
+                <rect x="459.6" y="174" width="10" height="12" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <text x="475.6" y="184" class="svg-sub">open (3)</text>
+                <rect x="552.8000000000001" y="174" width="10" height="12" fill="#deded9" stroke="#b8b8b1" stroke-width="0.8"/>
+                <text x="568.8000000000001" y="184" class="svg-sub">no change (108)</text>
+                <rect x="690.8000000000001" y="174" width="10" height="12" fill="#fff" stroke="#252525" stroke-dasharray="2 2"/>
+                <text x="706.8000000000001" y="184" class="svg-sub">opt only: g#95 LoopInterchange, g#130 printer</text>
+                <circle cx="25" cy="202" r="2.6" fill="#252525"/>
+                <text x="36" y="206" class="svg-sub">InstCombine, eight runs: c#15, 33, 49, 62, 75, 101, 105, 110 (c#15, 49, 101 transform; c#62 small change)</text>
+                <rect x="20" y="218" width="10" height="12" fill="#f3dfdc" stroke="#ad4b43" stroke-width="0.8"/>
+                <text x="36" y="228" class="svg-sub">open by reading: c#30 CorrelatedValuePropagation (nuw on the i32 increment, LazyValueInfo not traced);</text>
+                <text x="36" y="244" class="svg-sub">c#48 and c#74 SimplifyCFG (may fold blocks rotation leaves). None changes the hand-off's instructions.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Most of the pipeline is a no-op for a six-line loop. The list is measured from the golden; the verdicts are a
+              reconstruction, each read from a pass's code against <code>sum</code>.
+            </p>
+          </figure>
+          <p>
+            Figure {{fig-p3-strip-barcode}} sorts the 128 by what they do to <code>sum</code>: eight transform it, six make
+            small changes, three touch only attributes, three stay open, and 108 change nothing
+            <span class="recon">reconstruction</span>. Two transforming runs come before the inliner's walk, three inside it,
+            and three are the vectoriser and the clean-up behind it. The open three could change only
+            flags or block layout; a <code>-print-changed</code> run settles them (<a href="#p3-sources">Sources</a>).
+          </p>
+          <figure class="figure" id="fig-p3-pass-counts">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Pass executions per build mode, <code>opt</code>'s golden logs beside clang</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 900 396" role="img" aria-label="Horizontal bars of pass executions per configuration, from the hand-written golden logs and, where known, clang. default O0: opt 7, clang 6. O1: opt 110, clang 108. O2: opt 130, clang 128. O3: opt 133. Full-LTO pre-link at O2: 127. ThinLTO: pre-link 87 plus post-link 124, 211 in all, and the linker also runs WholeProgramDevirt and LowerTypeTests. Full-LTO link at O1: 14. Full-LTO link at O2: 90.">
+                <text x="20" y="22" class="svg-lane">PASS EXECUTIONS PER CONFIGURATION</text>
+                <text x="20" y="56" class="svg-sub">default&lt;O0&gt;</text>
+                <rect x="200" y="44" width="13.3" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="219" y="56" class="svg-sub">7 opt</text>
+                <rect x="200" y="64" width="11.4" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="217" y="76" class="svg-sub">6 clang</text>
+                <text x="20" y="108" class="svg-sub">default&lt;O1&gt;</text>
+                <rect x="200" y="96" width="209.0" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="415" y="108" class="svg-sub">110 opt</text>
+                <rect x="200" y="116" width="205.2" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="411" y="128" class="svg-sub">108 clang</text>
+                <text x="20" y="160" class="svg-sub">default&lt;O2&gt;</text>
+                <rect x="200" y="148" width="247.0" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="453" y="160" class="svg-sub">130 opt</text>
+                <rect x="200" y="168" width="243.2" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="449" y="180" class="svg-sub">128 clang</text>
+                <text x="20" y="212" class="svg-sub">default&lt;O3&gt;</text>
+                <rect x="200" y="200" width="252.7" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="459" y="212" class="svg-sub">133 opt</text>
+                <text x="20" y="244" class="svg-sub">lto-pre-link&lt;O2&gt; (full LTO)</text>
+                <rect x="200" y="232" width="241.3" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="447" y="244" class="svg-sub">127 opt</text>
+                <text x="20" y="276" class="svg-sub">ThinLTO pre + post</text>
+                <rect x="200" y="264" width="165.3" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="365.3" y="264" width="235.6" height="16" fill="#ece6f3" stroke="#765b98"/>
+                <text x="283" y="276" class="svg-sub" text-anchor="middle">87 pre-link</text>
+                <text x="483" y="276" class="svg-sub" text-anchor="middle">124 thinlto&lt;O2&gt;</text>
+                <text x="607" y="276" class="svg-sub">211 + WPD, LowerTypeTests in the linker</text>
+                <text x="20" y="308" class="svg-sub">lto&lt;O1&gt; (full-LTO link)</text>
+                <rect x="200" y="296" width="26.6" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="233" y="308" class="svg-sub">14 opt</text>
+                <text x="20" y="340" class="svg-sub">lto&lt;O2&gt; (full-LTO link)</text>
+                <rect x="200" y="328" width="171.0" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="377" y="340" class="svg-sub">90 opt</text>
+                <rect x="20" y="362" width="10" height="12" fill="#e0ebf2" stroke="#3c6f97"/><text x="36" y="372" class="svg-sub">golden opt log (hand-written CHECK lines)</text>
+                <rect x="340" y="362" width="10" height="12" fill="#f7e3c8" stroke="#d98226"/><text x="356" y="372" class="svg-sub">clang: the golden list minus the printer and, at O1 and O2, LoopInterchange</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Golden counts are a parse of hand-written CHECK lines in <code>llvm/test/Other/new-pm-*.ll</code>
+              (<code>golden_pipelines.py</code>), measured here; clang's counts drop the printer and, at O1 and O2,
+              <code>LoopInterchange</code>.
+            </p>
+          </figure>
+          <div class="callout">
+            <span class="k">If you are upgrading to 23</span>
+            <p>
+              <strong><code>-Os</code> and <code>-Oz</code> have no pipeline.</strong> 23.1.0 removed them
+              (<code>86b9775612f8</code>) and made <code>OptimizationLevel</code> a plain enum, breaking out-of-tree C++
+              (<a href="../project/#D146">D146</a>, <a href="../project/#D147">D147</a>); <code>opt -Os</code> is a fatal
+              error whose help text still names <code>default&lt;Os&gt;</code> (<a href="../project/#D60">D60</a>), and the
+              release notes mention neither change (<a href="../project/#D103">D103</a>). A <code>-Os</code> build runs
+              the O2 list with <code>optsize</code> on every function; the inliner caps its threshold at 50, the unroller
+              drops partial and runtime unrolling, and LoopRotate and the vectoriser read the size attributes too
+              (<a href="../clang/#p2-o-levels">Part 2</a>, <a href="#p3-inliner">section 6</a>).
+              Also new: <a href="#p3-pass-manager">required and optional pass mixins</a>
+              (<a href="../project/#D148">D148</a>); <a href="#p3-ssa-and-flags"><code>[4 x i8]</code> GEPs</a>
+              (<a href="../project/#D153">D153</a>); <a href="#p3-scalar-toolkit">GVN's MemorySSA engine</a>, off
+              (<a href="../project/#D154">D154</a>); <a href="#p3-inliner"><code>alwaysinline</code> blocked by target
+              features</a> (<a href="../project/#D158">D158</a>); <a href="#p3-vectorizer">IC 4 on generic AArch64, and
+              loop-kind metadata only under remarks</a> (<a href="../project/#D157">D157</a>,
+              <a href="../project/#D132">D132</a>).
+            </p>
+          </div>

@@ -1,0 +1,237 @@
+          <h2 id="p4-matcher"><span class="secnum">{{S}}</span>Selection is a byte-code interpreter</h2>
+          <p>
+            Once the block's DAG is legal, <code>DoInstructionSelection</code> numbers it topologically and walks from
+            the root back toward the entry token, calling the target's <code>Select</code> on every live node
+            (<code>SelectionDAGISel.cpp:1287-1383</code>) <span class="src">from the code</span>. Each target gets first
+            refusal in hand-written C++. <code>X86DAGToDAGISel::Select</code> is a switch of about 1,550 lines
+            (<code>X86ISelDAGToDAG.cpp:5301-6856</code>) whose last statement is <code>SelectCode(Node);</code>. That
+            call is the generated selector, and it is not code. Here is the emitter code that <code>-gen-dag-isel</code> runs to write its
+            body; <code>llvm/utils/TableGen/DAGISelMatcherEmitter.cpp:1641-1661</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>  OS &lt;&lt; "{\n";
+  OS &lt;&lt; "  // Some target values are emitted as 2 bytes, TARGET_VAL handles\n";
+  OS &lt;&lt; "  // this. Coverage indexes are emitted as 4 bytes,\n";
+  OS &lt;&lt; "  // COVERAGE_IDX_VAL handles this.\n";
+  OS &lt;&lt; "  #define TARGET_VAL(X) X &amp; 255, unsigned(X) &gt;&gt; 8\n";
+  OS &lt;&lt; "  #define COVERAGE_IDX_VAL(X) X &amp; 255, (unsigned(X) &gt;&gt; 8) &amp; 255, ";
+  OS &lt;&lt; "(unsigned(X) &gt;&gt; 16) &amp; 255, (unsigned(X) &gt;&gt; 24) &amp; 255\n";
+  OS &lt;&lt; "  static const uint8_t MatcherTable[] = {\n";
+  TotalSize = MatcherEmitter.EmitMatcherList(TheMatcherList, 1, 0, OS);
+  OS &lt;&lt; "  }; // Total Array size is " &lt;&lt; TotalSize &lt;&lt; " bytes\n\n";
+
+  MatcherEmitter.EmitHistogram(OS);
+
+  OS &lt;&lt; "  static const uint8_t OperandLists[] = {\n";
+  MatcherEmitter.EmitOperandLists(OS);
+  OS &lt;&lt; "  };\n\n";
+
+  OS &lt;&lt; "  #undef COVERAGE_IDX_VAL\n";
+  OS &lt;&lt; "  #undef TARGET_VAL\n";
+  OS &lt;&lt; "  SelectCodeCommon(N, MatcherTable, sizeof(MatcherTable),\n";
+  OS &lt;&lt; "                   OperandLists);\n";</code></pre>
+          <p>
+            A byte array, its length in a comment, a second array of operand lists, and one call into
+            <code>SelectCodeCommon</code>, the interpreter every SelectionDAG target shares. No TableGen ran here, so the
+            <code>.inc</code> text was not seen. But the array is a function-local static, so its ELF symbol size is that
+            "Total Array size". Read from the attested 23.1.4 release tarball, X86's <code>MatcherTable</code> is 626,914
+            bytes and its <code>OperandLists</code> 1,039 (<code>lab/results/gap-numbers/release_tables.py</code>)
+            <span class="recon">measured here</span>. GNU
+            <code>readelf</code> agrees with the python reader on every matcher-table size. These are generator tables in
+            <code>.rodata</code> of a PGO + ThinLTO release whose archives were stripped of LTO sections, data that no
+            <code>clang -O2 -c sum.c</code> produced.
+            The other tables measured look the same: AMDGPU's is 781,906 bytes and R600's 23,273, each with
+            its own <code>OperandLists</code> (2,252 and 1,040 bytes). So the matching step of a backend's
+            "instruction selector" is bytes: 626,914 of them for X86, beside the 64,736 hand-written lines of
+            <code>X86ISelLowering.cpp</code> (<code>count_isel_v2.py</code>) that prepare the DAG and the 1,550-line <code>Select</code> switch for the
+            cases a pattern cannot say.
+          </p>
+          <h3>How the interpreter finds a pattern</h3>
+          <p>
+            Its instruction set is 193 opcodes, from <code>OPC_Scope</code> to <code>OPC_Coverage</code>, most of them
+            variants that bake an operand in (<code>OPC_RecordChild0</code> to <code>7</code>,
+            <code>OPC_CheckTypeI32</code>), a count g++ printed from the enum (<code>lab/results/gap-numbers/xmacro_counts.sh</code>)
+            <span class="recon">measured here</span>. Plumbing nodes such as
+            <code>EntryToken</code>, <code>CopyFromReg</code> and <code>TokenFactor</code> never reach the table; they are
+            just marked selected. For the rest, the pass's first selection pays for a scan;
+            <code>llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp:3491-3514</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    // Otherwise, the table isn't computed, but the state machine does start
+    // with an OPC_SwitchOpcode instruction.  Populate the table now, since this
+    // is the first time we're selecting an instruction.
+    size_t Idx = 1;
+    while (true) {
+      // Get the size of this case.
+      unsigned CaseSize = MatcherTable[Idx++];
+      if (CaseSize &amp; 128)
+        CaseSize = GetVBR(CaseSize, MatcherTable, Idx);
+      if (CaseSize == 0) break;
+
+      // Get the opcode, add the index to the table.
+      uint16_t Opc = MatcherTable[Idx++];
+      Opc |= static_cast&lt;uint16_t&gt;(MatcherTable[Idx++]) &lt;&lt; 8;
+      if (Opc &gt;= OpcodeOffset.size())
+        OpcodeOffset.resize((Opc+1)*2);
+      OpcodeOffset[Opc] = Idx;
+      Idx += CaseSize;
+    }
+
+    // Okay, do the lookup for the first opcode.
+    if (N.getOpcode() &lt; OpcodeOffset.size())
+      MatcherIndex = OpcodeOffset[N.getOpcode()];
+  }</code></pre>
+          <p>
+            The table opens with <code>OPC_SwitchOpcode</code>. Each case is a VBR-coded size (seven payload bits per
+            byte, the high bit meaning "more follows") and a two-byte opcode. The scan records where each opcode's
+            patterns start in <code>OpcodeOffset</code>; every later node jumps straight there. Inside a case, matching
+            backtracks. <code>OPC_Scope</code> lists alternatives, each prefixed by its length. The interpreter
+            pre-checks an alternative's first predicate without saving state; otherwise it pushes a
+            <code>MatchScope</code> (fail index, node stack, recorded-node count, chain and glue, the DAG's edge for keeping two nodes adjacent
+            through scheduling) and restores it when a
+            later check fails. <code>OPC_CompleteMatch</code> rewires every use of the matched root to the new nodes. If
+            every scope fails, the compile stops with <code>Cannot select:</code> and the node.
+            Figure {{fig-p4-matcher}} lays the pieces side by side.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-matcher">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The matcher table's anatomy, the interpreter's two pieces of state, and the shipped table sizes</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1100 430" role="img" aria-label="Left: a byte strip that starts with OPC_SwitchOpcode, then a case made of a VBR size and the opcode's low and high bytes, then OPC_Scope with a VBR skip length, OPC_RecordChild1, OPC_CheckComplexPat, OPC_MorphNodeTo, OPC_CompleteMatch, a skip to the next alternative, the next case's size and opcode bytes, and a zero ending the switch. Below: the OpcodeOffset cache, filled by one scan on the first call, and the MatchScope stack, pushed at a Scope and popped on failure. Below that, the two X86 add patterns: BinOpRM_RF folds a load and has more nodes, so it is tried first; BinOpRR_RF is the register form. addr is a ComplexPattern handled by selectAddr in C++, giving five operands. Right: bars of shipped table sizes in bytes. SelectionDAG MatcherTable: X86 626,914, AArch64 584,862, RISC-V 1,209,895. GlobalISel MatchTable0: X86 233,759, AArch64 573,069, RISC-V 2,849,333.">
+                <defs>
+                  <marker id="fig-p4-matcher-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-matcher-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="10" y="24" class="svg-lane">MATCHERTABLE, IN BYTE ORDER (SCHEMATIC)</text>
+                <rect x="10" y="40" width="100" height="34" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="16" y="61" class="svg-sub">SwitchOpcode</text>
+                <rect x="114" y="40" width="74" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="120" y="61" class="svg-sub">size·VBR</text>
+                <rect x="192" y="40" width="58" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="198" y="61" class="svg-sub">opc lo</text>
+                <rect x="254" y="40" width="58" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="260" y="61" class="svg-sub">opc hi</text>
+                <rect x="316" y="40" width="56" height="34" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="322" y="61" class="svg-sub">Scope</text>
+                <rect x="376" y="40" width="74" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="382" y="61" class="svg-sub">skip·VBR</text>
+                <rect x="454" y="40" width="100" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="460" y="61" class="svg-sub">RecordChild1</text>
+                <rect x="558" y="40" width="112" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="564" y="61" class="svg-sub">CheckComplexPat</text>
+                <rect x="10" y="96" width="94" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="16" y="117" class="svg-sub">MorphNodeTo</text>
+                <rect x="108" y="96" width="102" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="114" y="117" class="svg-sub">CompleteMatch</text>
+                <rect x="214" y="96" width="74" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="220" y="117" class="svg-sub">skip·VBR</text>
+                <rect x="292" y="96" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="298" y="117" class="svg-sub">…</text>
+                <rect x="326" y="96" width="74" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="332" y="117" class="svg-sub">size·VBR</text>
+                <rect x="404" y="96" width="58" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="410" y="117" class="svg-sub">opc lo</text>
+                <rect x="466" y="96" width="58" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="472" y="117" class="svg-sub">opc hi</text>
+                <rect x="528" y="96" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="534" y="117" class="svg-sub">…</text>
+                <rect x="562" y="96" width="58" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="568" y="117" class="svg-sub">0: end</text>
+                <text x="300" y="150" class="svg-note">one case: the patterns of one ISD opcode, e.g. ISD::ADD</text>
+                <rect x="10" y="166" width="320" height="76" rx="5" fill="#ece6f3" stroke="#765b98"/>
+                <text x="22" y="188" class="svg-step">OpcodeOffset (a cache)</text>
+                <text x="22" y="208" class="svg-sub">opcode → byte index of its case;</text>
+                <text x="22" y="224" class="svg-sub">one scan, on the first selection</text>
+                <rect x="350" y="166" width="320" height="76" rx="5" fill="#ece6f3" stroke="#765b98"/>
+                <text x="362" y="188" class="svg-step">MatchScope stack</text>
+                <text x="362" y="208" class="svg-sub">fail index, nodes, recorded count,</text>
+                <text x="362" y="224" class="svg-sub">chain, glue: push at Scope, pop on fail</text>
+                <path d="M120,166 L120,140" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#fig-p4-matcher-purple)"/>
+                <path d="M290,166 L290,78" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#fig-p4-matcher-purple)"/>
+
+                <text x="10" y="274" class="svg-lane">TWO X86 ADD PATTERNS, IN THE ORDER TRIED</text>
+                <rect x="10" y="286" width="660" height="40" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="20" y="303" class="svg-sub">1 BinOpRM_RF  (set dst, EFLAGS, (add src1, (load addr:$src2)))</text>
+                <text x="20" y="319" class="svg-sub">  → ADD32rm: more nodes, higher complexity, so the load folds</text>
+                <rect x="10" y="334" width="660" height="40" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="20" y="351" class="svg-sub">2 BinOpRR_RF  (set dst, EFLAGS, (add src1, src2))</text>
+                <text x="20" y="367" class="svg-sub">  → ADD32rr: tried only when the fold did not match</text>
+                <text x="10" y="400" class="svg-note">addr is a ComplexPattern: selectAddr, hand-written C++, returns five operands</text>
+                <text x="10" y="416" class="svg-note">(base, scale, index, displacement, segment).</text>
+
+                <text x="730" y="24" class="svg-lane">SHIPPED TABLES, BYTES</text>
+                <rect x="730" y="36" width="14" height="10" fill="#3c6f97"/>
+                <text x="750" y="46" class="svg-sub">SelectionDAG MatcherTable</text>
+                <rect x="730" y="52" width="14" height="10" fill="#765b98"/>
+                <text x="750" y="62" class="svg-sub">GlobalISel MatchTable0 (see §08)</text>
+                <text x="730" y="82" class="svg-step">X86</text>
+                <rect x="820" y="70" width="44.0" height="14" fill="#3c6f97"/>
+                <text x="870" y="82" class="svg-sub">626,914</text>
+                <rect x="820" y="88" width="16.4" height="14" fill="#765b98"/>
+                <text x="842" y="99" class="svg-sub">233,759</text>
+                <text x="730" y="138" class="svg-step">AArch64</text>
+                <rect x="820" y="126" width="41.1" height="14" fill="#3c6f97"/>
+                <text x="867" y="138" class="svg-sub">584,862</text>
+                <rect x="820" y="144" width="40.2" height="14" fill="#765b98"/>
+                <text x="866" y="155" class="svg-sub">573,069</text>
+                <text x="730" y="194" class="svg-step">RISC-V</text>
+                <rect x="820" y="182" width="84.9" height="14" fill="#3c6f97"/>
+                <text x="911" y="194" class="svg-sub">1,209,895</text>
+                <rect x="820" y="200" width="200.0" height="14" fill="#765b98"/>
+                <text x="1026" y="211" class="svg-sub">2,849,333</text>
+                <text x="730" y="258" class="svg-note">Release artefact, read as data: generator</text>
+                <text x="730" y="274" class="svg-note">tables, not output of compiling sum.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The byte layout is read in <code>SelectionDAGISel.cpp</code> and the emitter
+              <span class="src">from the code</span>; the strip is a schematic, not bytes from the shipped table
+              <span class="recon">reconstruction</span>. The sizes are ELF symbol sizes from the attested 23.1.4 release tarball
+              (<code>release_tables.py</code>) <span class="recon">measured here</span>: generator data in a PGO +
+              ThinLTO build, not <code>sum</code> output. The purple GlobalISel
+              bars belong to §08.
+            </p>
+          </figure>
+
+          <h3>Why the folded load is tried first</h3>
+          <p>
+            The order inside the table is decided at build time. TableGen sorts all patterns: scalar before vector,
+            integer before floating point, then by descending "complexity", then cheaper and smaller output, then source
+            order. Complexity is a weighted node count: 3 per node, more for constants, 1 for a node with predicates, a
+            ComplexPattern's declared weight, and the pattern's <code>AddedComplexity</code>
+            (<code>CodeGenDAGPatterns.cpp:1460-1511</code>) <span class="src">from the code</span>. Bigger patterns go
+            first, so an <code>add</code> whose operand is a load meets <code>BinOpRM_RF</code>, which folds the load,
+            before <code>BinOpRR_RF</code>; <code>llvm/lib/Target/X86/X86InstrUtils.td:1039-1042</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>class BinOpRM_RF&lt;bits&lt;8&gt; o, string m, X86TypeInfo t, SDPatternOperator node, bit ndd = 0&gt;
+  : BinOpRM&lt;o, m, !if(!eq(ndd, 0), binop_args, binop_ndd_args), t, (outs t.RegClass:$dst),
+            [(set t.RegClass:$dst, EFLAGS, (node t.RegClass:$src1,
+             (t.LoadNode !if(ndd, ndd_addr, addr):$src2)))]&gt;, DefEFLAGS, NDD&lt;ndd&gt;;</code></pre>
+          <p>
+            Then <code>FactorNodes</code> hoists shared prefixes, and where every alternative starts with an opcode check
+            it builds the <code>SwitchOpcode</code> the table opens with. A recorded test shows the result on a toy
+            target: one <code>udivrem</code> pattern becomes <code>OPC_CheckOpcode, TARGET_VAL(ISD::UDIVREM)</code>,
+            <code>OPC_EmitNode2None</code> and <code>OPC_CompleteMatch, 2, 3, 2</code>
+            (<code>llvm/test/TableGen/dag-isel-res-order.td:14-17</code>, hand-written FileCheck lines)
+            <span class="src">from the tests</span>.
+          </p>
+          <p>
+            Not everything is a table. <code>addr</code> is a <code>ComplexPattern</code> with five results, handled by
+            <code>selectAddr</code> in C++ (<code>X86InstrFragments.td:502</code>). <code>CodeGenerator.md</code> still
+            speaks of "the four operands" of the x86 address, and its own later section says five
+            (<a href="../project/#D166">D166</a>). Nor is the table only the instructions' own
+            patterns: X86's <code>.td</code> files hold 2,379 textual <code>Pat&lt;</code> patterns outside instruction
+            definitions, before multiclass expansion (<code>count_isel_v2.py</code>) <span class="recon">measured here</span>, and the rule that loads a vector as <code>MOVUPS</code> in §05 is
+            one of them.
+          </p>
+          <p>
+            The format moved in the 23.x cycle. Since <code>08de4fd0d4c3</code> (2026-01-15), hardware-mode types are
+            resolved at selection time instead of duplicating patterns per mode; its message reports RISC-V's table
+            shrinking from "~2.38 million" to "~1.38 million bytes". RISC-V ships 1,209,895, and what shrank it since
+            was not traced. Since <code>65cc6951d577</code> (2026-02-03), operand numbers live in the separate
+            <code>OperandLists</code> array, which is why <code>SelectCodeCommon</code> takes a fourth argument. Both first
+            shipped in 23.1.0. AArch64's table is 584,862 bytes, RISC-V's almost twice X86's
+            <span class="recon">measured here</span>, from the attested release tarball.
+          </p>

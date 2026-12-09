@@ -1,0 +1,368 @@
+          <h2 id="p1-values"><span class="secnum">{{S}}</span>A Value, a Use, an instruction</h2>
+          <p class="lede">
+            Every operand in LLVM IR is a node of four pointers that normally also sits in a list belonging to the
+            value it uses. For fixed-arity instructions those nodes are allocated in front of the instruction, in the same
+            block of memory: one <code>add</code> is one 136-byte allocation. PHIs keep their operands in a separate,
+            growable array and their incoming blocks outside the operand list. And since LLVM 21, constants such as
+            <code>i32 0</code> keep no use-list at all.
+          </p>
+          <h3>The 24-byte header</h3>
+          <p>
+            Everything an instruction can name is a <code>llvm::Value</code>, and every <code>Value</code> is 24 bytes on
+            a 64-bit host; a <code>static_assert</code> in its constructor enforces it
+            (<code>llvm/lib/IR/Value.cpp:73-74</code>) <span class="src">from the code</span>. The first 8 bytes are
+            bitfields: an 8-bit subclass id, one value-handle bit, 7 bits of "optional" data, 16 bits of subclass data,
+            a 28-bit operand count and four more flag bits. Then come the <code>Type*</code> and the head of the
+            value's use-list (<code>llvm/include/llvm/IR/Value.h:76-119</code>). There is no vtable. Deleting a value
+            switches on the subclass id instead; the virtual destructor was removed in <code>96ab8726a3c2</code>
+            (2017-05-18), whose commit message reads "De-virtualize ~Value to save a vptr"; it first shipped in LLVM 5.0
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The subclass id puts constants first, so <code>isa&lt;Constant&gt;</code> is one range compare, and gives an
+            instruction <code>InstructionVal</code> plus its opcode. The optional bits are where <code>sum</code>'s
+            <code>nsw</code> lives: for <code>add</code>, <code>sub</code>, <code>mul</code> and <code>shl</code>, bit 0
+            is <code>nuw</code> and bit 1 is <code>nsw</code> (<code>llvm/include/llvm/IR/Operator.h:82-83</code>). They
+            are optional because clearing them is always a sound edit.
+          </p>
+          <h3>The Use</h3>
+          <p>
+            An operand slot is a <code>Use</code>: the used value, the next <code>Use</code> in that value's list, a
+            pointer to whichever pointer points at this node, and the owning <code>User</code>. From
+            <code>llvm/include/llvm/IR/Use.h:82-105</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>  Value *Val = nullptr;
+  Use *Next = nullptr;
+  Use **Prev = nullptr;
+  User *Parent = nullptr;
+
+  void addToList(Use **List) {
+    Next = *List;
+    if (Next)
+      Next-&gt;Prev = &amp;Next;
+    Prev = List;
+    *Prev = this;
+  }
+
+  void removeFromList() {
+    if (Prev) {
+      *Prev = Next;
+      if (Next) {
+        Next-&gt;Prev = Prev;
+        Next = nullptr;
+      }
+
+      Prev = nullptr;
+    }
+  }</code></pre>
+          <p>
+            Because <code>Prev</code> is a <code>Use**</code>, unlinking needs no special case for the head of the list.
+            Every operand write is the same three steps: unlink from the old value, store, link into the new one. A
+            <code>Use</code> finds its user by a plain field load. Until 2020 it found it by decoding tag bits stored
+            across the <code>Use</code> array ("waymarking"); <code>ff9379f4b2d7</code> replaced that with the
+            <code>Parent</code> pointer, first in LLVM 11. Its commit message, not a measurement made here, puts the
+            peak-memory cost at +1.2% to +3.6% (geomean +1.8%) against a geomean compile-time gain of 1.1%
+            <span class="src">from the code</span>.
+          </p>
+          <h3>Operands in front of the object</h3>
+          <p>
+            Binary operators, loads, stores, casts and calls allocate their <code>Use</code> array in the same heap
+            block as the object, immediately before it. Operand <em>i</em> of a two-operand instruction lives at
+            <code>this - 2 + i</code>. From <code>llvm/lib/IR/User.cpp:148-157</code>:
+          </p>
+<pre><code>  size_t LeadingSize = DescBytesToAllocate + sizeof(Use) * Us;
+
+  // Ensure we allocate at least one pointer's worth of space before the main
+  // user allocation. We use this memory to pass information from the destructor
+  // to the deletion operator, so it can recover the true allocation start.
+  LeadingSize = std::max(LeadingSize, sizeof(void *));
+
+  uint8_t *Storage = static_cast&lt;uint8_t *&gt;(::operator new(LeadingSize + Size));
+  User *Obj = reinterpret_cast&lt;User *&gt;(Storage + LeadingSize);
+  Use *Operands = reinterpret_cast&lt;Use *&gt;(Obj) - Us;</code></pre>
+          <p>
+            <code>operator delete</code> cannot see that start address once the object is destroyed, so
+            <code>~User</code> writes it into the word just before <code>this</code>; <code>ConstantData</code> is the
+            one exemption (<code>User.cpp:230-234</code>). What an <code>Instruction</code> adds to the 24-byte
+            <code>User</code> is a list node with the parent block, then, from
+            <code>llvm/include/llvm/IR/Instruction.h:107-122</code>:
+          </p>
+<pre><code>private:
+  DebugLoc DbgLoc;                         // 'dbg' Metadata cache.
+
+  friend class Value;
+  /// Index of first metadata attachment in context, or zero.
+  unsigned MetadataIndex = 0;
+
+  /// Relative order of this instruction in its parent basic block. Used for
+  /// O(1) local dominance checks between instructions.
+  mutable unsigned Order = 0;
+
+public:
+  /// Optional marker recording the position for debugging information that
+  /// takes effect immediately before this instruction. Null unless there is
+  /// debugging information present.
+  DbgMarker *DebugMarker = nullptr;</code></pre>
+          <p>
+            That is 24 + 24 + 8 + 4 + 4 + 8 = 72 bytes. The metadata index is new in 23.1.0 (<code>282fb05292ca</code>, 2026-03-31) and took 4 bytes that
+            had been padding; its commit message says "In Instruction, this uses 4 padding bytes"
+            <span class="src">from the code</span>. gcc 15.2 (<code>lab/results/ir-core/sizeprobe.py</code>) measures <code>BinaryOperator</code> at 72 and
+            <code>Use</code> at 32 on the pinned headers <span class="recon">measured here</span>, so
+            <code>sum</code>'s <code>%add = add nsw i32 %5, %4</code> is the 136-byte block of
+            Figure {{fig-p1-add-136-bytes}}.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-add-136-bytes">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One <code>add</code>, 136 bytes: two Uses in front of a 72-byte BinaryOperator</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 300" style="min-width: 700px" role="img" aria-label="A byte strip of sum's add nsw instruction. Bytes 0 to 31 are Use[0], with fields Val, Next, Prev, Parent; Val points at %5. Bytes 32 to 63 are Use[1], whose Val points at %4. Bytes 64 to 135 are the BinaryOperator: a 24-byte Value header of bitfields, Type pointer and use-list head, then 24 bytes of list links and parent, DebugLoc 8, MetadataIndex 4, Order 4 and DebugMarker 8. Both Parent fields point at the BinaryOperator. The Type pointer points at the context's one i32.">
+                <defs>
+                  <marker id="fig-p1-add-136-bytes-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <path d="M256,80 L256,24 L540,24 L540,78" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p1-add-136-bytes-blue)"/>
+                <path d="M480,80 L480,24" stroke="#3c6f97" stroke-width="1.2" fill="none"/>
+                <text x="600" y="20" class="svg-sub">Parent: both Uses point at the instruction</text>
+                <text x="172" y="50" class="svg-lane" text-anchor="middle">USE[0] · 32 B</text>
+                <text x="396" y="50" class="svg-lane" text-anchor="middle">USE[1] · 32 B</text>
+                <text x="760" y="50" class="svg-lane" text-anchor="middle">BINARYOPERATOR · 72 B</text>
+                <text x="60" y="72" class="svg-sub" text-anchor="middle">0</text>
+                <text x="284" y="72" class="svg-sub" text-anchor="middle">32</text>
+                <text x="508" y="72" class="svg-sub" text-anchor="middle">64</text>
+                <text x="676" y="72" class="svg-sub" text-anchor="middle">88</text>
+                <text x="844" y="72" class="svg-sub" text-anchor="middle">112</text>
+                <text x="900" y="72" class="svg-sub" text-anchor="middle">120</text>
+                <text x="956" y="72" class="svg-sub" text-anchor="middle">128</text>
+                <text x="1012" y="72" class="svg-sub" text-anchor="middle">136</text>
+                <rect x="60" y="80" width="56" height="50" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="116" y="80" width="56" height="50" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="172" y="80" width="56" height="50" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="228" y="80" width="56" height="50" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="88" y="110" class="svg-sub" text-anchor="middle">Val</text>
+                <text x="144" y="110" class="svg-sub" text-anchor="middle">Next</text>
+                <text x="200" y="110" class="svg-sub" text-anchor="middle">Prev</text>
+                <text x="256" y="110" class="svg-sub" text-anchor="middle">Parent</text>
+                <rect x="284" y="80" width="56" height="50" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="340" y="80" width="56" height="50" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="396" y="80" width="56" height="50" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="452" y="80" width="56" height="50" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="312" y="110" class="svg-sub" text-anchor="middle">Val</text>
+                <text x="368" y="110" class="svg-sub" text-anchor="middle">Next</text>
+                <text x="424" y="110" class="svg-sub" text-anchor="middle">Prev</text>
+                <text x="480" y="110" class="svg-sub" text-anchor="middle">Parent</text>
+                <rect x="508" y="80" width="56" height="50" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="564" y="80" width="56" height="50" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="620" y="80" width="56" height="50" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="536" y="110" class="svg-sub" text-anchor="middle">bits *</text>
+                <text x="592" y="110" class="svg-sub" text-anchor="middle">Type*</text>
+                <text x="648" y="110" class="svg-sub" text-anchor="middle">UseList</text>
+                <rect x="676" y="80" width="168" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="760" y="110" class="svg-sub" text-anchor="middle">list links, parent</text>
+                <rect x="844" y="80" width="56" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="872" y="110" class="svg-sub" text-anchor="middle">DbgLoc</text>
+                <rect x="900" y="80" width="28" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="928" y="80" width="28" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="956" y="80" width="56" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="984" y="104" class="svg-sub" text-anchor="middle">Debug</text>
+                <text x="984" y="118" class="svg-sub" text-anchor="middle">Marker</text>
+                <line x1="914" y1="130" x2="914" y2="142" stroke="#b8b8b1"/>
+                <text x="910" y="154" class="svg-sub" text-anchor="end">MetadataIndex 4</text>
+                <line x1="942" y1="130" x2="942" y2="142" stroke="#b8b8b1"/>
+                <text x="946" y="154" class="svg-sub">Order 4</text>
+
+                <line x1="88" y1="130" x2="88" y2="196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-add-136-bytes-blue)"/>
+                <rect x="20" y="198" width="190" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="30" y="218" class="svg-sub">%5 = load i32, ptr %s</text>
+                <line x1="312" y1="130" x2="312" y2="196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-add-136-bytes-blue)"/>
+                <rect x="240" y="198" width="220" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="250" y="218" class="svg-sub">%4 = load i32, ptr %arrayidx</text>
+                <line x1="592" y1="130" x2="592" y2="196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-add-136-bytes-blue)"/>
+                <rect x="490" y="198" width="200" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="500" y="218" class="svg-sub">i32: the context's one</text>
+
+                <rect x="720" y="178" width="370" height="112" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="732" y="196" class="svg-lane">* THE FIRST 8 BYTES</text>
+                <text x="732" y="214" class="svg-sub">subclass id, 8 bits: InstructionVal + 14 (Add)</text>
+                <text x="732" y="230" class="svg-sub">optional data, 7 bits: nsw = bit 1, set</text>
+                <text x="732" y="246" class="svg-sub">subclass data, 16 bits</text>
+                <text x="732" y="262" class="svg-sub">operand count, 28 bits: 2</text>
+                <text x="732" y="278" class="svg-sub">plus a value-handle bit and four flag bits</text>
+
+                <line x1="20" y1="268" x2="60" y2="268" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-add-136-bytes-blue)"/>
+                <text x="70" y="272" class="svg-sub">pointer held in the block</text>
+                <text x="20" y="292" class="svg-note">Next and Prev thread each Use into its value's use-list; not drawn here (Figure {{fig-p1-def-use-web}}).</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              One allocation holds the instruction and both of its operands. Layout synthesised from the allocation code
+              (<code>User.cpp:143-167</code>, <code>Instruction.h:107-122</code>) <span class="recon">reconstruction</span>;
+              sizes measured with gcc 15.2 on the pinned headers (<code>sizeprobe.py</code>) <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <h3>Who points at whom</h3>
+          <p>
+            Read the other way, the use-lists say who depends on what. In the hand-over module the alloca
+            <code>%s</code> has six uses: the two lifetime calls, the store of 0, the load in the loop body, the store
+            of <code>%add</code> and the final load. Every one is a load, a store or a marker. That is the property SROA
+            checks before it promotes a slot to SSA values in <a href="../optimizer/#p3-ssa-and-flags">Part 3</a>, and
+            it is visible here only by walking the list (Figure {{fig-p1-def-use-web}}, left). Rewriting a value is the
+            same walk. <code>replaceAllUsesWith</code> drains the list from its head; constants are uniqued, so a use
+            inside one is rebuilt through <code>handleOperandChange</code> instead of being edited
+            (<code>llvm/lib/IR/Value.cpp:532-544</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <code>sum</code> has no PHI yet. To see one, the collection uses a stand-in: the tree's
+            <code>@test</code> in <code>llvm/test/Transforms/LoopVectorize/X86/reg-usage-debug.ll</code>, a summing
+            loop over <code>unsigned</code>, already rotated into SSA. It is a test input, IR a test feeds
+            <code>opt</code>, not output of any tool. Its loop body and exit, lines 82-97 <span class="src">from the code</span>:
+          </p>
+<pre><code>for.body:
+  %indvars.iv = phi i64 [ %indvars.iv.next, %for.body ], [ 0, %for.body.preheader ]
+  %r.08 = phi i32 [ %add, %for.body ], [ 0, %for.body.preheader ]
+  %arrayidx = getelementptr inbounds i32, ptr %a, i64 %indvars.iv
+  %0 = load i32, ptr %arrayidx, align 4, !tbaa !28
+  %add = add i32 %0, %r.08
+  %indvars.iv.next = add nuw nsw i64 %indvars.iv, 1
+  %exitcond = icmp eq i64 %indvars.iv.next, %wide.trip.count
+  br i1 %exitcond, label %for.end.loopexit, label %for.body
+
+for.end.loopexit:
+  br label %for.end
+
+for.end:
+  %r.0.lcssa = phi i32 [ 0, %entry ], [ %add, %for.end.loopexit ]
+  ret i32 %r.0.lcssa</code></pre>
+          <p>
+            A <code>PHINode</code> is a "hung-off" user. It reserves one <code>Use*</code> slot in front of the object
+            and keeps its operands in a separate allocation that can be regrown, by 1.5 times with a floor of 2
+            (<code>llvm/lib/IR/Instructions.cpp:199-200</code>). Its incoming blocks are not operands: they are a
+            parallel array of raw <code>BasicBlock*</code> after the reserved <code>Use</code>s
+            (<code>llvm/include/llvm/IR/Instructions.h:2753-2755</code>). So <code>%add</code>'s use-list has exactly two
+            nodes, one inside each PHI's operand array: the header PHI <code>%r.08</code> and the exit PHI
+            <code>%r.0.lcssa</code>, and the blocks are on no use-list through the PHI
+            <span class="recon">reconstruction</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-def-use-web">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Who points at whom: <code>sum</code>'s <code>%s</code> and its six uses; a test input's <code>%add</code> and its two</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 330" style="min-width: 700px" role="img" aria-label="Two panels. Left: sum's alloca %s with a use-list of six Use nodes, each pointing to its user: the lifetime start call, the store of 0, the load %5, the store of %add, the load %7 and the lifetime end call. Right, labelled a test input and not sum: the instruction %add with a use-list of two Use nodes, one inside the hung-off operand array of the header PHI %r.08 and one inside that of the exit PHI %r.0.lcssa. Each PHI's incoming blocks sit in a separate array. The constant i32 0 is drawn grey, with operand pointers into it but no use-list back.">
+                <defs>
+                  <marker id="fig-p1-def-use-web-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p1-def-use-web-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="20" class="svg-lane">SUM, HAND-OVER MODULE (SYNTHESISED LISTING)</text>
+                <rect x="20" y="34" width="230" height="30" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="30" y="53" class="svg-sub">%s = alloca i32, align 4</text>
+                <text x="80" y="84" class="svg-note">UseList head</text>
+                <line x1="62" y1="64" x2="62" y2="91" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-def-use-web-purple)"/>
+                <rect x="34" y="94" width="56" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="62" y="109" class="svg-sub" text-anchor="middle">Use</text>
+                <line x1="62" y1="116" x2="62" y2="127" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-def-use-web-purple)"/>
+                <rect x="34" y="130" width="56" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="62" y="145" class="svg-sub" text-anchor="middle">Use</text>
+                <line x1="62" y1="152" x2="62" y2="163" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-def-use-web-purple)"/>
+                <rect x="34" y="166" width="56" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="62" y="181" class="svg-sub" text-anchor="middle">Use</text>
+                <line x1="62" y1="188" x2="62" y2="199" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-def-use-web-purple)"/>
+                <rect x="34" y="202" width="56" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="62" y="217" class="svg-sub" text-anchor="middle">Use</text>
+                <line x1="62" y1="224" x2="62" y2="235" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-def-use-web-purple)"/>
+                <rect x="34" y="238" width="56" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="62" y="253" class="svg-sub" text-anchor="middle">Use</text>
+                <line x1="62" y1="260" x2="62" y2="271" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-def-use-web-purple)"/>
+                <rect x="34" y="274" width="56" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="62" y="289" class="svg-sub" text-anchor="middle">Use</text>
+                <line x1="90" y1="105" x2="134" y2="105" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <line x1="90" y1="141" x2="134" y2="141" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <line x1="90" y1="177" x2="134" y2="177" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <line x1="90" y1="213" x2="134" y2="213" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <line x1="90" y1="249" x2="134" y2="249" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <line x1="90" y1="285" x2="134" y2="285" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <text x="140" y="109" class="svg-sub">call @llvm.lifetime.start.p0(ptr %s)</text>
+                <text x="140" y="145" class="svg-sub">store i32 0, ptr %s</text>
+                <text x="140" y="181" class="svg-sub">%5 = load i32, ptr %s</text>
+                <text x="140" y="217" class="svg-sub">store i32 %add, ptr %s</text>
+                <text x="140" y="253" class="svg-sub">%7 = load i32, ptr %s</text>
+                <text x="140" y="289" class="svg-sub">call @llvm.lifetime.end.p0(ptr %s)</text>
+                <text x="290" y="53" class="svg-note">Loads, stores, markers only:</text>
+                <text x="290" y="69" class="svg-note">SROA can promote it (Part 3).</text>
+
+                <line x1="530" y1="10" x2="530" y2="300" stroke="#deded9"/>
+
+                <text x="550" y="20" class="svg-lane">TEST INPUT, NOT SUM: REG-USAGE-DEBUG.LL</text>
+                <rect x="550" y="34" width="210" height="30" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="560" y="53" class="svg-sub">%add = add i32 %0, %r.08</text>
+                <text x="550" y="98" class="svg-sub">%r.08, header PHI:</text>
+                <rect x="550" y="106" width="90" height="26" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="595" y="123" class="svg-sub" text-anchor="middle">Use: %add</text>
+                <rect x="640" y="106" width="90" height="26" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="685" y="123" class="svg-sub" text-anchor="middle">Use: 0</text>
+                <text x="790" y="98" class="svg-sub">incoming blocks (raw pointers)</text>
+                <rect x="790" y="106" width="140" height="26" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="860" y="123" class="svg-sub" text-anchor="middle">%for.body</text>
+                <rect x="930" y="106" width="150" height="26" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="1005" y="123" class="svg-sub" text-anchor="middle">%for.body.preheader</text>
+
+                <text x="550" y="176" class="svg-sub">%r.0.lcssa, exit PHI:</text>
+                <rect x="550" y="186" width="90" height="26" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="595" y="203" class="svg-sub" text-anchor="middle">Use: 0</text>
+                <rect x="640" y="186" width="90" height="26" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="685" y="203" class="svg-sub" text-anchor="middle">Use: %add</text>
+                <text x="790" y="176" class="svg-sub">incoming blocks (raw pointers)</text>
+                <rect x="790" y="186" width="140" height="26" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="860" y="203" class="svg-sub" text-anchor="middle">%entry</text>
+                <rect x="930" y="186" width="150" height="26" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="1005" y="203" class="svg-sub" text-anchor="middle">%for.end.loopexit</text>
+
+                <path d="M560,64 L560,76 L540,76 L540,119 L547,119" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#fig-p1-def-use-web-purple)"/>
+                <path d="M610,132 L610,150 L700,150 L700,184" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#fig-p1-def-use-web-purple)"/>
+
+                <circle cx="640" cy="272" r="22" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="2 2"/>
+                <text x="640" y="276" class="svg-sub" text-anchor="middle">i32 0</text>
+                <path d="M685,132 L685,140 L760,140 L760,262 L664,268" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <line x1="595" y1="212" x2="626" y2="252" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <text x="676" y="300" class="svg-note">ConstantData: operands point in, no use-list</text>
+                <text x="676" y="316" class="svg-note">points back (LLVM 21 and later).</text>
+
+                <line x1="20" y1="316" x2="56" y2="316" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p1-def-use-web-purple)"/>
+                <text x="64" y="320" class="svg-sub">use-list link</text>
+                <line x1="180" y1="316" x2="216" y2="316" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-def-use-web-blue)"/>
+                <text x="224" y="320" class="svg-sub">Use.Parent / Use.Val</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Left: <code>sum</code>'s hand-over module, a synthesised listing <span class="recon">reconstruction</span>;
+              the six uses are drawn in program order, not list order. Right: a test input, not <code>sum</code>
+              (<code>reg-usage-debug.ll:82-98</code>) <span class="src">from the code</span>. A PHI's operands live in
+              its own array, its blocks in a second one, and the constant <code>0</code> knows nothing about who uses it.
+            </p>
+          </figure>
+
+          <p>
+            Applying the measured sizes to that test input gives a picture of a loop after optimisation. Each PHI is
+            168 bytes and the whole function 2,696, 41.9% of its instruction bytes being <code>Use</code>s. Output of
+            <code>lab/results/ir-core/footprint.py</code> over lines 73-98 <span class="recon">measured here</span>,
+            which assumes each PHI reserved exactly its incoming count; its last five lines:
+          </p>
+<pre><code>instructions: 15, operand Uses: 27, instruction bytes: 2064
+basic blocks: 5 x 80 = 400
+function object (+8 hung-off slot) + 2 Arguments: 232
+TOTAL (excluding malloc overhead, metadata, context-owned types/constants): 2696
+share of instruction bytes that are Use objects: 41.9%</code></pre>
+          <h3>Constants without a use-list</h3>
+          <p>
+            The constant <code>0</code> in both PHIs is a <code>ConstantInt</code>, a kind of <code>ConstantData</code>.
+            Since LLVM 21 <code>addUse</code> skips constant data entirely, so "who uses <code>i32 0</code>?" has no
+            answer. The API still looks as if it had one. <code>use_empty()</code> answers "empty" for a
+            <code>ConstantData</code> that is used, in every build; only the use iterators assert, and only in builds
+            with assertions (<code>llvm/include/llvm/IR/Value.h:344</code>, <code>:513-516</code>)
+            <span class="src">from the code</span>. The register carries this as <a href="../project/#D23">D23</a>,
+            class D, present in 23.1.5 through 23.1.7 and on main (8 Dec 2026).
+          </p>

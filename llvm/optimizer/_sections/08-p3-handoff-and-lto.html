@@ -1,0 +1,270 @@
+          <h2 id="p3-handoff-and-lto"><span class="secnum">{{S}}</span>The hand-off, the other levels, and the thin link</h2>
+          <p class="lede">
+            After c#128 the middle end is done with <code>sum</code>: 36 instructions in 8 blocks go to the code generator.
+            The new pass manager hands them over; by default the legacy one receives them. With <code>-flto=thin</code> the same O2 work is split in two, and a serial step in the linker,
+            the thin link, decides from summaries alone which bodies each module may import before the second half runs.
+          </p>
+          <h3>What codegen receives</h3>
+          <p>
+            The rest of the hand-off is below: the guard in
+            <code>entry</code>, the remainder's preheader with two PHIs that take either 0 or the vector results, the
+            shared exit, and the scalar loop with the flags IndVarSimplify and InstCombine wrote. Like the vector part it is
+            a reconstruction anchored on goldens, with test-style names; a release clang numbers its values, and
+            <code>clang -O2 -S -emit-llvm sum.c -o -</code> prints the real thing <span class="recon">reconstruction</span>. Of the
+            two lines marked <code>; no golden</code>, the brace has no anchor and the <code>declare</code> is tied only to
+            <code>llvm/include/llvm/IR/Intrinsics.td:2917</code>:
+          </p>
+<pre><code>entry:
+  %cmp4 = icmp sgt i32 %n, 0
+  br i1 %cmp4, label %for.body.preheader, label %for.cond.cleanup
+for.body.preheader7:
+  %indvars.iv.ph = phi i64 [ 0, %for.body.preheader ], [ %n.vec, %middle.block ]
+  %s.05.ph = phi i32 [ 0, %for.body.preheader ], [ %5, %middle.block ]
+  br label %for.body
+for.cond.cleanup:
+  %s.0.lcssa = phi i32 [ 0, %entry ], [ %5, %middle.block ], [ %add, %for.body ]
+  ret i32 %s.0.lcssa
+for.body:
+  %indvars.iv = phi i64 [ %indvars.iv.next, %for.body ], [ %indvars.iv.ph, %for.body.preheader7 ]
+  %s.05 = phi i32 [ %add, %for.body ], [ %s.05.ph, %for.body.preheader7 ]
+  %arrayidx = getelementptr inbounds nuw [4 x i8], ptr %a, i64 %indvars.iv
+  %6 = load i32, ptr %arrayidx, align 4, !tbaa !4
+  %add = add nsw i32 %6, %s.05
+  %indvars.iv.next = add nuw nsw i64 %indvars.iv, 1
+  %exitcond.not = icmp eq i64 %indvars.iv.next, %wide.trip.count
+  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !12
+}                                                        ; no golden
+declare i32 @llvm.vector.reduce.add.v4i32(&lt;4 x i32&gt;) #1   ; no golden
+attributes #1 = { nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none) }</code></pre>
+          <p>
+            The hand-off point is the end of <code>RunOptimizationPipeline</code>. For <code>-c</code>, clang then picks
+            a codegen pipeline in <code>clang/lib/CodeGen/BackendUtil.cpp:1252-1256</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>  if (CodeGenOpts.EnableNewPMCodeGen) {
+    RunCodegenPipelineNewPM(Action, OS, DwoOS, CGFT);
+  } else {
+    RunCodegenPipelineLegacy(Action, OS, DwoOS, CGFT);
+  }</code></pre>
+          <p>
+            <code>-fenable-new-pm-codegen</code> is a cc1-only flag and defaults to off, so <code>sum</code>'s
+            LoopStrengthReduce and CodeGenPrepare, <a href="../isel/#p4-ir-stage">Part 4's subject</a>, run under the
+            legacy manager. The new-PM codegen pipeline is not finished: at the pin <code>FuncletLayoutPass</code>, which it
+            schedules unconditionally, and <code>ImplicitNullChecksPass</code> are no-op stand-ins
+            (<a href="../project/#D85">D85</a>; fixed on main (<code>c4063048b3</code> and 1 more, #216965, 2026-08-19); not
+            in 23.1.5, 23.1.6 or 23.1.7). So are <code>StackMapLivenessPass</code> and the machine outliner
+            (<a href="../project/#D120">D120</a>): StackMapLiveness was ported on main by <code>72c655e140</code> (#247671,
+            2026-12-04; main only), and the outliner is still a stand-in on main (8 Dec 2026).
+          </p>
+          <h3>The same function at -O0, -O1 and -O3</h3>
+          <p>
+            At -O1 clang runs 108 executions, the golden's 110 minus LoopInterchange and the printer. LoopRotate and
+            IndVarSimplify still run, but the driver passes no <code>-vectorize-loops</code> below -O2, so LoopVectorize
+            only looks at loops that ask for it, and unrolling is off. <code>sum</code> reaches codegen as the scalar loop,
+            still carrying IRGen's <code>llvm.loop.unroll.disable</code> <span class="recon">reconstruction</span>. At -O0
+            clang runs six passes, none of which applies; <code>sum</code> is <code>optnone noinline</code>
+            anyway, and codegen gets IRGen's -O0 module, 28 instructions with every local in an alloca. It is 28, not 33,
+            because at -O0 IRGen emits neither the four lifetime calls nor the <code>for.cond.cleanup</code> block
+            (<a href="../clang/#p2-o-levels">Part 2</a>). At -O3 <code>sum</code> would leave in the -O2 shape
+            <span class="recon">reconstruction</span>. The O3 golden's 133 executions are O2's 130 plus exactly three
+            passes, CallSiteSplitting, ArgumentPromotion and ControlHeightReduction, which find no call site, no pointer
+            argument to promote and no profile. O3's other changes are parameters, none of which <code>sum</code>
+            reaches.
+          </p>
+          <h3>ThinLTO: the O2 pipeline cut in two</h3>
+          <p>
+            With <code>-flto=thin</code> each compile runs the pre-link pipeline. Its golden pins 87 executions: all of the
+            simplification half including the inliner walk, none of the optimisation half
+            (<code>llvm/test/Other/new-pm-thinlto-prelink-defaults.ll</code>, hand-written CHECK lines)
+            <span class="src">from the tests</span>. The post-link golden, <code>thinlto&lt;O2&gt;</code> (<code>new-pm-thinlto-postlink-defaults.ll</code>, hand-written CHECK lines), pins 124: it
+            starts at indirect-call promotion, skips the frontend cleanup and runs the inliner walk again. That log is not
+            what the linker runs. The <code>opt</code> alias passes no summary, while the linker passes the combined index,
+            so WholeProgramDevirt and LowerTypeTests also run there (<a href="../project/#D143">D143</a>).
+          </p>
+          <p>
+            Full LTO cuts in a different place. Its pre-link, <code>lto-pre-link&lt;O2&gt;</code>, is the whole per-module
+            pipeline, vectoriser included, less six passes and plus three, 127 executions. Among the dropped is
+            <code>EliminateAvailableExternally</code>, because bodies must survive for link-time inlining; the added are the
+            three required pre-link passes (<code>new-pm-defaults.ll:228-291</code>, hand-written CHECK lines) <span class="src">from the tests</span>. The link itself,
+            <code>lto&lt;O2&gt;</code>, is a different design of 90 executions: whole-module IPO first, an inliner with no
+            function simplification inside its walk, then flat function clean-up and the vector passes once more
+            (<code>llvm/test/Other/new-pm-lto-defaults.ll:34-168</code>, hand-written CHECK lines) <span class="src">from the tests</span>.
+          </p>
+          <p>
+            What links the halves is a summary the compile writes beside the bitcode. Per function it holds an instruction
+            count (computed once at compile time, and the only size measure the thin link has), one call edge per direct callee with a 3-bit hotness that is <code>Unknown</code>
+            whenever there is no profile count, the references, and flags. For <code>sum</code> that is one record with no
+            call edge and no reference, so its module imports nothing; another module that calls <code>sum</code> would
+            import it if the count fits the budget <span class="recon">reconstruction</span>.
+          </p>
+          <figure class="figure wide" id="fig-p3-thin-link">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Between the 87-pass pre-link run and the 124-pass post-link run</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1090 432" role="img" aria-label="ThinLTO from compile to code. Each compile runs the 87-pass pre-link pipeline and writes a summary record: instruction count, call edges, references, flags. For sum the record has no call edge and no reference, so its module imports nothing; a module that calls sum would import it if the count of sum fits the budget of 100. In the thin link, serial and over summaries only: the linker supplies resolutions; liveness is a flood fill from preserved symbols; import uses budgets 100, 70, 49, 34, 23 per level, times 10 on hot edges and 0 on cold; exports widen to what imported bodies call; exported locals are promoted to name.llvm.hash and made hidden; prevailing linkonce copies become weak and others available_externally. Then each backend, in parallel: renames and drops dead bodies, imports lazily as available_externally, runs the 124-pass post-link pipeline plus WholeProgramDevirt and LowerTypeTests, and generates code. Below: the link-time level is 2 in lld and gold, with lld generating code at 2 or 3 even at --lto-O0, 3 in libLTO&#39;s ThinLTO, and clang forwards a level only when the link line has -O; lto O1 runs only for a level-1 full-LTO link.">
+                <defs><marker id="fig-p3-thin-link-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <text x="22" y="22" class="svg-lane">COMPILE, THEN THE THIN LINK (SERIAL, OVER SUMMARIES ONLY)</text>
+                <rect x="22" y="40" width="140" height="92" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="30" y="60" class="svg-step">compile</text>
+                <text x="30" y="80" class="svg-sub">87-pass pre-link</text>
+                <text x="30" y="95" class="svg-sub">+ summary record:</text>
+                <text x="30" y="110" class="svg-sub">count, calls, refs</text>
+                <rect x="172" y="40" width="140" height="92" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="180" y="60" class="svg-step">resolutions</text>
+                <text x="180" y="80" class="svg-sub">from the linker:</text>
+                <text x="180" y="95" class="svg-sub">who prevails,</text>
+                <text x="180" y="110" class="svg-sub">who is visible</text>
+                <line x1="163" y1="86" x2="170" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="322" y="40" width="140" height="92" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="330" y="60" class="svg-step">liveness</text>
+                <text x="330" y="80" class="svg-sub">flood fill from</text>
+                <text x="330" y="95" class="svg-sub">preserved symbols</text>
+                <line x1="313" y1="86" x2="320" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="472" y="40" width="140" height="92" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="480" y="60" class="svg-step">import</text>
+                <text x="480" y="80" class="svg-sub">budget per level</text>
+                <text x="480" y="95" class="svg-sub">100, 70, 49, 34, 23</text>
+                <text x="480" y="110" class="svg-sub">hot ×10, cold ×0</text>
+                <line x1="463" y1="86" x2="470" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="622" y="40" width="140" height="92" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="630" y="60" class="svg-step">export</text>
+                <text x="630" y="80" class="svg-sub">widen to what</text>
+                <text x="630" y="95" class="svg-sub">imported bodies</text>
+                <text x="630" y="110" class="svg-sub">call or reference</text>
+                <line x1="613" y1="86" x2="620" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="772" y="40" width="140" height="92" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="780" y="60" class="svg-step">promote</text>
+                <text x="780" y="80" class="svg-sub">locals become</text>
+                <text x="780" y="95" class="svg-sub">name.llvm.&lt;hash&gt;,</text>
+                <text x="780" y="110" class="svg-sub">hidden</text>
+                <line x1="763" y1="86" x2="770" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="922" y="40" width="152" height="92" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="930" y="60" class="svg-step">prevailing</text>
+                <text x="930" y="80" class="svg-sub">linkonce → weak;</text>
+                <text x="930" y="95" class="svg-sub">other copies</text>
+                <text x="930" y="110" class="svg-sub">available_externally</text>
+                <line x1="913" y1="86" x2="920" y2="86" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <text x="1074" y="204" class="svg-lane" text-anchor="end">THEN EACH BACKEND (PARALLEL, ONE THREAD PER PHYSICAL CORE)</text>
+                <rect x="22" y="216" width="248" height="86" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="32" y="236" class="svg-step">set up the module</text>
+                <text x="32" y="256" class="svg-sub">rename promoted locals,</text>
+                <text x="32" y="271" class="svg-sub">drop dead bodies,</text>
+                <text x="32" y="286" class="svg-sub">apply linkages, internalize</text>
+                <rect x="290" y="216" width="248" height="86" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="300" y="236" class="svg-step">import lazily</text>
+                <text x="300" y="256" class="svg-sub">bodies arrive as</text>
+                <text x="300" y="271" class="svg-sub">available_externally</text>
+                <text x="300" y="286" class="svg-sub">(inline, never emit)</text>
+                <line x1="271" y1="259" x2="288" y2="259" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="558" y="216" width="248" height="86" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="568" y="236" class="svg-step">post-link pipeline</text>
+                <text x="568" y="256" class="svg-sub">124 passes: simplification</text>
+                <text x="568" y="271" class="svg-sub">runs a second time,</text>
+                <text x="568" y="286" class="svg-sub">+ WPD, LowerTypeTests</text>
+                <line x1="539" y1="259" x2="556" y2="259" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <rect x="826" y="216" width="248" height="86" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="836" y="236" class="svg-step">codegen</text>
+                <text x="836" y="256" class="svg-sub">one native object</text>
+                <text x="836" y="271" class="svg-sub">per module</text>
+                <line x1="807" y1="259" x2="824" y2="259" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <path d="M992.0,132 L992.0,190 L146.0,190 L146.0,214" fill="none" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-thin-link-a)"/>
+                <text x="22" y="152" class="svg-sub" style="fill:#3c6f97">sum.o: one record, no call edge, no reference</text>
+                <text x="22" y="168" class="svg-sub" style="fill:#3c6f97">→ its own module imports nothing</text>
+                <text x="472" y="152" class="svg-sub" style="fill:#a35f17">a module that calls sum imports it</text>
+                <text x="472" y="168" class="svg-sub" style="fill:#a35f17">if sum's count ≤ the budget (100 at depth 1)</text>
+                <rect x="22" y="322" width="1052" height="94" rx="4" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="34" y="342" class="svg-lane">THE LINK-TIME LEVEL FOLLOWS THE LINK COMMAND</text>
+                <text x="34" y="364" class="svg-sub">lld: IR level 2 by default; code generation at 2 or 3, even at --lto-O0 · gold plugin: 2 · libLTO ThinLTO: 3, aggressive codegen</text>
+                <text x="34" y="381" class="svg-sub">clang forwards -plugin-opt=O&lt;n&gt; only when the link line itself carries -O</text>
+                <text x="34" y="398" class="svg-sub">lto&lt;O1&gt;, 14 passes with no inlining, runs only for a full-LTO link at level 1</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Read from <code>llvm/lib/LTO/LTO.cpp</code>, <code>LTOBackend.cpp</code>,
+              <code>llvm/lib/Transforms/IPO/FunctionImport.cpp</code> and the lld, gold and libLTO option code at the pin.
+              The <code>sum</code> tags are a reconstruction; budgets are the <code>cl::opt</code> defaults.
+            </p>
+          </figure>
+          <p>
+            <code>LTO::run</code> works in a fixed order: dead-symbol analysis over the combined index, then any full-LTO
+            partition, then ThinLTO. Liveness is a flood fill from the symbols the linker's resolutions preserve. Import
+            then walks each module serially, starting from its live definitions with a budget of 100 instructions; every
+            function it takes is pushed with a smaller one,
+            <code>llvm/lib/Transforms/IPO/FunctionImport.cpp:1059-1073</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    auto GetAdjustedThreshold = [](unsigned Threshold, bool IsHotCallsite) {
+      // Adjust the threshold for next level of imported functions.
+      // The threshold is different for hot callsites because we can then
+      // inline chains of hot calls.
+      if (IsHotCallsite)
+        return Threshold * ImportHotInstrFactor;
+      return Threshold * ImportInstrFactor;
+    };
+
+    const auto AdjThreshold = GetAdjustedThreshold(Threshold, IsHotCallsite);
+
+    ImportCount++;
+
+    // Insert the newly imported function to the worklist.
+    Worklist.emplace_back(ResolvedCalleeSummary, AdjThreshold);</code></pre>
+          <p>
+            At the default factor of 0.7 the budgets run 100, 70, 49, 34, 23 down a call chain; a hot edge multiplies the
+            caller's budget by 10, a critical one by 100, and a cold one by 0. A function of exactly the budget is imported,
+            although the option's help says "less than N" (<a href="../project/#D112">D112</a>). Exports then widen to
+            whatever the imported bodies call or reference, an exported local is promoted, and prevailing
+            <code>linkonce</code> copies become <code>weak</code>. <code>llvm/test/Transforms/FunctionImport/funcimport.ll:59-69</code> shows the result in the
+            importing module (hand-written CHECK lines, recorded upstream) <span class="src">from the tests</span>; the
+            <code>declare</code> line is the test input:
+          </p>
+<pre><code>; INSTLIMDEF-DAG: Import referencestatics
+; INSTLIMDEF-DAG: define available_externally i32 @referencestatics(i32 %i) !guid !&#123;&#123;.*}} !thinlto_src_module ![[MOD:[0-9]+]] !thinlto_src_file ![[SRC:[0-9]+]] {
+; INSTLIM5-DAG: declare i32 @referencestatics(...)
+declare i32 @referencestatics(...) #1
+
+; The import of referencestatics will expose call to staticfunc that
+; should in turn be imported as a promoted/renamed and hidden function.
+; Ensure that the call is to the properly-renamed function.
+; INSTLIMDEF-DAG: Import staticfunc
+; INSTLIMDEF-DAG: %call = call i32 @staticfunc.llvm.
+; INSTLIMDEF-DAG: define available_externally hidden i32 @staticfunc.llvm.&#123;&#123;.*}} !guid !&#123;&#123;.*}} !thinlto_src_module ![[MOD:[0-9]+]] !thinlto_src_file ![[SRC:[0-9]+]] {</code></pre>
+          <p>
+            An imported body arrives <code>available_externally</code>: the inliner may use it, nothing emits it. A
+            promoted local is renamed <code>&lt;name&gt;.llvm.&lt;hash&gt;</code> and made hidden. That is why simplification
+            runs a second time: the imported bodies exist only after the thin link. Each backend then runs the post-link
+            pipeline in parallel, one thread per physical core in lld (Figure {{fig-p3-thin-link}}). The ThinLTO cache silently does nothing for a module without a hash, and
+            <code>opt -module-summary</code> writes none unless asked (<a href="../project/#D144">D144</a>).
+          </p>
+          <h3>The link-time level is the link command's</h3>
+          <p>
+            If you build with LTO, the compile's <code>-O3</code> does not reach the link unless the link line says
+            <code>-O3</code> too. clang forwards a <code>plugin-opt=O&lt;n&gt;</code> argument to the linker only when the
+            link command itself carries an <code>-O</code> (<code>clang/lib/Driver/ToolChains/CommonArgs.cpp:1124-1131</code>)
+            <span class="src">from the code</span>, so objects compiled at -O3 and linked without one get the linker's
+            default, level 2 (<a href="../project/#D142">D142</a>). <code>clang -flto=thin -fuse-ld=lld a.o b.o -###</code>
+            prints the link job without running it. lld's
+            own test pins that default. In <code>lld/test/ELF/lto/opt-level.ll</code>, RUN lines 9-10 (test input)
+            <span class="src">from the code</span> link with no level and check against the O2 prefix:
+          </p>
+<pre><code>; RUN: ld.lld -o %t2a -e main %t.o
+; RUN: llvm-nm %t2a | FileCheck --check-prefix=CHECK-O2 %s</code></pre>
+          <p>
+            Lines 34-35, hand-written CHECK lines that an upstream run satisfied, say what the prefixes mean:
+            <code>foo</code> survives at O0 and is inlined away at O2 <span class="src">from the tests</span>:
+          </p>
+<pre><code>; CHECK-O0: foo
+; CHECK-O2-NOT: foo</code></pre>
+          <p>
+            A link with no level behaves like <code>--lto-O2</code>. lld then code-generates at 2 or 3 even for
+            <code>--lto-O0</code>, where gold follows the IR level (<a href="../project/#D140">D140</a>); libLTO's ThinLTO
+            path defaults to level 3 with aggressive codegen (<a href="../project/#D141">D141</a>). <code>lto&lt;O1&gt;</code>,
+            whose golden is 14 entries with no inlining, runs only for a full-LTO link at level 1
+            (<a href="../project/#D118">D118</a>), and full LTO's "late" OpenMPOptCGSCC actually runs before the main
+            function pipeline (<a href="../project/#D115">D115</a>). lld reads a fat object's
+            <code>.llvm.lto</code> section only under <code>--fat-lto-objects</code>. And the attested 23.1.4 Linux release tarball ships no
+            <code>LLVMgold.so</code> (<code>release_lto_census.py</code>, a listing of its members, nothing run)
+            <span class="recon">measured here</span>, so <code>clang -flto</code> from it needs <code>-fuse-ld=lld</code>
+            (<a href="../project/#D234">D234</a>). The objects that come out of either path are
+            <a href="../machine-code/#p5-arrival">Part 5's</a>.
+          </p>
