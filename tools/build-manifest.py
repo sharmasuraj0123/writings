@@ -9,8 +9,9 @@ Every document folder with an index.html becomes one manifest entry:
     when it starts with "git/", section "docker" when it starts with "docker/",
     section "terraform" when it starts with "terraform/", section "kafka"
     when it starts with "kafka/", section "harbor" when it starts with
-    "harbor/", section "llvm" when it starts with "llvm/", or section "pubsub"
-    when it starts with "pubsub/"
+    "harbor/", section "llvm" when it starts with "llvm/", section "pubsub"
+    when it starts with "pubsub/", or section "platonic-representations" when
+    it starts with "platonic-representations/"
 
 The loader at research/index.html fetches the manifest at runtime, so a new
 log starts loading as soon as this script has run once:
@@ -93,7 +94,7 @@ def main() -> int:
         entry["date"] = previous.get(entry["path"], entry["date"])
         entries.append(entry)
 
-    # Root-level posts (and the chromium/, git/, docker/, terraform/, kafka/, harbor/, llvm/ and pubsub/ collections) are indexed by posts.json;
+    # Root-level posts (and the chromium/, git/, docker/, terraform/, kafka/, harbor/, llvm/, pubsub/ and platonic-representations/ collections) are indexed by posts.json;
     # mirror them here so the research log and the viewer never disagree.
     posts = json.loads((ROOT / "posts.json").read_text(encoding="utf-8")).get("posts", [])
     # posts.json carries the measured reading time (words ÷ 225, prose only); it wins.
@@ -116,14 +117,15 @@ def main() -> int:
                    else "kafka" if slug.startswith("kafka/")
                    else "harbor" if slug.startswith("harbor/")
                    else "llvm" if slug.startswith("llvm/")
-                   else "pubsub" if slug.startswith("pubsub/") else "research")
+                   else "pubsub" if slug.startswith("pubsub/")
+                   else "platonic-representations" if slug.startswith("platonic-representations/") else "research")
         entries.append({"slug": slug.split("/")[-1], "path": f"{slug}/", "section": section,
                         **meta_of(index), "date": post.get("published") or date_of(index),
                         "minutes": post.get("readingMinutes") or meta_of(index)["minutes"]})
         seen.add(f"{slug}/")
 
-    order = {"foundations": 0, "research": 1, "chromium": 2, "git": 3, "docker": 4, "terraform": 5, "kafka": 6, "harbor": 7, "llvm": 8, "pubsub": 9}
-    entries.sort(key=lambda e: (order.get(e["section"], 10), e["date"]))
+    order = {"foundations": 0, "research": 1, "chromium": 2, "git": 3, "docker": 4, "terraform": 5, "kafka": 6, "harbor": 7, "llvm": 8, "pubsub": 9, "platonic-representations": 10}
+    entries.sort(key=lambda e: (order.get(e["section"], 11), e["date"]))
     entries.reverse()  # newest first within a section; sections keep their blocks
 
     MANIFEST.write_text(json.dumps({"entries": entries}, indent=2) + "\n", encoding="utf-8")
