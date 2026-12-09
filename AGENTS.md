@@ -133,7 +133,10 @@ ARIA per the flagship.
    not guess), `thumbnail`, `attachments`.
 5. Add the `feed.xml` item (link/guid `https://quirq.ai/<slug>/`, RFC-822
    pubDate, description = one-line dek).
-6. Validate (§8). 7. Do not commit unless asked.
+6. Rebuild the landing-page search index: `python3 tools/build-search-index.py`
+   (writes `search-index.json`; the post is still found by title and topics
+   without it, but not by its body text).
+7. Validate (§8). 8. Do not commit unless asked.
 
 ## 8. Validation — run before calling any page done
 
