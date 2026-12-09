@@ -1,0 +1,137 @@
+          <h2 id="p4-model"><span class="secnum">{{S}}</span>Topics, subscriptions and a durable backlog</h2>
+          <p class="lede">
+            Every pub/sub system in this collection is defined by where it puts the buffer and who pays when a subscriber falls
+            behind. Redis and NATS core drop the subscriber; Postgres fails the publisher's commit; JetStream lets a log absorb
+            the gap. Google Cloud Pub/Sub is the managed, durable end of the range. It never disconnects anyone for being slow.
+            It keeps a backlog per subscription for days, and it hands each message out on a lease. A nack is a zero-second
+            lease. The Go client renews leases on a timer and sends acks on separate RPCs beside the stream, and those RPCs can
+            race. "Exactly once" exists, but it covers one subscription, one region and one message ID. This part reads the
+            client at <code>pubsub/v2.9.0</code> and the API protos, and every run was against Google's <code>pstest</code> fake.
+          </p>
+          <p>
+            Start with the API. It is two gRPC services on <code>pubsub.googleapis.com</code>: <code>Publisher</code>, which owns
+            topics and <code>Publish</code>, and <code>Subscriber</code>, which owns subscriptions, <code>Pull</code>,
+            <code>StreamingPull</code>, <code>Acknowledge</code>, <code>ModifyAckDeadline</code>, snapshots and <code>Seek</code>
+            (<code>pubsub.proto:48-49</code>, <code>:1245</code>) <span class="src">from the code</span>. There is no subject
+            grammar. A topic is named <code>projects/{project}/topics/{topic}</code>, 3 to 255 characters from a fixed alphabet,
+            starting with a letter and not with "goog"; there are no wildcards and no hierarchy (<code>pubsub.proto:957-962</code>).
+            Part 1's NATS subjects match on tokens. Here a name is just a name.
+          </p>
+          <p>
+            A message must carry non-empty data or at least one attribute. The server assigns <code>message_id</code> and
+            <code>publish_time</code>; the publisher must not set them, and the ID is unique only within its topic
+            (<code>pubsub.proto:1034-1035</code>, <code>:1052-1055</code>). One <code>PublishRequest</code> carries a batch of
+            messages for one topic, and the response returns one ID per message in request order (<code>pubsub.proto:1108</code>,
+            <code>:1113-1116</code>). That batch is the unit the client builds, as the next section shows.
+          </p>
+
+          <h3>A copy per subscription, a split per process</h3>
+          <p>
+            Fan-out happens at the subscription, not at the connection. Each subscription attached to a topic gets every message,
+            subject to its filter, and the subscription itself is the durable queue. A subscription with no push, BigQuery, Cloud
+            Storage or Bigtable config is a pull subscription (<code>pubsub.proto:1471-1474</code>) <span class="src">from the code</span>.
+            Two processes reading one pull subscription do not each get a copy. They split the work.
+            Figure {{fig-p4-f1}} draws both rules.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f1">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Copy per subscription, split per process</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 330" role="img" aria-label="A publisher sends to a topic. The topic copies each message into three subscriptions: a pull subscription, a push subscription that POSTs to an HTTPS endpoint, and a Cloud Storage export subscription that writes files. The pull subscription is read by two processes, which split its messages between them rather than each receiving every message.">
+                <defs>
+                  <marker id="fig-p4-f1-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">PUBLISH SIDE</text>
+                <text x="360" y="24" class="svg-lane">ONE COPY PER SUBSCRIPTION</text>
+                <text x="740" y="24" class="svg-lane">CONSUMERS</text>
+                <rect x="20" y="140" width="130" height="52" fill="#ffffff" stroke="#252525"/>
+                <text x="32" y="162" class="svg-step">publisher</text>
+                <text x="32" y="180" class="svg-sub">Publish RPC</text>
+                <rect x="190" y="130" width="130" height="72" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="202" y="154" class="svg-step">topic</text>
+                <text x="202" y="172" class="svg-sub">no queue of</text>
+                <text x="202" y="188" class="svg-sub">its own</text>
+                <line x1="150" y1="166" x2="186" y2="166" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <rect x="360" y="44" width="300" height="62" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="372" y="66" class="svg-step">pull subscription</text>
+                <text x="372" y="84" class="svg-sub">backlog 7 d default · leases</text>
+                <text x="372" y="99" class="svg-sub">optional attribute filter</text>
+                <rect x="360" y="136" width="300" height="62" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="372" y="158" class="svg-step">push subscription</text>
+                <text x="372" y="176" class="svg-sub">HTTPS POST · 102/200/201/202/204 = ack</text>
+                <text x="372" y="191" class="svg-sub">ack deadline = request timeout</text>
+                <rect x="360" y="228" width="300" height="62" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="372" y="250" class="svg-step">export subscription</text>
+                <text x="372" y="268" class="svg-sub">Cloud Storage files · BigQuery rows</text>
+                <text x="372" y="283" class="svg-sub">no client in the loop</text>
+                <line x1="320" y1="150" x2="356" y2="80" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <line x1="320" y1="166" x2="356" y2="166" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <line x1="320" y1="182" x2="356" y2="254" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <rect x="740" y="40" width="230" height="36" fill="#dfede5" stroke="#367f59"/>
+                <text x="752" y="63" class="svg-step">process 1 · m1, m3, m4</text>
+                <rect x="740" y="84" width="230" height="36" fill="#dfede5" stroke="#367f59"/>
+                <text x="752" y="107" class="svg-step">process 2 · m2, m5</text>
+                <line x1="660" y1="68" x2="736" y2="58" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <line x1="660" y1="86" x2="736" y2="102" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <rect x="740" y="148" width="230" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="752" y="171" class="svg-sub">HTTPS endpoint</text>
+                <line x1="660" y1="166" x2="736" y2="166" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <rect x="740" y="240" width="230" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="752" y="263" class="svg-sub">bucket or table</text>
+                <line x1="660" y1="258" x2="736" y2="258" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f1-data)"/>
+                <text x="740" y="140" class="svg-note">split, not copied</text>
+                <text x="20" y="318" class="svg-note">Documented: the publishing forwarder holds the list of subscriptions attached to the topic.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>pubsub.proto</code> and Google's architecture page. Adding a subscription adds a copy of every message;
+              adding a process to one pull subscription divides the work. The backlog lives in the subscription, so a slow consumer
+              makes it age rather than overflow.
+            </p>
+          </figure>
+
+          <p>
+            Push and export subscriptions take the client out of the loop. Push POSTs each message to an HTTPS endpoint, by default
+            as JSON (<code>PubsubWrapper</code>), or as raw data with attributes in HTTP headers (<code>NoWrapper</code>), optionally
+            with an OIDC token in <code>Authorization</code> (<code>pubsub.proto:1843-1845</code>, <code>:1796-1800</code>). BigQuery
+            subscriptions write rows; a message whose extra fields don't fit the schema stays in the backlog. Cloud Storage
+            subscriptions roll a new file after 1 to 10 minutes, a byte limit, or at least 1,000 messages
+            (<code>pubsub.proto:1906-1912</code>, <code>:2171-2183</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>How long the backlog waits</h3>
+          <p>
+            Unacked messages are kept 7 days from publish by default, configurable from 10 minutes to 31 days. With
+            <code>retain_acked_messages</code> the acked ones are kept too, which is what lets <code>Seek</code> replay them
+            (<code>pubsub.proto:1574-1588</code>). A topic can retain messages on its own, so a subscription can seek back into
+            that window (<code>:996-1006</code>). A subscription with no activity expires after 31 days by default
+            (<code>:1600-1607</code>). Deleting a topic leaves its subscriptions, whose <code>topic</code> becomes
+            <code>_deleted-topic_</code>. Detaching a subscription drops its backlog, and deleting one drops its messages at once
+            (<code>pubsub.proto:122-126</code>, <code>:134-136</code>, <code>:1299-1300</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The only content-based element is the filter. It matches attributes, never <code>data</code>
+            (<code>pubsub.proto:1610-1615</code>). Per Google's docs, filtered-out messages are acked automatically, a filter is at
+            most 256 bytes, supports <code>:</code>, <code>=</code>, <code>!=</code>, AND, OR, NOT and one function,
+            <code>hasPrefix</code>, and cannot be changed after creation <span class="src">from the docs</span>.
+          </p>
+
+          <h3>Where the copies live</h3>
+          <p>
+            Distribution is not in the API. The only knob is <code>MessageStoragePolicy</code>: it limits which regions may persist
+            messages, reroutes publishers outside them, and with <code>enforce_in_transit</code> fails operations in disallowed
+            regions instead (<code>pubsub.proto:147-162</code>). The rest is documentation. Per Google's architecture page, a
+            publishing forwarder persists each message to ⌈N/2⌉ of N clusters in one region before acking the publisher, holds the
+            list of subscriptions attached to the topic, and subscriber-side servers gather a topic's messages from every region
+            <span class="src">from the docs</span>. None of that was measured here. The published limits are also documentation:
+            10 MB per message, 1,000 messages and 10 MB per publish request, 100 attributes, 10 MBps per StreamingPull stream,
+            10,000 subscriptions per topic.
+          </p>
+          <p>
+            So the slow-subscriber answer is the backlog. Nothing is dropped and nobody is cut. Pressure comes from leases,
+            server-side outstanding limits, retry backoff and dead-lettering, which the next sections take one at a time.
+            First, the other end: how a message gets in.
+          </p>

@@ -1,0 +1,210 @@
+          <h2 id="p2-the-lock"><span class="secnum">{{S}}</span>The lock on "database 0"</h2>
+          <p>
+            Commit order across the instance does not come for free. A queue only shows commit order if entries go in in the order
+            transactions commit, and two backends committing at once would interleave. Postgres solves this with a lock that every
+            NOTIFYing transaction must take before it writes.
+          </p>
+          <p>
+            <code>CommitTransaction</code> calls <code>PreCommit_Notify</code> late in the pre-commit sequence, on purpose.
+            <code>backend/access/transam/xact.c:2381-2387</code>:
+          </p>
+<pre><code>	/*
+	 * Insert notifications sent by NOTIFY commands into the queue.  This
+	 * should be late in the pre-commit sequence to minimize time spent
+	 * holding the notify-insertion lock.  However, this could result in
+	 * creating a snapshot, so we must do it before serializable cleanup.
+	 */
+	PreCommit_Notify();</code></pre>
+          <p>
+            Inside, the function first assigns an XID if the transaction has none, outside any queue lock, and then takes the lock
+            (<code>async.c:1271-1296</code>). Its comment gives the reason and admits the shape. <code>async.c:1279-1296</code>:
+          </p>
+<pre><code>		/*
+		 * Serialize writers by acquiring a special lock that we hold till
+		 * after commit.  This ensures that queue entries appear in commit
+		 * order, and in particular that there are never uncommitted queue
+		 * entries ahead of committed ones, so an uncommitted transaction
+		 * can't block delivery of deliverable notifications.
+		 *
+		 * We use a heavyweight lock so that it'll automatically be released
+		 * after either commit or abort.  This also allows deadlocks to be
+		 * detected, though really a deadlock shouldn't be possible here.
+		 *
+		 * The lock is on "database 0", which is pretty ugly but it doesn't
+		 * seem worth inventing a special locktag category just for this.
+		 * (Historical note: before PG 9.0, a similar lock on "database 0" was
+		 * used by the flatfiles mechanism.)
+		 */
+		LockSharedObject(DatabaseRelationId, InvalidOid, 0,
+						 AccessExclusiveLock);</code></pre>
+          <p>
+            An AccessExclusive heavyweight lock on a shared object: every NOTIFYing transaction in the instance, in any database,
+            takes the same one. Then the writing begins, one page at a time. <code>async.c:1331-1344</code>:
+          </p>
+<pre><code>			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+			if (firstIteration)
+			{
+				queueHeadBeforeWrite = QUEUE_HEAD;
+				firstIteration = false;
+			}
+			asyncQueueFillWarning();
+			if (asyncQueueIsFull())
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("too many notifications in the NOTIFY queue")));
+			nextNotify = asyncQueueAddEntries(nextNotify);
+			queueHeadAfterWrite = QUEUE_HEAD;
+			LWLockRelease(NotifyQueueLock);</code></pre>
+          <p>
+            The lightweight <code>NotifyQueueLock</code> is taken and dropped per page. The heavyweight lock stays. Two lines in
+            this loop matter later. <code>queueHeadBeforeWrite</code> and <code>queueHeadAfterWrite</code> record the exact range
+            this transaction wrote, which 19 uses to skip listeners (§04); the code notes that without the heavyweight lock,
+            holding <code>NotifyQueueLock</code> across all insertions would keep that guarantee (<code>async.c:1305-1308</code>).
+            And the fill warning and the full check run here, in the publisher, before every page (§06). The ERROR is raised while
+            the transaction can still roll back <span class="src">from the code</span>.
+          </p>
+
+          <h3>What the lock is held across</h3>
+          <p>
+            "Till after commit" covers a lot. The order inside <code>CommitTransaction</code> is: <code>PreCommit_Notify</code>
+            (lock taken, pages written), <code>RecordTransactionCommit</code>, <code>ProcArrayEndTransaction</code>, release of
+            every heavyweight lock, then <code>AtCommit_Notify</code> (<code>xact.c:2387</code>, <code>:2423</code>,
+            <code>:2447</code>, <code>:2495-2497</code>, <code>:2513-2518</code>). <code>RecordTransactionCommit</code> is where the
+            commit record is flushed to WAL and where, with synchronous replication, the backend waits for the standby
+            (<code>xact.c:1548</code>, <code>:1609</code>). So the lock's hold time includes the WAL flush and the replication
+            wait, and every other NOTIFYing commit in the instance queues behind it <span class="src">from the code</span>.
+          </p>
+          <p>
+            The lab made that visible. With <code>synchronous_standby_names</code> naming a standby that did not exist, so every
+            commit waited forever, three sessions committed: A with a NOTIFY, B with a NOTIFY, C with a plain INSERT
+            (<code>run.sh lockwait</code>, <code>out_blocked_lock.txt</code>) <span class="recon">measured here</span>:
+          </p>
+<pre><code>(811219, 'IPC', 'SyncRep', 'COMMIT', 'object', 'pg_database', 0, 'AccessExclusiveLock', True)
+(811222, 'Lock', 'object', 'COMMIT', 'object', 'pg_database', 0, 'AccessExclusiveLock', False)
+(811223, 'IPC', 'SyncRep', 'COMMIT', None, None, None, None, None)</code></pre>
+          <p>
+            A waits for the standby and holds the lock on <code>pg_database</code> OID 0. B waits on <code>Lock/object</code>, the
+            lock not granted. C, with no NOTIFY, waits only for the standby. Figure {{fig-p2-f2}} draws the three lanes.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-f2">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Inside CommitTransaction: the notify lock spans the WAL flush and the replication wait</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 330" role="img" aria-label="Three lanes. Transaction A with NOTIFY runs PreCommit_Notify, taking the lock on database 0 and writing pages, then RecordTransactionCommit with WAL flush and SyncRep wait, then ProcArrayEndTransaction, release of locks, and AtCommit_Notify which signals listeners. The lock is held from PreCommit_Notify to the release. Transaction B with NOTIFY waits on Lock/object for that whole span and only then runs its own PreCommit_Notify. Transaction C with a plain INSERT waits only in SyncRep.">
+                <defs>
+                  <marker id="fig-p2-f2-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-f2-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="22" class="svg-lane">TIME →  (ORDER FROM xact.c, WIDTHS SCHEMATIC)</text>
+                <rect x="190" y="36" width="615" height="22" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 3"/>
+                <text x="200" y="52" class="svg-sub" fill="#765b98">AccessExclusiveLock on "database 0" held by A</text>
+                <text x="20" y="88" class="svg-step">A · NOTIFY</text>
+                <text x="20" y="104" class="svg-sub">then COMMIT</text>
+                <rect x="190" y="70" width="140" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="198" y="90" class="svg-step">PreCommit_Notify</text>
+                <text x="198" y="108" class="svg-sub">lock · write pages</text>
+                <rect x="340" y="70" width="220" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="348" y="90" class="svg-step">RecordTransactionCommit</text>
+                <text x="348" y="108" class="svg-sub">WAL flush · SyncRep wait</text>
+                <rect x="570" y="70" width="120" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="578" y="90" class="svg-step">ProcArrayEnd</text>
+                <text x="578" y="108" class="svg-sub">now visible</text>
+                <rect x="700" y="70" width="105" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="708" y="90" class="svg-step">release</text>
+                <text x="708" y="108" class="svg-sub">all locks</text>
+                <rect x="815" y="70" width="160" height="48" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="823" y="90" class="svg-step">AtCommit_Notify</text>
+                <text x="823" y="108" class="svg-sub">SIGUSR1 to listeners</text>
+                <line x1="330" y1="94" x2="338" y2="94" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <line x1="560" y1="94" x2="568" y2="94" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <line x1="690" y1="94" x2="698" y2="94" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <line x1="805" y1="94" x2="813" y2="94" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <text x="20" y="178" class="svg-step">B · NOTIFY</text>
+                <text x="20" y="194" class="svg-sub">then COMMIT</text>
+                <rect x="220" y="160" width="585" height="48" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="230" y="180" class="svg-step">waits in LockSharedObject</text>
+                <text x="230" y="198" class="svg-sub">wait_event Lock/object · measured</text>
+                <rect x="815" y="160" width="160" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="823" y="180" class="svg-step">PreCommit_Notify</text>
+                <text x="823" y="198" class="svg-sub">its turn</text>
+                <line x1="805" y1="122" x2="805" y2="156" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f2-st)"/>
+                <text x="20" y="268" class="svg-step">C · INSERT</text>
+                <text x="20" y="284" class="svg-sub">no NOTIFY</text>
+                <rect x="190" y="250" width="140" height="48" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="198" y="270" class="svg-step">pre-commit</text>
+                <text x="198" y="288" class="svg-sub">no notify lock</text>
+                <rect x="340" y="250" width="220" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="348" y="270" class="svg-step">RecordTransactionCommit</text>
+                <text x="348" y="288" class="svg-sub">SyncRep wait only · measured</text>
+                <line x1="330" y1="274" x2="338" y2="274" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <text x="600" y="280" class="svg-note">group commit can batch C with other INSERTs</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              The order is from <code>xact.c</code>; the wait states are from one lab run with an unreachable synchronous standby.
+              A NOTIFYing commit holds everyone else's NOTIFY for its whole commit, flush and replication included, and signals
+              listeners only after letting go.
+            </p>
+          </figure>
+
+          <h3>What it costs</h3>
+          <p>
+            Group commit lets concurrent transactions share one WAL flush. A transaction that holds the notify lock across its flush
+            cannot share it with another NOTIFYing transaction, because that one is still waiting for the lock. pgbench measured the
+            difference: an INSERT script, and the same script plus a NOTIFY, no listeners, 1 and 4 clients, one 5 s run each
+            (<code>bench.sh</code>, <code>out_bench.txt</code>) <span class="recon">measured here</span>.
+          </p>
+
+          <figure class="figure" id="fig-p2-f6">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">pgbench transactions per second: INSERT vs INSERT plus NOTIFY, 1 and 4 clients</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 700 330" role="img" aria-label="Horizontal bars. With synchronous_commit on: INSERT 1,080 and 3,449 tps at 1 and 4 clients; with NOTIFY 1,057 and 1,413. With synchronous_commit off: INSERT 5,861 and 9,822; with NOTIFY 4,793 and 7,647.">
+                <text x="20" y="22" class="svg-lane">SYNCHRONOUS_COMMIT = ON</text>
+                <text x="20" y="48" class="svg-sub">1 client · INSERT</text>
+                <rect x="200" y="36" width="49" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="256" y="49" class="svg-num">1,080</text>
+                <text x="20" y="72" class="svg-sub">1 client · + NOTIFY</text>
+                <rect x="200" y="60" width="48" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="255" y="73" class="svg-num">1,057</text>
+                <text x="20" y="100" class="svg-sub">4 clients · INSERT</text>
+                <rect x="200" y="88" width="155" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="362" y="101" class="svg-num">3,449</text>
+                <text x="20" y="124" class="svg-sub">4 clients · + NOTIFY</text>
+                <rect x="200" y="112" width="64" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="271" y="125" class="svg-num">1,413</text>
+                <text x="20" y="166" class="svg-lane">SYNCHRONOUS_COMMIT = OFF</text>
+                <text x="20" y="192" class="svg-sub">1 client · INSERT</text>
+                <rect x="200" y="180" width="264" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="471" y="193" class="svg-num">5,861</text>
+                <text x="20" y="216" class="svg-sub">1 client · + NOTIFY</text>
+                <rect x="200" y="204" width="216" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="423" y="217" class="svg-num">4,793</text>
+                <text x="20" y="244" class="svg-sub">4 clients · INSERT</text>
+                <rect x="200" y="232" width="442" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="649" y="245" class="svg-num">9,822</text>
+                <text x="20" y="268" class="svg-sub">4 clients · + NOTIFY</text>
+                <rect x="200" y="256" width="344" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="551" y="269" class="svg-num">7,647</text>
+                <line x1="200" y1="30" x2="200" y2="280" stroke="#b8b8b1" stroke-width="1"/>
+                <text x="20" y="312" class="svg-note">Bars to scale (0 at the rule). One 5 s pgbench run per bar, loopback, 2 vCPU: relative only.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              With commits flushed, four clients bought INSERT 3.2 times the rate of one, and INSERT plus NOTIFY only 1.3 times.
+              Without the flush wait inside the lock, the gap mostly closes. Relative behaviour on one box, never capacity.
+            </p>
+          </figure>
+
+          <p>
+            The numbers in Figure {{fig-p2-f6}} are what the code predicts <span class="recon">reconstruction</span>: the NOTIFY
+            column cannot group its flushes, so its 4-client rate stays near the 1-client one, while turning off the flush wait
+            lets the lock pass quickly. No listener was connected; this cost is paid by publishers alone. The register has it as
+            <a href="../no-broker/#D28">D28</a>, class D, unchanged on master. The lock is also what makes §04 possible: because
+            only one sender writes at a time, it knows exactly which range of the queue it wrote.
+          </p>

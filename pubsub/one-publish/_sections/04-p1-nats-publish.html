@@ -1,0 +1,289 @@
+          <h2 id="p1-nats-publish"><span class="secnum">{{S}}</span>One PUB on a NATS server</h2>
+          <p>
+            NATS speaks a line protocol: <code>INFO</code>, <code>CONNECT</code>, <code>PUB</code> and <code>HPUB</code>,
+            <code>SUB</code>, <code>UNSUB</code>, <code>MSG</code> and <code>HMSG</code>, <code>PING</code>,
+            <code>PONG</code>, <code>+OK</code>, <code>-ERR</code>. A whole session can be typed by hand. One subscribe,
+            one publish and a ping, from the lab, with the client's bytes split one command per line <span class="recon">measured here</span>:
+          </p>
+<pre><code>client → server
+CONNECT {"verbose":false,"pedantic":false,"headers":true,"echo":true,"no_responders":true}\r\n
+SUB greet.* 1\r\n
+PUB greet.joe 5\r\nhello\r\n
+PING\r\n
+server → client (32 bytes)
+MSG greet.joe 1 5\r\nhello\r\nPONG\r\n</code></pre>
+          <p>
+            The <code>1</code> in <code>SUB greet.* 1</code> is a sid the client chose. It comes back in the
+            <code>MSG</code> line so the client can tell its subscriptions apart. The server greeted first with a
+            406-byte <code>INFO</code> line carrying <code>"max_payload":1048576</code>.
+          </p>
+          <p>
+            The parser is a byte-at-a-time state machine with one named state per prefix of every verb:
+            <code>OP_P</code>, <code>OP_PU</code>, <code>OP_PUB</code>, <code>PUB_ARG</code>, then
+            <code>MSG_PAYLOAD</code> (<code>nats-server/server/parser.go:60-103</code>). Every state accepts both cases, so
+            <code>pub</code> works. One parser serves clients, routes, gateways and leaf nodes; the first byte is gated by
+            connection kind, so a client that sends <code>RS+</code> gets a parse error. The payload is never walked.
+            Once the control line gives a size, the parser jumps over it (<code>parser.go:459-465</code>):
+          </p>
+<pre><code>				c.drop, c.as, c.state = 0, i+1, MSG_PAYLOAD
+				// If we don't have a saved buffer then jump ahead with
+				// the index. If this overruns what is left we fall out
+				// and process split buffer.
+				if c.msgBuf == nil {
+					i = c.as + c.pa.size - LEN_CR_LF
+				}</code></pre>
+          <p>
+            It checks only that <code>\r\n</code> follows at the declared length, so a payload may contain CRLF. When the
+            whole message is in the read buffer, a slice of that buffer goes straight to
+            <code>processInboundMsg</code>, with no copy <span class="src">from the code</span>.
+          </p>
+          <h3>Matching: a trie behind two caches</h3>
+          <p>
+            Subjects are dot-separated tokens. <code>*</code> matches exactly one token and <code>&gt;</code> one or more
+            trailing tokens, and only as a whole token: <code>foo*</code> is a literal. Each account has a
+            <code>Sublist</code>, a trie of levels. A level holds a hash map of literal children plus two dedicated
+            pointers, one for the <code>*</code> child and one for the <code>&gt;</code> child
+            (<code>sublist.go:93-105</code>). The match walks it (<code>nats-server/server/sublist.go:822-846</code>):
+          </p>
+<pre><code>func matchLevel(l *level, toks []string, results *SublistResult) {
+	var pwc, n *node
+	for i, t := range toks {
+		if l == nil {
+			return
+		}
+		if l.fwc != nil {
+			addNodeToResults(l.fwc, results)
+		}
+		if pwc = l.pwc; pwc != nil {
+			matchLevel(pwc.next, toks[i+1:], results)
+		}
+		n = l.nodes[t]
+		if n != nil {
+			l = n.next
+		} else {
+			l = nil
+		}
+	}
+	if n != nil {
+		addNodeToResults(n, results)
+	}
+	if pwc != nil {
+		addNodeToResults(pwc, results)
+	}</code></pre>
+          <p>
+            At each level it takes every <code>&gt;</code> subscriber, recurses into the <code>*</code> branch, then
+            follows the literal child. Cost grows with the wildcard branches along the subject's path, not with the
+            number of subscriptions <span class="src">from the code</span>. Figure {{p1-f4}} walks it for
+            <code>orders.eu.new</code>.
+          </p>
+
+          <figure class="figure wide" id="p1-f4">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The Sublist for five subscriptions, the walk for a publish of orders.eu.new, and the two caches in front of it</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 430" role="img" aria-label="A trie with a root level whose children are the literal orders and the star wildcard. Under orders are the literal eu, a star and a greater-than node; under eu is new, holding orders.eu.new and queue group workers; under orders star is new, holding orders.*.new; the greater-than node holds orders.>. Under the root star is another star, then a star holding *.*.*. The walk for orders.eu.new visits all four matching nodes, highlighted. To the right: the shared results cache of 1024 entries, the per-publisher L1 of 512 entries, and the genid counter that invalidates L1.">
+                <defs><marker id="p1-f4-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <text x="20" y="24" class="svg-lane">LEVEL 0</text>
+                <text x="210" y="24" class="svg-lane">LEVEL 1</text>
+                <text x="410" y="24" class="svg-lane">LEVEL 2</text>
+                <text x="610" y="24" class="svg-lane">LEVEL 3</text>
+
+                <rect x="20" y="168" width="130" height="44" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="32" y="188" class="svg-step">root</text>
+                <text x="32" y="204" class="svg-sub">nodes, pwc, fwc</text>
+
+                <rect x="210" y="96" width="140" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-width="2"/>
+                <text x="222" y="119" class="svg-step">orders</text>
+                <rect x="210" y="300" width="140" height="36" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="222" y="323" class="svg-step">* (pwc)</text>
+
+                <rect x="410" y="40" width="140" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-width="2"/>
+                <text x="422" y="63" class="svg-step">eu</text>
+                <rect x="410" y="118" width="140" height="36" rx="4" fill="#ece6f3" stroke="#765b98" stroke-width="2"/>
+                <text x="422" y="141" class="svg-step">* (pwc)</text>
+                <rect x="410" y="196" width="140" height="50" rx="4" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <text x="422" y="216" class="svg-step">&gt; (fwc)</text>
+                <text x="422" y="234" class="svg-sub">psubs: orders.&gt;</text>
+                <rect x="410" y="300" width="140" height="36" rx="4" fill="#ece6f3" stroke="#765b98" stroke-width="2"/>
+                <text x="422" y="323" class="svg-step">* (pwc)</text>
+
+                <rect x="610" y="34" width="190" height="64" rx="4" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <text x="622" y="54" class="svg-step">new</text>
+                <text x="622" y="72" class="svg-sub">psubs: orders.eu.new</text>
+                <text x="622" y="88" class="svg-sub">qsubs: workers</text>
+                <rect x="610" y="118" width="190" height="46" rx="4" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <text x="622" y="138" class="svg-step">new</text>
+                <text x="622" y="155" class="svg-sub">psubs: orders.*.new</text>
+                <rect x="610" y="296" width="190" height="46" rx="4" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <text x="622" y="316" class="svg-step">* (pwc)</text>
+                <text x="622" y="333" class="svg-sub">psubs: *.*.*</text>
+
+                <path d="M150,182 L206,118" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <path d="M150,200 L206,314" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <path d="M350,108 L406,62" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <path d="M350,116 L406,134" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <path d="M350,124 L406,214" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <path d="M350,318 L406,318" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <path d="M550,58 L606,62" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <path d="M550,136 L606,140" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <path d="M550,318 L606,318" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#p1-f4-ctl)"/>
+                <text x="20" y="390" class="svg-note">Publish orders.eu.new: literal orders → eu → new; the * at level 1 → * → *; at level 2 the</text>
+                <text x="20" y="408" class="svg-note">&gt; node is collected and the * branch tried for "new". Orange: the four nodes that match.</text>
+
+                <text x="850" y="24" class="svg-lane">IN FRONT OF THE TRIE</text>
+                <rect x="850" y="40" width="210" height="84" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="862" y="60" class="svg-step">L1, per publisher</text>
+                <text x="862" y="78" class="svg-sub">subject → result</text>
+                <text x="862" y="94" class="svg-sub">≤ 512, evicts 33</text>
+                <text x="862" y="110" class="svg-sub">reset if genid moved</text>
+                <rect x="850" y="146" width="210" height="84" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="862" y="166" class="svg-step">results cache</text>
+                <text x="862" y="184" class="svg-sub">shared, per account</text>
+                <text x="862" y="200" class="svg-sub">≤ 1024, swept to 256</text>
+                <text x="862" y="216" class="svg-sub">patched on insert</text>
+                <rect x="850" y="252" width="210" height="64" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="862" y="272" class="svg-step">genid</text>
+                <text x="862" y="290" class="svg-sub">+1 on any SUB/UNSUB</text>
+                <text x="862" y="306" class="svg-sub">anywhere in the account</text>
+                <path d="M955,124 L955,146" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" fill="none"/>
+                <path d="M955,230 L955,252" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" fill="none"/>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Four subscriptions match and two branches die. In the lab, 3,000 publishes on this subject reached each of
+              the four exactly 3,000 times, <code>orders.*</code> and <code>orders.eu</code> never, and the literal
+              <code>or*ders.eu.new</code> never <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <p>
+            Two caches sit in front. The Sublist keeps a shared results cache of up to 1,024 subjects; past that, a
+            goroutine deletes arbitrary entries down to 256. On insert the cache is patched, not flushed; on remove the
+            affected entries are deleted. A miss walks the trie and stores the result under the write lock, so misses
+            serialise. Every publishing connection also keeps its own L1 of up to 512 subjects, validated against the
+            account's generation counter (<code>nats-server/server/client.go:4663-4670</code>):
+          </p>
+<pre><code>	genid := atomic.LoadUint64(genidAddr)
+	if genid == c.in.genid &amp;&amp; c.in.results != nil {
+		r, ok = c.in.results[string(c.pa.subject)]
+	} else {
+		// Reset our L1 completely.
+		c.in.results = make(map[string]*SublistResult)
+		c.in.genid = genid
+	}</code></pre>
+          <p>
+            <code>genid</code> moves on every insert or remove anywhere in the account. So any subscribe or unsubscribe
+            empties every publisher's L1 on its next publish (<a href="../no-broker/#D12">D12</a>, class D), and
+            a disconnect drops the whole shared cache too (<code>sublist.go:996-1012</code>). Under subscription churn the
+            caches stay cold <span class="src">from the code</span>.
+          </p>
+          <p>
+            Queue groups are the JMS queue inside the topic. A match returns plain subscribers and, separately, one slice
+            per queue name. Exactly one member of each group gets the message, picked at random and weighted by how many
+            members a remote server stands for (<code>sublist.go:742-762</code>). In the lab a three-member
+            <code>workers</code> group, two exact members and one on <code>orders.&gt;</code>, split 3,000 publishes
+            1,021 / 975 / 1,004 <span class="recon">measured here</span>. A cluster adds no local preference for client
+            publishes: 3,000 publishes from a server hosting two of three members still sent 1,018 to the member on
+            another server (<a href="../no-broker/#D9">D9</a>).
+          </p>
+          <h3>Delivery: two appends, then a signal</h3>
+          <p>
+            For each plain subscriber the server formats a fresh <code>MSG</code> control line, because the sid differs
+            per subscriber; the payload is not re-encoded. Then it appends both to the subscriber's outbound list
+            (<code>nats-server/server/client.go:4108-4110</code>):
+          </p>
+<pre><code>	// Queue to outbound buffer
+	client.queueOutbound(mh)
+	client.queueOutbound(msg)</code></pre>
+          <p>
+            <code>queueOutbound</code> copies into pooled buffers of 512 B, 4 KiB or 64 KiB, so each subscriber holds its
+            own copy of the payload. This runs on the publisher's readLoop goroutine, under the subscriber's lock. No
+            socket write happens here. The subscriber joins the publisher's set of pending clients, and when the read
+            ends the readLoop signals each one's writeLoop. A writeLoop waits a little to coalesce, then writes with
+            <code>writev</code> in batches of up to 1,024 buffers, setting the write deadline per batch
+            (<code>client.go:1439-1466</code>, <code>:1893-1915</code>) <span class="src">from the code</span>.
+            Figure {{p1-f5}} lays the goroutines out.
+          </p>
+
+          <figure class="figure wide" id="p1-f5">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One PUB across goroutines: the publisher's readLoop does the matching and copying; each subscriber's writeLoop does the writing</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 360" role="img" aria-label="Swimlane with four lanes. Publisher readLoop: parse PUB and skip the payload, match through L1 then Sublist, then for each subscriber build a MSG line and two queueOutbound appends under that subscriber's lock, add it to pcd, and at the end of the read signal every client in pcd. Subscriber A and B buffers receive the appends. Subscriber A and B writeLoops wake on the signal, coalesce and writev to their sockets.">
+                <defs>
+                  <marker id="p1-f5-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="p1-f5-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="p1-f5-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <rect x="0" y="40" width="1080" height="70" fill="#f7f7f5"/>
+                <rect x="0" y="190" width="1080" height="70" fill="#f7f7f5"/>
+                <text x="12" y="30" class="svg-lane">PUBLISHER READLOOP</text>
+                <text x="12" y="130" class="svg-lane">SUBSCRIBER OUTBOUND LISTS</text>
+                <text x="12" y="180" class="svg-lane">SUBSCRIBER WRITELOOPS</text>
+
+                <rect x="20" y="52" width="150" height="46" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="30" y="72" class="svg-step">1 parse PUB</text>
+                <text x="30" y="89" class="svg-sub">jump over payload</text>
+                <rect x="200" y="52" width="150" height="46" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="210" y="72" class="svg-step">2 match</text>
+                <text x="210" y="89" class="svg-sub">L1, else Sublist</text>
+                <rect x="380" y="52" width="250" height="46" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="390" y="72" class="svg-step">3 per subscriber, under its lock</text>
+                <text x="390" y="89" class="svg-sub">MSG line + queueOutbound ×2</text>
+                <rect x="660" y="52" width="150" height="46" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="670" y="72" class="svg-step">4 add to pcd</text>
+                <text x="670" y="89" class="svg-sub">pending clients</text>
+                <rect x="840" y="52" width="220" height="46" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="850" y="72" class="svg-step">5 end of read</text>
+                <text x="850" y="89" class="svg-sub">flushClients: signal each</text>
+                <path d="M170,75 L196,75" stroke="#252525" stroke-width="2.5" marker-end="url(#p1-f5-ctl)"/>
+                <path d="M350,75 L376,75" stroke="#252525" stroke-width="2.5" marker-end="url(#p1-f5-ctl)"/>
+                <path d="M630,75 L656,75" stroke="#252525" stroke-width="2.5" marker-end="url(#p1-f5-ctl)"/>
+                <path d="M810,75 L836,75" stroke="#252525" stroke-width="2.5" marker-end="url(#p1-f5-ctl)"/>
+
+                <rect x="380" y="136" width="120" height="26" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="390" y="153" class="svg-sub">A: MSG | hello</text>
+                <rect x="510" y="136" width="120" height="26" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="520" y="153" class="svg-sub">B: MSG | hello</text>
+                <path d="M440,98 L440,132" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f5-data)"/>
+                <path d="M570,98 L570,132" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f5-data)"/>
+
+                <rect x="660" y="202" width="190" height="46" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="670" y="222" class="svg-step">6 A wakes</text>
+                <text x="670" y="239" class="svg-sub">coalesce, writev</text>
+                <rect x="870" y="202" width="190" height="46" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="880" y="222" class="svg-step">6 B wakes</text>
+                <text x="880" y="239" class="svg-sub">coalesce, writev</text>
+                <path d="M900,98 L760,198" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#p1-f5-st)"/>
+                <path d="M960,98 L965,198" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#p1-f5-st)"/>
+                <path d="M440,162 L440,290 L700,290 L700,252" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#p1-f5-data)"/>
+                <path d="M570,162 L570,280 L930,280 L930,252" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#p1-f5-data)"/>
+                <text x="20" y="226" class="svg-note">Each writeLoop sleeps on a condition variable</text>
+                <text x="20" y="244" class="svg-note">and owns its socket; the deadline is per batch.</text>
+                <text x="20" y="330" class="svg-note">Thick black: sequence on one goroutine. Thin blue: bytes. Dashed purple: a flush signal (state change).</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The publisher pays for matching and copying; the subscriber's goroutine pays for the socket. That split is
+              why a slow subscriber can reach back and slow a publisher (§06) <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <p>
+            Cost on loopback was linear in plain subscribers. For 2,000 publishes of 16 bytes, time to PONG was 1.2 ms
+            with 1 subscriber, 5.4 ms with 10, 40.5 ms with 100 and 670 ms with 1,000, about 0.33 µs per delivery; a
+            1,000-member queue group took 5.3 ms <span class="recon">measured here</span>. That is a single run on its
+            own harness, so it is not set beside Redis's numbers in §03.
+          </p>
+          <p>
+            Ordering follows from the goroutines. One readLoop handles a connection's messages in order and appends them
+            in order to each subscriber's list, so one publisher to one subscriber is FIFO. Two publishers append
+            independently under the subscriber's lock, so two subscribers can see different interleavings
+            <span class="recon">reconstruction</span>. Order is per publisher connection, not global. Across a route it
+            survives one hop, because each account is pinned to one pooled route connection by an FNV-32a hash of its
+            name (<code>route.go:540-553</code>).
+          </p>

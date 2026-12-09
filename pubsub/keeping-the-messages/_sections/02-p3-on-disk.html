@@ -1,0 +1,162 @@
+          <h2 id="p3-on-disk"><span class="secnum">{{S}}</span>What is on disk</h2>
+          <p>
+            "Stored" needs a shape before "acked" can mean anything. Every store, file or memory, implements one
+            <code>StreamStore</code> interface. Its write calls return a stream sequence. Its read calls are by sequence, or by
+            "the next or last message matching a subject filter from a start sequence" (<code>store.go:95-123</code>)
+            <span class="src">from the code</span>. That second kind of read is what consumers use, and it is why a consumer can be
+            a cursor rather than a queue. The two storage types carry odd constants, <code>FileStorage = 22</code> and
+            <code>MemoryStorage = 33</code> (<code>store.go:37-39</code>).
+          </p>
+          <p>
+            The memory store is a Go map from sequence to message, a subject tree of per-subject <code>SimpleState</code> (count,
+            first, last), and an AVL set of deleted sequences (<code>memstore.go:35-41</code>). The file store is the interesting
+            one.
+          </p>
+
+          <h3>Blocks, and two levels of subject index</h3>
+          <p>
+            A file store is a list of message blocks, <code>blks []*msgBlock</code>. Above them sits one stream-wide subject tree,
+            <code>psim</code>, that maps each subject to a <code>psi</code>: its total count and the first and last block index that
+            hold it. Each block keeps its own per-subject tree, <code>fss</code>, and a deleted-sequence set, <code>dmap</code>
+            (<code>filestore.go:172-176</code>, <code>:202-204</code>, <code>:250</code>, <code>:265</code>)
+            <span class="src">from the code</span>. A filtered read asks <code>psim</code> which blocks to open, then asks each
+            block's <code>fss</code> where in it to start. Deletes do not rewrite a block; they mark <code>dmap</code>.
+            Both trees are kept in step with every store and remove, so the cost of a subject filter is paid on write, once,
+            rather than by every consumer on every read <span class="recon">reconstruction</span>. That trade matters later: N
+            consumers mean N filtered reads of one stored copy.
+          </p>
+          <p>
+            Block size depends on retention. <code>filestore.go:373-392</code> sets <code>defaultLargeBlockSize</code> to 8 MB for
+            limits streams and <code>defaultMediumBlockSize</code> to 4 MB for work-queue and interest streams (and key-value
+            buckets). The floor is <code>FileStoreMinBlkSize = 32 * 1000</code>, which the source comments as "32kib"; it is
+            32,000 bytes <span class="src">from the code</span>. Streams that delete on ack get smaller blocks, so a fully consumed
+            block can be dropped sooner <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>One record</h3>
+          <p>
+            Each message is one record, little-endian. The writer states the layout in a comment before it builds it,
+            <code>filestore.go:7831-7834</code>:
+          </p>
+<pre><code>	// Format with no header
+	// total_len(4) sequence(8) timestamp(8) subj_len(2) subj msg hash(8)
+	// With headers, high bit on total length will be set.
+	// total_len(4) sequence(8) timestamp(8) subj_len(2) subj hdr_len(4) hdr msg hash(8)</code></pre>
+          <p>
+            The fixed part is <code>msgHdrSize = 22</code> bytes and the trailer is an 8-byte checksum
+            (<code>filestore.go:1171-1174</code>). The checksum is a HighwayHash-64 over sequence and timestamp, the subject, the
+            headers and the payload, in that order (<code>filestore.go:7864-7870</code>). The high bit of <code>total_len</code>,
+            <code>hbit = 1 &lt;&lt; 31</code>, says headers follow (<code>filestore.go:9246</code>). Record size is
+            <code>22 + subj + 4 + hdr + msg + 8</code> with headers, and drops the <code>4 + hdr</code> without
+            (<code>fileStoreMsgSizeRaw</code>, <code>filestore.go:10257-10264</code>).
+          </p>
+          <p>
+            Take the message the lab published in <code>lab3.py</code>: subject <code>ord.new</code>, one
+            <code>Nats-Msg-Id: o-1</code> header, payload <code>hello</code>. On the wire it was
+            <code>HPUB ord.new _INBOX.lab.2 30 35</code>: 30 header bytes, 35 total <span class="recon">measured here</span>. Its
+            record is 22 + 7 + 4 + 30 + 5 + 8 = 76 bytes. Figure {{fig-p3-f2}} lays those bytes out. The field values are computed
+            from the writer, not read back from a block file <span class="recon">reconstruction</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-f2">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One file-store record, 76 bytes, and the indexes that find it</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1100 330" role="img" aria-label="A byte ruler of one record: total_len 4 bytes 4C 00 00 80 with the header bit set, sequence 8 bytes 01 then zeros, timestamp 8 bytes, subject length 2 bytes 07 00, subject ord.new 7 bytes, header length 4 bytes 1E 00 00 00, headers 30 bytes, payload hello 5 bytes, HighwayHash-64 8 bytes. Below, the stream-wide psim tree maps subject ord.new to total, first block and last block; each block has its own fss tree and dmap of deleted sequences.">
+                <defs>
+                  <marker id="fig-p3-f2-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="22" class="svg-lane">RECORD · LITTLE-ENDIAN · WIDTHS ≈ BYTES (12 PX PER BYTE, HEADERS SHORTENED)</text>
+                <rect x="20" y="36" width="48" height="44" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="68" y="36" width="96" height="44" fill="#ffffff" stroke="#252525"/>
+                <rect x="164" y="36" width="96" height="44" fill="#ffffff" stroke="#252525"/>
+                <rect x="260" y="36" width="24" height="44" fill="#ffffff" stroke="#252525"/>
+                <rect x="284" y="36" width="84" height="44" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="368" y="36" width="48" height="44" fill="#ffffff" stroke="#252525"/>
+                <rect x="416" y="36" width="300" height="44" fill="#ece6f3" stroke="#765b98"/>
+                <rect x="716" y="36" width="60" height="44" fill="#dfede5" stroke="#367f59"/>
+                <rect x="776" y="36" width="96" height="44" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="26" y="54" class="svg-sub">len</text>
+                <text x="74" y="54" class="svg-sub">seq</text>
+                <text x="170" y="54" class="svg-sub">ts (ns)</text>
+                <text x="262" y="54" class="svg-sub">sl</text>
+                <text x="290" y="54" class="svg-sub">subj</text>
+                <text x="374" y="54" class="svg-sub">hlen</text>
+                <text x="422" y="54" class="svg-sub">hdr (30 bytes)</text>
+                <text x="722" y="54" class="svg-sub">msg</text>
+                <text x="782" y="54" class="svg-sub">hash</text>
+                <text x="26" y="72" class="svg-sub">4C…80</text>
+                <text x="74" y="72" class="svg-sub">01 00×7</text>
+                <text x="170" y="72" class="svg-sub">8 bytes</text>
+                <text x="262" y="72" class="svg-sub">07</text>
+                <text x="290" y="72" class="svg-sub">ord.new</text>
+                <text x="374" y="72" class="svg-sub">1E…</text>
+                <text x="422" y="72" class="svg-sub">NATS/1.0\r\nNats-Msg-Id: o-1\r\n\r\n</text>
+                <text x="722" y="72" class="svg-sub">hello</text>
+                <text x="782" y="72" class="svg-sub">HH-64</text>
+                <text x="20" y="100" class="svg-num">0</text>
+                <text x="62" y="100" class="svg-num">4</text>
+                <text x="156" y="100" class="svg-num">12</text>
+                <text x="250" y="100" class="svg-num">20</text>
+                <text x="276" y="100" class="svg-num">22</text>
+                <text x="358" y="100" class="svg-num">29</text>
+                <text x="406" y="100" class="svg-num">33</text>
+                <text x="704" y="100" class="svg-num">63</text>
+                <text x="766" y="100" class="svg-num">68</text>
+                <text x="862" y="100" class="svg-num">76</text>
+                <text x="890" y="54" class="svg-note">high bit of len:</text>
+                <text x="890" y="70" class="svg-note">headers present</text>
+                <line x1="68" y1="112" x2="776" y2="112" stroke="#367f59" stroke-width="1.5"/>
+                <text x="300" y="130" class="svg-sub">hashed: seq+ts, subj, hdr, msg (not len, sl, hlen)</text>
+                <text x="20" y="172" class="svg-lane">INDEXES</text>
+                <rect x="20" y="186" width="250" height="70" fill="#ece6f3" stroke="#765b98"/>
+                <text x="32" y="208" class="svg-step">psim (stream-wide)</text>
+                <text x="32" y="226" class="svg-sub">ord.new → {total, fblk, lblk}</text>
+                <text x="32" y="244" class="svg-sub">ord.old → {…}</text>
+                <rect x="360" y="186" width="200" height="110" fill="#ffffff" stroke="#252525"/>
+                <text x="372" y="208" class="svg-step">block 1</text>
+                <text x="372" y="226" class="svg-sub">fss: per-subject state</text>
+                <text x="372" y="244" class="svg-sub">dmap: deleted seqs</text>
+                <text x="372" y="262" class="svg-sub">records …</text>
+                <rect x="600" y="186" width="200" height="110" fill="#ffffff" stroke="#252525"/>
+                <text x="612" y="208" class="svg-step">block 2 (last)</text>
+                <text x="612" y="226" class="svg-sub">fss · dmap</text>
+                <text x="612" y="262" class="svg-sub">records …</text>
+                <line x1="270" y1="220" x2="356" y2="220" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p3-f2-s)"/>
+                <path d="M200,256 C200,316 680,316 690,300" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p3-f2-s)"/>
+                <text x="840" y="214" class="svg-sub">block size:</text>
+                <text x="840" y="232" class="svg-sub">8 MB limits</text>
+                <text x="840" y="250" class="svg-sub">4 MB interest / WQ</text>
+                <text x="840" y="268" class="svg-sub">floor 32,000 B</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Field order and sizes are from <code>filestore.go:7831-7878</code>; the values are computed for the lab's message, not
+              dumped from disk. The checksum covers what a reader trusts and skips the length fields, which are checked by
+              parsing. <code>psim</code> narrows a subject to a range of blocks; each block's <code>fss</code> finds it inside.
+            </p>
+          </figure>
+
+          <h3>Limits and discard</h3>
+          <p>
+            Retention has three values: limits, the default, keeps messages until a limit removes them; interest removes a
+            message once every known consumer has acked it; work-queue removes it when the first consumer acks
+            (<code>store.go:148-159</code>). They decide what an ack deletes, which
+            <a href="#p3-retention">a later section</a> takes one at a time.
+          </p>
+          <p>
+            Limits are the other bound: <code>max_msgs</code>, <code>max_bytes</code>, <code>max_age</code>,
+            <code>max_msgs_per_subject</code>, and a discard policy that says what happens at the edge. With the default
+            <code>DiscardOld</code> the store accepts the new message, then evicts the oldest. With <code>DiscardNew</code> it
+            refuses the new message once <code>MaxMsgs</code> or <code>MaxBytes</code> is reached, unless the message replaces
+            one under a per-subject limit (<code>memstore.go:265-277</code>, <code>store.go:161-170</code>)
+            <span class="src">from the code</span>. That refusal is one of the few places JetStream pushes back on a publisher:
+            store failures under limits come back as an error ack, while other I/O errors are only logged and mark the stream
+            with a write error (<code>stream.go:7495-7516</code>).
+          </p>
+          <p>
+            So a stream is block files of checksummed records, indexed twice by subject and bounded by limits. What it does not
+            say yet is when those bytes are safe. That is the next question.
+          </p>

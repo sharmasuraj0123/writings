@@ -1,0 +1,201 @@
+          <h2 id="p3-dedup"><span class="secnum">{{S}}</span>Msg-Id and the duplicate window, through a failover</h2>
+          <p>
+            A publisher that times out does not know whether its message was stored. If it retries, it may store it twice.
+            JetStream's answer is a header. Publish with <code>Nats-Msg-Id</code>, and a second publish with the same ID inside the
+            duplicate window is not stored; it gets an ack carrying the original sequence and <code>"duplicate": true</code>
+            (<code>stream.go:7126-7140</code>) <span class="src">from the code</span>. The lab's bytes
+            (<code>lab3.out</code>) <span class="recon">measured here</span>:
+          </p>
+<pre><code>S-&gt;C b'{"stream":"ORD","seq":1}'
+S-&gt;C b'{"stream":"ORD","seq":1,"duplicate": true}'</code></pre>
+          <p>
+            A retrying publisher learns where its first attempt landed. The docs build "Exactly Once publication and consumption"
+            on this plus the double ack of the next section, with the qualifier "(due to a loss of your acknowledgement)"
+            <span class="src">from the docs</span>. The window is where the bounds hide.
+          </p>
+
+          <h3>The window</h3>
+          <p>
+            <code>StreamDefaultDuplicatesWindow = 2 * time.Minute</code> (<code>stream.go:1935</code>). It is clamped down to
+            <code>MaxAge</code> when the stream's max age is shorter, and to an account limit if one is set; mirrors and sourcing
+            streams get no default window (<code>stream.go:2037-2052</code>). A window of zero disables dedup: IDs are never
+            recorded (<code>stream.go:5762-5766</code>). The state is an in-memory map from ID to <code>{id, seq, ts}</code> plus an
+            append-only array in arrival order, and a timer deletes entries older than the window from the front of the array
+            (<code>stream.go:596-597</code>, <code>:5710-5720</code>, <code>:814-818</code>) <span class="src">from the code</span>.
+            Nothing about that map is written to disk.
+          </p>
+
+          <h3>In a cluster: checked before the log</h3>
+          <p>
+            On an R3 stream the leader checks the ID before it proposes, in <code>processClusteredInboundMsg</code>, so a duplicate
+            never enters the RAFT log; the leader answers the duplicate ack itself (<code>jetstream_cluster.go:13710-13720</code>).
+            When it does propose, it records the ID at once with sequence 0, "staged", and fills in the real sequence when the
+            entry applies (<code>jetstream_batching.go:1072-1086</code>). A retry that arrives while the first proposal is still in
+            flight finds sequence 0 and is refused with error 10158, "duplicate message id is in process"
+            (<code>jetstream_batching.go:608-628</code>). Followers record every applied ID too, with its real sequence
+            (<code>stream.go:7536-7550</code>), so each replica holds its own copy of the map, built from the log it applied. On a
+            leader change the stream drops every staged ID from the tail of the array, so a proposal that never committed does not
+            block a retry on the new leader (<code>jetstream_cluster.go:6367-6380</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The hard case is a message that committed but whose leader died before answering. The publish ack is sent only by a
+            node that is leader at apply time, so that publisher never gets its ack; it sees a timeout or "no responders" and
+            retries. Whether the retry is caught depends on one ordering, <code>raft.go:6655-6662</code>:
+          </p>
+<pre><code>
+	// To send out our initial peer state.
+	// In our implementation this is equivalent to sending a NOOP-entry upon becoming leader.
+	// Wait for this message (and potentially more) to be applied.
+	// It's important to wait signaling we're leader if we're not up-to-date yet, as that
+	// would mean we're in a consistent state compared with the previous leader.
+	n.sendPeerState()
+	n.aflr = n.pindex</code></pre>
+          <p>
+            A new leader does not report <code>Leader()</code> until it has applied its own first entry, which means every earlier
+            entry in its log. Only then does the stream accept publishes. So the dead leader's committed-but-unacked messages are
+            in the new leader's dedup map before any retry is checked <span class="src">from the code</span>. That property dates
+            from <code>d35b6ad0</code>, "NRG: Mark n.Leader() when complete with applied floor" (2025-02-17, first tag v2.11.0).
+          </p>
+
+          <h3>Measured: a leader SIGKILL with ambiguous retries</h3>
+          <p>
+            Round 1's leader-kill run (<code>lab2.py</code>) killed the leader between two awaited publishes. All 2,000 messages
+            were stored once, but no retry hit an already-stored message: <code>duplicate-acks: 0</code>. Dedup was not exercised.
+            Round 2's <code>e1_ambiguous.py</code> fixed that. Twelve trials of 300 publishes with distinct IDs, fired from a
+            non-leader node and followed 0–5 ms later by SIGKILL of the stream leader; then every ID retried until acked
+            <span class="recon">measured here</span>. Figure {{fig-p3-f8}} sets the two tallies side by side.
+          </p>
+          <p>
+            Of 3,600 IDs, 1,292 had been replicated to a surviving follower before the kill but never got a first ack. Each of
+            those retries came back <code>duplicate: true</code> instead of making a second copy. Every ID whose first ack did
+            arrive also came back duplicate on retry (<code>first-ack-but-retry-new=0</code> in all 12 trials). The 1,143 IDs stored
+            new were the ones whose proposals died with the leader; whole trials 3, 6 and 8 were like that. Final check: 3,600
+            distinct IDs stored, one copy each, every one at the sequence its final ack named. The publish outage after the kill
+            was 4.8–7.5 s across the trials, with 83–126 <code>NoStreamResponseError</code> (the client's name for the 503 no
+            responders status) per trial. No 10158 conflict was seen, because the retries began only after the kill; that path
+            stays read from the code.
+          </p>
+
+          <h3>Measured: what restarts forget</h3>
+          <p>
+            Survivors keep the window. What loses it is a restart, because a restarted replica rebuilds its map only from messages
+            still in the store, <code>stream.go:1653-1691</code> (trimmed):
+          </p>
+<pre><code>	// We have some messages. Lookup starting sequence by duplicate time window.
+	sseq := mset.store.GetSeqFromTime(time.Now().Add(-mset.ddwin))
+	if sseq == 0 {
+		return
+	}
+
+	for seq := sseq; seq &lt;= state.LastSeq; seq++ {
+		// Jump over deleted sequences instead of loading each one.
+		sm, nseq, err := mset.store.LoadNextMsg(fwcs, true, seq, &amp;smv)</code></pre>
+          <p>
+            A message already removed by a work-queue or interest ack, by discard or by purge is not loaded, so its ID is not
+            restored. Replaying the RAFT log does not help either: on restart, entries at or below the store's last sequence are
+            skipped (<code>jetstream_cluster.go:6198-6205</code>), and the removed message is among them
+            <span class="src">from the code</span>. Round 1 showed this on one server: <code>order-42</code> came back
+            <code>duplicate=True</code> before a restart and was stored again as seq 2 after it, reproduced by the round-1 verifier
+            after both SIGTERM and SIGKILL. Round 2's <code>e2_restart_dedup.py</code> ran it on R3, Figure {{fig-p3-f4}}.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-f4">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One work-queue message, consumed, then retried after five different events (R3)</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1100 330" role="img" aria-label="Five rows. Each starts with publish seq 1 with a Msg-Id, then consume and ack, which removes the message while the ID stays in every replica's map; a retry before the event returns duplicate true. Then the event and the retry after it. Leader SIGKILL only: new leader after 6.6 s, retry duplicate seq 1. One follower restarted, then made leader: retry stored as seq 2. Rolling restart of all three: stored as seq 2. All three killed or terminated and restarted: stored as seq 2. Limits-retention control, message still stored, all three killed: duplicate seq 1.">
+                <defs>
+                  <marker id="fig-p3-f4-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="22" class="svg-lane">BEFORE THE EVENT (SAME IN EVERY ROW)</text>
+                <text x="520" y="22" class="svg-lane">EVENT</text>
+                <text x="860" y="22" class="svg-lane">RETRY AFTER</text>
+                <rect x="20" y="36" width="460" height="270" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="34" y="62" class="svg-step">publish seq 1, Msg-Id</text>
+                <text x="34" y="80" class="svg-sub">ID recorded on all 3 replicas</text>
+                <text x="34" y="122" class="svg-step">consume + ack</text>
+                <text x="34" y="140" class="svg-sub">work-queue: message removed</text>
+                <text x="34" y="158" class="svg-sub">ID still in every map</text>
+                <text x="34" y="200" class="svg-step">retry now</text>
+                <text x="34" y="218" class="svg-sub">duplicate=True, seq 1</text>
+                <text x="34" y="262" class="svg-note">limits control (bottom row):</text>
+                <text x="34" y="278" class="svg-note">ack does not remove it</text>
+                <line x1="250" y1="66" x2="250" y2="200" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f4-c)"/>
+                <rect x="510" y="40" width="320" height="44" fill="#ffffff" stroke="#252525"/>
+                <text x="522" y="58" class="svg-step">SIGKILL leader only</text>
+                <text x="522" y="76" class="svg-sub">new leader after 6.6 s, never restarted</text>
+                <rect x="850" y="40" width="230" height="44" fill="#dfede5" stroke="#367f59"/>
+                <text x="862" y="66" class="svg-step">duplicate, seq 1</text>
+                <rect x="510" y="94" width="320" height="44" fill="#ffffff" stroke="#252525"/>
+                <text x="522" y="112" class="svg-step">restart 1 follower, then it leads</text>
+                <text x="522" y="130" class="svg-sub">preferred-placement stepdown</text>
+                <rect x="850" y="94" width="230" height="44" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="862" y="120" class="svg-step">stored again, seq 2</text>
+                <rect x="510" y="148" width="320" height="44" fill="#ffffff" stroke="#252525"/>
+                <text x="522" y="166" class="svg-step">rolling restart, all 3</text>
+                <text x="522" y="184" class="svg-sub">SIGTERM one at a time, never all down</text>
+                <rect x="850" y="148" width="230" height="44" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="862" y="174" class="svg-step">stored again, seq 2</text>
+                <rect x="510" y="202" width="320" height="44" fill="#ffffff" stroke="#252525"/>
+                <text x="522" y="220" class="svg-step">SIGKILL or SIGTERM all 3</text>
+                <text x="522" y="238" class="svg-sub">then restart</text>
+                <rect x="850" y="202" width="230" height="44" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="862" y="228" class="svg-step">stored again, seq 2</text>
+                <rect x="510" y="256" width="320" height="44" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="522" y="274" class="svg-step">limits stream, SIGKILL all 3</text>
+                <text x="522" y="292" class="svg-sub">message still stored</text>
+                <rect x="850" y="256" width="230" height="44" fill="#dfede5" stroke="#367f59"/>
+                <text x="862" y="282" class="svg-step">duplicate, seq 1</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Green: the window held. Red: the retry was stored a second time, inside the 2-minute window. The rule behind every
+              row: the window is lost when the replica leading at retry time restarted after the message was removed. From
+              <code>e2.out</code>, one run per row, loopback.
+            </p>
+          </figure>
+
+          <p>
+            The rolling restart is the row operators should notice. No moment had all replicas down, yet the retry was stored again,
+            because every replica, including the one that led afterwards, had restarted since the message was consumed. One
+            restarted follower is enough if it later leads (<a href="../no-broker/#D37">D37</a>) <span class="recon">measured here</span>. Getting it to lead took
+            three preferred-placement stepdowns: two answered <code>success: true</code> and moved leadership elsewhere (<a href="../no-broker/#D90">D90</a>, not
+            investigated in code).
+          </p>
+
+          <figure class="figure" id="fig-p3-f8">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The bytes, and the two leader-kill tallies</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead>
+                  <tr><th>Token of <code>$JS.ACK.ORD.P.1.1.1.&lt;ts&gt;.0</code></th><th>Means (v1, the default)</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>ORD</code> · <code>P</code></td><td>stream · consumer</td></tr>
+                  <tr><td><code>1</code> · <code>1</code> · <code>1</code></td><td>delivery count · stream seq · consumer seq</td></tr>
+                  <tr><td><code>1796369686929648141</code> · <code>0</code></td><td>timestamp (ns) · messages still pending</td></tr>
+                  <tr><td>v2, behind <code>js_ack_fc_v2</code></td><td>adds domain and account hash before the stream; off at the pin</td></tr>
+                </tbody>
+              </table>
+              <table style="margin-top: 24px">
+                <thead>
+                  <tr><th>Leader SIGKILL run</th><th>Round 1, <code>lab2.py</code></th><th>Round 2, <code>e1_ambiguous.py</code></th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>IDs</td><td>2,000</td><td>3,600 (12 × 300)</td></tr>
+                  <tr><td>retries answered duplicate</td><td style="background: var(--orange-soft)">0: dedup not exercised</td><td style="background: var(--green-soft)">2,457, of which 1,292 never had a first ack</td></tr>
+                  <tr><td>stored twice / missing</td><td>0 / 0</td><td>0 / 0</td></tr>
+                  <tr><td>outage after kill</td><td>5.09 s, single run</td><td>4.8–7.5 s over 12 trials</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Top: the reply subject a consumer delivery carries (<code>lab3.out</code>), read in the next section. Bottom: round 1
+              proved no loss but no dedup; round 2 proved dedup across a leader kill. Loopback, 2 vCPU: outage times are relative.
+            </p>
+          </figure>

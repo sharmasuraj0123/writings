@@ -1,0 +1,2612 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="PostgreSQL LISTEN/NOTIFY taken apart, part 2 of Pub/sub, taken apart: NOTIFY as a commit-time write, the one SLRU queue, the lock on database 0, who gets woken in 18 vs 19, how a listener reads, what happens when the queue fills, and why no timeout frees a blocked listener."
+    />
+    <meta name="author" content="Suraj Sharma" />
+    <meta name="theme-color" content="#ffffff" />
+    <link rel="icon" href="../../assets/favicon.svg" />
+    <link rel="canonical" href="https://quirq.ai/pubsub/inside-the-transaction/" />
+    <meta property="og:title" content="Pub/sub inside a database: Postgres LISTEN/NOTIFY" />
+    <meta property="og:description" content="Part 2 of a five-part pub/sub teardown at PostgreSQL 19.0 (5c839a2a), compared with 18.7: one queue per instance, a global commit lock held across WAL flush, 19's direct advance of idle listeners (about 800 times less server CPU per NOTIFY with 1,000 idle bystanders, loopback, relative), and a full queue that fails the publisher's COMMIT. Relative numbers only." />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://quirq.ai/pubsub/inside-the-transaction/" />
+    <meta property="og:image" content="https://quirq.ai/assets/og.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Pub/sub inside a database: Postgres LISTEN/NOTIFY" />
+    <meta name="twitter:description" content="Postgres LISTEN/NOTIFY taken apart: a NOTIFY is a commit, the queue is shared by the instance, and when a listener stops reading the publisher pays." />
+    <title>Pub/sub inside a database: Postgres LISTEN/NOTIFY — XO Research</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --paper: #ffffff;
+        --paper-soft: #f7f7f5;
+        --paper-warm: #fff8ea;
+        --ink: #252525;
+        --ink-soft: #4f4f4b;
+        --ink-faint: #777772;
+        --line: #deded9;
+        --line-dark: #b8b8b1;
+        --orange: #d98226;
+        --orange-soft: #f7e3c8;
+        --green: #367f59;
+        --green-soft: #dfede5;
+        --blue: #3c6f97;
+        --blue-soft: #e0ebf2;
+        --purple: #765b98;
+        --purple-soft: #ece6f3;
+        --red: #ad4b43;
+        --red-soft: #f3dfdc;
+        --sans:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu,
+          Cantarell, "Helvetica Neue", Arial, sans-serif;
+        --serif:
+          "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino,
+          Georgia, serif;
+        --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        --text: 704px;
+        --middle: 1000px;
+        --page: 1120px;
+        --shadow: 0 12px 38px rgba(30, 30, 25, 0.08);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--paper);
+        font-family: var(--sans);
+        font-size: 17px;
+        line-height: 1.62;
+        text-rendering: optimizeLegibility;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: inherit;
+        text-decoration-color: rgba(37, 37, 37, 0.32);
+        text-underline-offset: 0.18em;
+      }
+
+      a:hover {
+        text-decoration-color: currentColor;
+      }
+
+      ::selection {
+        color: var(--ink);
+        background: #f7dcb8;
+      }
+
+      :focus-visible {
+        outline: 3px solid rgba(217, 130, 38, 0.58);
+        outline-offset: 3px;
+      }
+
+      .threadbar {
+        display: flex;
+        min-height: 58px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        padding: 0 18px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .thread-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+        color: var(--ink);
+        font-size: 14px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+
+      .xo-logo {
+        display: block;
+        width: 34px;
+        height: 34px;
+        flex: 0 0 auto;
+      }
+
+      .thread-status {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10px;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+      }
+
+      .masthead {
+        padding: clamp(64px, 9vw, 110px) 24px clamp(36px, 5vw, 56px);
+        border-bottom: 1px solid var(--line);
+      }
+
+      .masthead-inner {
+        max-width: var(--middle);
+        margin: 0 auto;
+      }
+
+      .kicker {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin: 0 0 24px;
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .kicker::before {
+        width: 34px;
+        height: 2px;
+        background: currentColor;
+        content: "";
+      }
+
+      .masthead h1 {
+        margin: 0 0 22px;
+        font: 500 clamp(40px, 6vw, 68px) / 1.02 var(--serif);
+        letter-spacing: -0.042em;
+        max-width: 880px;
+      }
+
+      .dek {
+        max-width: 720px;
+        margin: 0;
+        color: var(--ink-soft);
+        font-family: var(--serif);
+        font-size: clamp(18px, 2vw, 21px);
+        letter-spacing: -0.01em;
+        line-height: 1.56;
+      }
+
+      .masthead-byline {
+        margin: 22px 0 0;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11px;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+      }
+
+      .status-pill {
+        display: inline-block;
+        padding: 2.5px 9px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        background: var(--paper-soft);
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 9px;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+        vertical-align: middle;
+        margin-left: 10px;
+      }
+
+      main {
+        max-width: var(--middle);
+        margin: 0 auto;
+        padding: 0 24px 80px;
+      }
+
+      .prose {
+        max-width: var(--text);
+      }
+
+      .prose p {
+        margin: 0 0 1.25em;
+      }
+
+      .prose p.lede {
+        font-family: var(--serif);
+        font-size: 19.5px;
+        color: var(--ink-soft);
+      }
+
+      h2 {
+        margin: 2.6em 0 0.7em;
+        font: 600 clamp(26px, 3.4vw, 34px) / 1.18 var(--sans);
+        letter-spacing: -0.028em;
+        scroll-margin-top: 24px;
+      }
+
+      h2 .secnum {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 0.62em;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        margin-right: 12px;
+        vertical-align: 0.18em;
+      }
+
+      h3 {
+        margin: 2em 0 0.6em;
+        font: 650 20px/1.3 var(--sans);
+        letter-spacing: -0.015em;
+        scroll-margin-top: 24px;
+      }
+
+      code {
+        font-family: var(--mono);
+        font-size: 0.86em;
+        background: var(--paper-soft);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 0.08em 0.35em;
+        white-space: nowrap;
+      }
+
+      pre {
+        overflow-x: auto;
+        margin: 1.4em 0;
+        padding: 18px 20px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--paper-soft);
+        font-family: var(--mono);
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      pre code {
+        background: none;
+        border: 0;
+        padding: 0;
+        white-space: pre;
+      }
+
+      .toc {
+        margin: clamp(36px, 5vw, 54px) 0 0;
+        padding: 26px 28px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--paper-soft);
+        max-width: var(--text);
+      }
+
+      .toc-title {
+        margin: 0 0 14px;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .toc ol {
+        margin: 0;
+        padding: 0 0 0 1.4em;
+        columns: 2;
+        column-gap: 36px;
+        font-size: 14.5px;
+        line-height: 1.9;
+      }
+
+      .toc a {
+        text-decoration: none;
+      }
+
+      .toc a:hover {
+        text-decoration: underline;
+      }
+
+      @media (max-width: 640px) {
+        .toc ol {
+          columns: 1;
+        }
+      }
+
+      .figure {
+        margin: 2.2em 0;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        overflow: hidden;
+        box-shadow: var(--shadow);
+        max-width: var(--middle);
+      }
+
+      .figure-head {
+        display: flex;
+        align-items: baseline;
+        gap: 14px;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--line);
+        background: var(--paper-soft);
+      }
+
+      .figure-label {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      .figure-title {
+        margin: 0;
+        font-size: 14.5px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      .figure-body {
+        padding: 22px;
+        overflow-x: auto;
+      }
+
+      .figure-caption {
+        margin: 0;
+        padding: 14px 20px 16px;
+        border-top: 1px solid var(--line);
+        color: var(--ink-faint);
+        font-size: 13.5px;
+        line-height: 1.6;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+        line-height: 1.55;
+      }
+
+      th {
+        text-align: left;
+        padding: 9px 12px;
+        border-bottom: 2px solid var(--line-dark);
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      td {
+        padding: 9px 12px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: top;
+      }
+
+      tr:last-child td {
+        border-bottom: 0;
+      }
+
+      td code {
+        white-space: nowrap;
+      }
+
+      .stack {
+        display: grid;
+        gap: 8px;
+        font-family: var(--mono);
+        font-size: 12.5px;
+      }
+
+      .stack-row {
+        display: grid;
+        grid-template-columns: 190px 1fr;
+        gap: 8px;
+        align-items: stretch;
+      }
+
+      .stack-cell {
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 11px 14px;
+        background: var(--paper);
+      }
+
+      .stack-cell.head {
+        background: var(--paper-soft);
+        color: var(--ink-soft);
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+      }
+
+      .stack-cell.hl-blue { background: var(--blue-soft); }
+      .stack-cell.hl-green { background: var(--green-soft); }
+      .stack-cell.hl-purple { background: var(--purple-soft); }
+      .stack-cell.hl-orange { background: var(--orange-soft); }
+      .stack-cell.hl-red { background: var(--red-soft); }
+
+      @media (max-width: 640px) {
+        .stack-row {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .callout {
+        margin: 1.8em 0;
+        padding: 18px 22px;
+        border-left: 3px solid var(--orange);
+        border-radius: 0 8px 8px 0;
+        background: var(--paper-warm);
+        max-width: var(--text);
+        font-size: 15.5px;
+      }
+
+      .callout p {
+        margin: 0 0 0.8em;
+      }
+
+      .callout p:last-child {
+        margin-bottom: 0;
+      }
+
+      .callout .k {
+        color: var(--orange);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        display: block;
+        margin-bottom: 6px;
+      }
+
+      .tier-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 12px;
+      }
+
+      @media (max-width: 760px) {
+        .tier-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .tier-card {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 16px 18px;
+      }
+
+      .tier-card h4 {
+        margin: 0 0 4px;
+        font-size: 15px;
+        letter-spacing: -0.01em;
+      }
+
+      .tier-card .sub {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .tier-card p {
+        margin: 10px 0 0;
+        font-size: 13.5px;
+        color: var(--ink-soft);
+        line-height: 1.6;
+      }
+
+      .tier-card.ep { background: var(--blue-soft); }
+      .tier-card.se { background: var(--purple-soft); }
+      .tier-card.pr { background: var(--green-soft); }
+
+      /* ── Wide diagrams ─────────────────────────────────────── */
+
+      .figure.wide {
+        max-width: var(--page);
+        margin-left: calc((var(--text) - var(--page)) / 2);
+      }
+
+      @media (max-width: 1180px) {
+        .figure.wide {
+          max-width: 100%;
+          margin-left: 0;
+        }
+      }
+
+      .figure-body.plain {
+        padding: 0;
+      }
+
+      .figure svg {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+
+      .svg-lane { font: 600 11px var(--mono); fill: var(--ink-faint); letter-spacing: 0.06em; }
+      .svg-step { font: 500 12px var(--sans); fill: var(--ink); }
+      .svg-sub  { font: 400 10.5px var(--mono); fill: var(--ink-faint); }
+      .svg-num  { font: 700 10px var(--mono); fill: var(--orange); }
+      .svg-note { font: italic 11px var(--serif); fill: var(--ink-soft); }
+
+      /* ── Journey cards ─────────────────────────────────────── */
+
+      .journeys {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 12px;
+        margin: 1.8em 0;
+      }
+
+      @media (max-width: 700px) {
+        .journeys {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .jcard {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 15px 17px;
+        background: var(--paper-soft);
+      }
+
+      .jcard h4 {
+        margin: 0 0 3px;
+        font-size: 14.5px;
+        letter-spacing: -0.01em;
+      }
+
+      .jcard .who {
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 10px;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+      }
+
+      .jcard p {
+        margin: 9px 0 0;
+        font-size: 13px;
+        color: var(--ink-soft);
+        line-height: 1.55;
+      }
+
+      /* ── Measured-number strip ─────────────────────────────── */
+
+      .measured {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 1px;
+        margin: 1.8em 0;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        overflow: hidden;
+        background: var(--line);
+      }
+
+      @media (max-width: 760px) {
+        .measured {
+          grid-template-columns: repeat(2, 1fr);
+        }
+      }
+
+      .measured div {
+        background: var(--paper);
+        padding: 14px 16px;
+      }
+
+      .measured .n {
+        font-family: var(--mono);
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+
+      .measured .k {
+        margin-top: 5px;
+        color: var(--ink-faint);
+        font-size: 12px;
+        line-height: 1.45;
+      }
+
+      .footnote {
+        color: var(--ink-faint);
+        font-size: 13.5px;
+      }
+
+      .site-footer {
+        border-top: 1px solid var(--line);
+        padding: 26px 24px 54px;
+      }
+
+      .footer-inner {
+        max-width: var(--middle);
+        margin: 0 auto;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 11.5px;
+        letter-spacing: 0.03em;
+      }
+
+      .footer-inner a {
+        color: var(--ink-soft);
+      }
+      /* ── Reading chrome: progress bar, floating TOC, contents rail ──────
+         Standard blocks lifted from what-is-quirq/index.html (the flagship).
+         Keep selectors and values in sync with writings/AGENTS.md §5. */
+
+      .progress {
+        position: fixed;
+        inset: 0 auto auto 0;
+        z-index: 100;
+        width: 0;
+        height: 3px;
+        background: linear-gradient(
+          90deg,
+          var(--orange),
+          #e5b73f,
+          var(--green),
+          var(--blue),
+          var(--purple)
+        );
+      }
+
+      .floating-toc {
+        position: fixed;
+        top: 12px;
+        left: 12px;
+        z-index: 90;
+        visibility: hidden;
+        opacity: 0;
+        transform: translateY(-6px);
+        transition:
+          opacity 150ms ease,
+          transform 150ms ease,
+          visibility 150ms;
+      }
+
+      .floating-toc.visible {
+        visibility: visible;
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      .toc-button {
+        display: flex;
+        max-width: min(340px, calc(100vw - 24px));
+        min-height: 30px;
+        align-items: center;
+        gap: 9px;
+        padding: 5px 10px;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.96);
+        box-shadow: 0 3px 14px rgba(30, 30, 25, 0.08);
+        cursor: pointer;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+
+      .toc-button-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .toc-menu {
+        position: absolute;
+        top: 38px;
+        left: 0;
+        display: none;
+        width: min(340px, calc(100vw - 24px));
+        max-height: min(70vh, 560px);
+        padding: 7px;
+        overflow-y: auto;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.98);
+        box-shadow: var(--shadow);
+      }
+
+      .floating-toc.open .toc-menu {
+        display: grid;
+      }
+
+      .toc-menu a {
+        padding: 8px 10px;
+        border-radius: 3px;
+        color: var(--ink-soft);
+        font-size: 12px;
+        line-height: 1.3;
+        text-decoration: none;
+      }
+
+      .toc-menu a:hover,
+      .toc-menu a.active {
+        color: var(--ink);
+        background: var(--paper-soft);
+      }
+
+      .toc-parent {
+        font-weight: 700;
+      }
+
+      .toc-subsections {
+        display: grid;
+        gap: 1px;
+        margin: 2px 0 5px 12px;
+        padding-left: 8px;
+        border-left: 1px solid var(--line);
+      }
+
+      .toc-subsections a {
+        padding-top: 7px;
+        padding-bottom: 7px;
+        font-size: 11px;
+      }
+
+      .contents-rail {
+        position: fixed;
+        top: 88px;
+        left: 20px;
+        z-index: 70;
+        width: 154px;
+        max-height: calc(100vh - 108px);
+        padding-right: 8px;
+        overflow-y: auto;
+        visibility: hidden;
+        opacity: 0;
+        transform: translateX(-8px);
+        transition:
+          opacity 180ms ease,
+          transform 180ms ease,
+          visibility 180ms;
+      }
+
+      .contents-rail.visible {
+        visibility: visible;
+        opacity: 1;
+        transform: translateX(0);
+      }
+
+      .contents-rail-title {
+        margin: 0 0 12px;
+        color: var(--ink-faint);
+        font-family: var(--mono);
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .contents-rail nav {
+        display: grid;
+        gap: 2px;
+        padding-left: 12px;
+        border-left: 1px solid var(--line);
+      }
+
+      .contents-rail a {
+        position: relative;
+        padding: 5px 0;
+        color: var(--ink-faint);
+        font-size: 11px;
+        line-height: 1.3;
+        text-decoration: none;
+        transition: color 140ms ease;
+      }
+
+      .contents-rail a::before {
+        position: absolute;
+        top: 9px;
+        left: -15px;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: transparent;
+        content: "";
+      }
+
+      .contents-rail a:hover,
+      .contents-rail a.active {
+        color: var(--ink);
+      }
+
+      .contents-rail a.active::before {
+        background: var(--orange);
+      }
+
+      .contents-parent {
+        color: var(--ink-soft);
+        font-weight: 700;
+      }
+
+      .contents-subsections {
+        display: grid;
+        gap: 1px;
+        margin: 1px 0 4px 5px;
+        padding-left: 9px;
+        border-left: 1px solid var(--line);
+      }
+
+      .contents-subsections a {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        font-size: 10.5px;
+      }
+
+      .contents-subsections a::before {
+        top: 8px;
+        left: -12px;
+      }
+
+      /* Wide screens: hide the floating TOC, shift the article clear of the
+         fixed rail (rail column ends at 174px; 184px = rail + 10px gap). */
+      @media (min-width: 1180px) {
+        .floating-toc {
+          display: none;
+        }
+
+        main {
+          margin-right: 0;
+          margin-left: calc(184px + max(0px, (100vw - 184px - var(--middle)) / 2));
+        }
+      }
+
+      /* Between 1180 and 1319px the negative pull of .figure.wide would slide
+         under the rail; clamp it to the main column in that band. */
+      @media (min-width: 1180px) and (max-width: 1319px) {
+        .figure.wide {
+          max-width: 100%;
+          margin-left: 0;
+        }
+      }
+
+      /* Narrow screens: no rail; the floating TOC takes over. */
+      @media (max-width: 1179px) {
+        .contents-rail {
+          display: none;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+
+        *,
+        *::before,
+        *::after {
+          scroll-behavior: auto !important;
+          transition-duration: 0.01ms !important;
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+        }
+      }
+
+      @media print {
+        .progress,
+        .floating-toc,
+        .contents-rail,
+        .threadbar {
+          display: none !important;
+        }
+      }
+      /* epistemic badges — see j-space/ */
+      .src, .recon {
+        display: inline-block;
+        margin-left: 4px;
+        padding: 1.5px 7px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        font-family: var(--mono);
+        font-size: 9px;
+        font-weight: 400;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+        white-space: nowrap;
+        vertical-align: 2px;
+      }
+      .src { background: var(--paper-soft); color: var(--ink-faint); }
+      .recon { background: var(--paper-warm); border-color: var(--orange-soft); color: #a8641a; }
+      .prose ul, .prose ol { max-width: var(--text); }
+      .prose li { margin: 0.35em 0; }
+    </style>
+  </head>
+  <body>
+    <div class="progress" aria-hidden="true"></div>
+    <header class="threadbar">
+      <a class="thread-brand" href="../../" aria-label="Writings, home">
+        <svg class="xo-logo" viewBox="0 0 500 500" role="img" aria-label="XO">
+          <polyline points="36.99 165.84 118.47 247.31 31.16 334.61" fill="none" stroke="#000" stroke-width="15.38"></polyline>
+          <polyline points="328.12 165.06 246.65 246.53 333.95 333.84" fill="none" stroke="#83d63a" stroke-width="15.38"></polyline>
+          <polyline points="380.51 165.06 461.99 246.53 374.68 333.84" fill="none" stroke="#83d63a" stroke-width="15.38"></polyline>
+          <polyline points="244.91 165.84 163.44 247.31 250.74 334.61" fill="none" stroke="#000" stroke-width="15.38"></polyline>
+        </svg>
+        <span>Writings</span>
+      </a>
+      <span class="thread-status">Suraj Sharma · XO Labs</span>
+    </header>
+
+    <div class="floating-toc" aria-label="Floating contents">
+      <button
+        class="toc-button"
+        type="button"
+        aria-expanded="false"
+        aria-controls="toc-menu"
+      >
+        <span aria-hidden="true">☰</span>
+        <span class="toc-button-label">01 · NOTIFY is a commit</span>
+      </button>
+      <nav class="toc-menu" id="toc-menu" aria-label="Article sections">
+        <a class="toc-parent" href="#p2-notify-is-a-commit">01 · NOTIFY is a commit</a>
+        <a class="toc-parent" href="#p2-one-queue">02 · One queue for the whole instance</a>
+        <a class="toc-parent" href="#p2-the-lock">03 · The lock on "database 0"</a>
+        <a class="toc-parent" href="#p2-waking">04 · Who gets woken: 18 vs 19</a>
+        <a class="toc-parent" href="#p2-reading">05 · A listener reads only when idle</a>
+        <a class="toc-parent" href="#p2-full-queue">06 · When the queue fills, the publisher pays</a>
+        <a class="toc-parent" href="#p2-timeouts">07 · No timeout frees a blocked listener</a>
+        <a class="toc-parent" href="#p2-what-it-is-not">08 · Not durable, not replicated, not pooled, not private</a>
+        <a class="toc-parent" href="#p2-sources">09 · Sources</a>
+      </nav>
+    </div>
+
+    <aside class="contents-rail" aria-label="Contents">
+      <p class="contents-rail-title">Contents</p>
+      <nav aria-label="Article contents">
+        <a href="#p2-notify-is-a-commit">01 · NOTIFY is a commit</a>
+        <a href="#p2-one-queue">02 · One queue per instance</a>
+        <a href="#p2-the-lock">03 · The lock on database 0</a>
+        <a href="#p2-waking">04 · Who is woken: 18 vs 19</a>
+        <a href="#p2-reading">05 · Reads only when idle</a>
+        <a href="#p2-full-queue">06 · The publisher pays</a>
+        <a href="#p2-timeouts">07 · No timeout frees it</a>
+        <a href="#p2-what-it-is-not">08 · What it is not</a>
+        <a href="#p2-sources">09 · Sources</a>
+      </nav>
+    </aside>
+
+    <section class="masthead">
+      <div class="masthead-inner">
+        <p class="kicker">XO Labs · Languages & Tools</p>
+        <h1>Pub/sub inside a database: Postgres LISTEN/NOTIFY<span class="status-pill">Teardown</span></h1>
+        <p class="dek">
+          A NOTIFY is a row in the commit, not a message on a wire. It waits in a backend-local list until COMMIT, then goes into one shared queue for the whole instance under a global lock that serialises every NOTIFYing commit, WAL flush and replication wait included. That buys total commit order and costs the publisher: when one listener stops reading, there is no buffer to drop, so every publisher's COMMIT fails. This second part of a five-part teardown reads PostgreSQL 19.0 line by line against 18.7: who gets woken, how a listener reads, the two ways a stuck listener blocks, and why no session timeout frees it.
+        </p>
+        <p class="masthead-byline">Suraj Sharma · XO Labs · 4 December 2026 · Subject: <code>postgres@5c839a2a</code> (PostgreSQL 19.0), compared with 18.7 · Part 2 of 5 · Read from the source; measured where this machine allows</p>
+      </div>
+    </section>
+
+    <main>
+      <nav class="toc" aria-label="Article sections">
+        <p class="toc-title">Contents</p>
+        <ol>
+          <li><a href="#p2-notify-is-a-commit">NOTIFY is a commit</a></li>
+          <li><a href="#p2-one-queue">One queue for the whole instance</a></li>
+          <li><a href="#p2-the-lock">The lock on "database 0"</a></li>
+          <li><a href="#p2-waking">Who gets woken: 18 vs 19</a></li>
+          <li><a href="#p2-reading">A listener reads only when idle</a></li>
+          <li><a href="#p2-full-queue">When the queue fills, the publisher pays</a></li>
+          <li><a href="#p2-timeouts">No timeout frees a blocked listener</a></li>
+          <li><a href="#p2-what-it-is-not">Not durable, not replicated, not pooled, not private</a></li>
+          <li><a href="#p2-sources">Sources</a></li>
+        </ol>
+      </nav>
+
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              <span class="src">from the code</span> marks a fact read from the pinned source, cited as
+              <code>path:line</code>: PostgreSQL 19.0 (<code>REL_19_0</code>, <code>5c839a2a</code>) and, for comparison,
+              PostgreSQL 18.7 (<code>REL_18_7</code>, <code>f5c41f66</code>). Paths are relative to the <code>postgres/</code>
+              checkout; <code>async.c</code> alone means <code>src/backend/commands/async.c</code> at 19.0, and
+              <code>18.7 async.c</code> means the same file at 18.7. <span class="src">from the docs</span> marks the PostgreSQL
+              documentation (postgresql.org and the SGML at the pin) and, once, PgBouncer's feature map. <span class="recon">measured here</span> marks output from
+              both versions built from source and run on loopback on a shared 2-vCPU machine. Timings and rates show
+              relative behaviour, never capacity; single runs are called single runs. Nothing was crash-tested: the notify
+              queue is not durable by design, and no power loss was simulated. <span class="recon">reconstruction</span> marks a
+              judgement drawn from those sources rather than read in one place. Register ids such as D26 point at the
+              findings register in Part 5. Nothing here was reported upstream.
+            </p>
+            <p>
+              This is Part 2 of 5 of <a href="../">Pub/sub, taken apart</a>. <a href="../one-publish/">Part 1</a> follows one publish
+              through Redis and NATS core; <a href="../keeping-the-messages/">Part 3</a> keeps the messages in NATS JetStream;
+              <a href="../leases-and-acks/">Part 4</a> reads Google Cloud Pub/Sub's leases and acks; <a href="../no-broker/">Part 5</a>
+              removes the broker with gossipsub, compares all six systems, and ends with the findings register.
+            </p>
+          </div>
+
+          <h2 id="p2-notify-is-a-commit"><span class="secnum">01</span>NOTIFY is a commit</h2>
+          <p class="lede">
+            Publish/subscribe is one idea: address what a message is about, and let something in the middle decide who gets it.
+            Every system in this collection is defined by where it puts the buffer and who pays when a subscriber falls behind.
+            Postgres gives the strangest answer of the six. A NOTIFY is a write inside the publisher's transaction. At commit it
+            goes into one shared queue for the whole instance, under a global lock. That lock buys total commit order. It costs
+            serialised commits, and when any listener behind the head stops reading, there is no buffer to drop: the publisher's
+            COMMIT fails. <a href="../one-publish/">Part 1</a> showed brokers that cut the slow subscriber; this part shows a
+            database that refuses the publisher instead.
+          </p>
+          <p>
+            Start with what the statement does when it runs. Nothing leaves the backend. The header of <code>async.c</code>,
+            versioned "as of v19", says NOTIFY only appends to a backend-local list, and that the list is processed at transaction
+            end (<code>async.c:46-50</code>). Each NOTIFY allocates a <code>Notification</code> in
+            <code>CurTransactionContext</code>; the first one of a transaction or subtransaction starts a new list level
+            (<code>async.c:936-982</code>) <span class="src">from the code</span>. The rest of the function is a duplicate check.
+            <code>async.c:972-982</code>:
+          </p>
+<pre><code>		/* Now check for duplicates */
+		if (AsyncExistsPendingNotify(n))
+		{
+			/* It's a dup, so forget it */
+			pfree(n);
+			MemoryContextSwitchTo(oldcontext);
+			return;
+		}
+
+		/* Append more events to existing list */
+		AddEventToPendingNotifies(n);</code></pre>
+          <p>
+            "Identical" means byte equality of channel and payload: lengths first, then a <code>memcmp</code> of both strings with
+            their terminators (<code>async.c:3251-3252</code>). Below 16 pending events the check is a linear scan; at 16 the
+            backend builds a hash table and keeps the list for order (<code>async.c:489-495</code>). The documentation states the
+            same contract: delivery only if the transaction commits, identical pairs folded within one transaction, never across
+            two <span class="src">from the docs</span>.
+          </p>
+
+          <h3>What a listener sees</h3>
+          <p>
+            The lab ran each rule on PostgreSQL 19.0 with a Python listener (<code>run.sh semantics</code>, output in
+            <code>out_basic.txt</code>) <span class="recon">measured here</span>:
+          </p>
+<pre><code>before COMMIT, listener got: []
+after COMMIT, listener got: [('ch', 'a')]
+after ROLLBACK, listener got: []
+20x 'dup' + 'other' + 'dup' in one xact, listener got: [('ch', 'dup'), ('ch', 'other')]
+3 xacts each NOTIFY 'dup', listener got: [('ch', 'dup'), ('ch', 'dup'), ('ch', 'dup')]
+pg_notify 3,1,2,NULL in one xact, listener got: [('ch', '3'), ('ch', '1'), ('ch', '2'), ('ch', '')]
+savepoint test, listener got: [('ch', 'outer'), ('ch', 'inner-kept')]</code></pre>
+          <p>
+            Twenty-two NOTIFYs in one transaction arrive as two. Three transactions each sending <code>dup</code> arrive as three.
+            Order inside a transaction holds, and a NULL payload arrives as an empty string. A rolled-back savepoint drops only its
+            own NOTIFY: an aborted subtransaction's list is popped and discarded, and a committed one is merged into its parent
+            with duplicates removed (<code>async.c:2489-2496</code>). The practical edge is a per-row trigger that NOTIFYs the
+            same text for every row. The listener hears it once. The register has that as <a href="../no-broker/#D33">D33</a>,
+            class D, documented.
+          </p>
+          <p>
+            LISTEN and UNLISTEN are queued the same way, as actions in <code>CurTransactionContext</code>, but are not
+            de-duplicated: order matters when an <code>UNLISTEN *</code> sits between them, so the final per-channel intent is
+            computed at pre-commit (<code>async.c:1003-1006</code>). A NOTIFY followed by a LISTEN on the same channel in one
+            transaction delivers to the session itself at commit, which the code calls odd but historical
+            (<code>async.c:505-508</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>The statement and the function disagree</h3>
+          <p>
+            <code>pg_notify(channel, payload)</code> maps SQL NULLs to empty strings, refuses to run during recovery, and calls the
+            same <code>Async_Notify</code> as the statement (<code>async.c:866-879</code>). The arguments still differ in one way.
+            The statement's channel is an SQL identifier, so <code>NOTIFY MixedCase</code> folds to lower case; the function takes
+            a string and keeps it. In the lab a listener on <code>"MixedCase"</code> got only the function's message. Length goes
+            the same way: LISTEN silently truncated a 70-character identifier to 63 bytes, while <code>pg_notify</code> rejected
+            a 64-byte channel with 22023 <span class="recon">measured here</span>. That is
+            <a href="../no-broker/#D29">D29</a>. The payload limit, 7,999 bytes, is the subject of the next section.
+          </p>
+          <p>
+            Two-phase commit is refused outright: PREPARE TRANSACTION errors if the transaction did LISTEN, UNLISTEN or NOTIFY
+            (<code>async.c:1148-1152</code>). On a default server the user never sees that message. The lab got
+            <code>55000 prepared transactions are disabled</code> first, because <code>max_prepared_transactions</code> is 0
+            (<a href="../no-broker/#D34">D34</a>).
+          </p>
+
+          <h3>A publish costs a commit</h3>
+          <p>
+            Because a NOTIFY rides a transaction, its price is a commit. In the collection's cross-system harness, with one
+            subscriber and a pipelined single publisher, Redis completed about 400,000 PUBLISHes in 1.36 s and NATS 400,000 PUBs
+            in 0.97 s; Postgres completed 89,500 NOTIFY commits in 3.02 s, each one a WAL-flushed commit under default settings.
+            Single run, loopback, relative only <span class="recon">measured here</span>. Since PG 15 the signals are sent from
+            inside <code>CommitTransaction</code>, so a procedure that commits mid-call notifies other sessions at once, while
+            delivery to its own client still waits for the end of the command (commit <code>2e4eae87d0</code>). The rest of this
+            part follows that commit.
+          </p>
+
+          <h2 id="p2-one-queue"><span class="secnum">02</span>One queue for the whole instance</h2>
+          <p>
+            At commit the pending list goes into the queue. There is exactly one. The header of <code>async.c</code> says so in its
+            second rule (<code>async.c:21-25</code>):
+          </p>
+<pre><code> * 2. There is one central queue in disk-based storage (directory pg_notify/),
+ *	  with actively-used pages mapped into shared memory by the slru.c module.
+ *	  All notification messages are placed in the queue and later read out
+ *	  by listening backends.  The single queue allows us to guarantee that
+ *	  notifications are received in commit order.</code></pre>
+          <p>
+            One queue serves every database in the instance. Notifications are database-local only by filtering: each entry
+            carries the sender's database OID, and listeners in other databases skip it (<code>async.c:27-30</code>). So all
+            databases share one capacity. Matching is done by readers too. Every listening backend scans every entry, compares the
+            database OID, then its own channel list, and skips what does not match (<code>async.c:38-44</code>)
+            <span class="src">from the code</span>. The writer never decides who gets an entry; it decides only whom to wake,
+            which is §04.
+          </p>
+          <p>
+            The queue is an SLRU: pages handled by <code>slru.c</code>, Postgres's simple least-recently-used page cache module. It is
+            registered as <code>notify</code> in directory <code>pg_notify</code> with <code>notify_buffers</code> slots and
+            <code>SYNC_HANDLER_NONE</code> (<code>async.c:811-820</code>). Nothing is fsync'd and nothing is WAL-logged. At every
+            start, shared-memory init deletes the directory's contents: <code>SlruScanDirectory(NotifyCtl,
+            SlruScanDirCbDeleteAll, NULL)</code> (<code>async.c:852</code>). The header gives the reason in one line:
+            notifications "are not expected to survive database crashes" (<code>async.c:34-36</code>)
+            <span class="src">from the code</span>. No crash test was run here; none is needed to know the queue is gone after one.
+          </p>
+
+          <h3>An entry</h3>
+          <p>
+            An entry is a 16-byte header followed by two C strings. <code>async.c:216-223</code>:
+          </p>
+<pre><code>typedef struct AsyncQueueEntry
+{
+	int			length;			/* total allocated length of entry */
+	Oid			dboid;			/* sender's database OID */
+	TransactionId xid;			/* sender's XID */
+	int32		srcPid;			/* sender's PID */
+	char		data[NAMEDATALEN + NOTIFY_PAYLOAD_MAX_LENGTH];
+} AsyncQueueEntry;</code></pre>
+          <p>
+            The struct is declared at its maximum size, but entries are written at their real length:
+            <code>AsyncQueueEntryEmptySize</code> plus channel plus payload, rounded up to 4 bytes
+            (<code>async.c:2000-2005</code>). The XID is the top-level transaction's, which is why PreCommit_Notify assigns one if
+            the transaction had none. A reader needs it to decide whether the sender committed. There is no message id, no
+            sequence number and no timestamp.
+          </p>
+          <p>
+            Pages are filled to the last byte. When the next entry will not fit, the writer pads the rest of the page with a
+            dummy entry whose database is <code>InvalidOid</code>, so every reader skips it (<code>async.c:2012-2016</code>).
+            Since November 2025 the dummy also carries <code>InvalidTransactionId</code>, so VACUUM's XID freezer has nothing to
+            do with it (<code>async.c:2084-2093</code>) <span class="src">from the code</span>. The payload limit follows from the
+            page. <code>async.c:194-202</code>:
+          </p>
+<pre><code>/*
+ * Maximum size of a NOTIFY payload, including terminating NULL.  This
+ * must be kept small enough so that a notification message fits on one
+ * SLRU page.  The magic fudge factor here is noncritical as long as it's
+ * more than AsyncQueueEntryEmptySize --- we make it significantly bigger
+ * than that, so changes in that data structure won't affect user-visible
+ * restrictions.
+ */
+#define NOTIFY_PAYLOAD_MAX_LENGTH	(BLCKSZ - NAMEDATALEN - 128)</code></pre>
+          <p>
+            With 8,192-byte blocks and <code>NAMEDATALEN</code> 64, that is 8,000 bytes including the NUL, so the longest payload
+            is 7,999. The lab agreed: <code>payload 7999 bytes: OK</code>, <code>payload 8000 bytes: 22023 payload string too
+            long</code> <span class="recon">measured here</span>. A notification never spans two pages.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-f1">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">The one queue: SLRU pages from tail to head, entries from two databases, and a cursor per listener</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 420" role="img" aria-label="Five queue pages from tail to head. Entries from database app are blue, from database reports green, and grey dummy entries pad the ends of pages. Three listener cursors sit below: listener A in database app, behind on page 12; listeners B and C at the head on page 16. The tail is the minimum cursor, at listener A. Below, one entry is expanded: length, dboid, xid and srcPid, four bytes each, then the channel and payload strings and padding to four bytes.">
+                <defs><marker id="fig-p2-f1-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker></defs>
+                <text x="40" y="22" class="svg-lane">PG_NOTIFY: ONE SLRU QUEUE FOR EVERY DATABASE IN THE INSTANCE</text>
+                <text x="40" y="58" class="svg-sub">page 12</text>
+                <text x="224" y="58" class="svg-sub">page 13</text>
+                <text x="408" y="58" class="svg-sub">page 14</text>
+                <text x="592" y="58" class="svg-sub">page 15</text>
+                <text x="776" y="58" class="svg-sub">page 16</text>
+                <rect x="40" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="224" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="408" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="592" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="776" y="66" width="176" height="76" fill="#ffffff" stroke="#b8b8b1"/>
+                <rect x="44" y="84" width="54" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="49" y="108" class="svg-sub">orders</text>
+                <rect x="102" y="84" width="46" height="40" fill="#dfede5" stroke="#367f59"/>
+                <text x="107" y="108" class="svg-sub">sales</text>
+                <rect x="152" y="84" width="46" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="159" y="108" class="svg-sub">jobs</text>
+                <rect x="201" y="84" width="12" height="40" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <rect x="228" y="84" width="92" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="235" y="108" class="svg-sub">orders</text>
+                <rect x="324" y="84" width="72" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="331" y="108" class="svg-sub">orders</text>
+                <rect x="412" y="84" width="56" height="40" fill="#dfede5" stroke="#367f59"/>
+                <text x="419" y="108" class="svg-sub">sales</text>
+                <rect x="472" y="84" width="50" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="481" y="108" class="svg-sub">jobs</text>
+                <rect x="526" y="84" width="54" height="40" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="531" y="108" class="svg-sub">dummy</text>
+                <rect x="596" y="84" width="128" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="603" y="102" class="svg-sub">orders</text>
+                <text x="603" y="117" class="svg-sub">7,999-byte payload</text>
+                <rect x="728" y="84" width="36" height="40" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <rect x="780" y="84" width="46" height="40" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="787" y="108" class="svg-sub">jobs</text>
+                <rect x="830" y="84" width="54" height="40" fill="#dfede5" stroke="#367f59"/>
+                <text x="836" y="108" class="svg-sub">sales</text>
+                <text x="896" y="108" class="svg-sub">zeroed</text>
+                <line x1="150" y1="30" x2="150" y2="150" stroke="#d98226" stroke-width="2"/>
+                <text x="156" y="40" class="svg-step" fill="#d98226">TAIL = min(cursors)</text>
+                <line x1="888" y1="30" x2="888" y2="150" stroke="#d98226" stroke-width="2"/>
+                <text x="882" y="40" class="svg-step" fill="#d98226" text-anchor="end">HEAD</text>
+                <line x1="150" y1="196" x2="150" y2="152" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f1-st)"/>
+                <text x="40" y="214" class="svg-step">A · db app · LISTEN jobs</text>
+                <text x="40" y="230" class="svg-sub">in an open transaction: not reading</text>
+                <line x1="884" y1="196" x2="884" y2="152" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f1-st)"/>
+                <line x1="892" y1="196" x2="892" y2="152" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f1-st)"/>
+                <text x="960" y="214" class="svg-step" text-anchor="end">B · db app · LISTEN orders</text>
+                <text x="960" y="230" class="svg-step" text-anchor="end">C · db reports · LISTEN sales</text>
+                <text x="960" y="246" class="svg-sub" text-anchor="end">caught up: at the head</text>
+                <text x="40" y="284" class="svg-lane">ONE ENTRY, WRITTEN AT ITS REAL LENGTH (ROUNDED TO 4 BYTES)</text>
+                <rect x="40" y="298" width="96" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="50" y="318" class="svg-step">length</text>
+                <text x="50" y="336" class="svg-sub">int · 4 B</text>
+                <rect x="136" y="298" width="96" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="146" y="318" class="svg-step">dboid</text>
+                <text x="146" y="336" class="svg-sub">Oid · 4 B</text>
+                <rect x="232" y="298" width="96" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="242" y="318" class="svg-step">xid</text>
+                <text x="242" y="336" class="svg-sub">top-level · 4 B</text>
+                <rect x="328" y="298" width="96" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="338" y="318" class="svg-step">srcPid</text>
+                <text x="338" y="336" class="svg-sub">int32 · 4 B</text>
+                <rect x="424" y="298" width="170" height="48" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="434" y="318" class="svg-step">channel\0</text>
+                <text x="434" y="336" class="svg-sub">at most 63 bytes + NUL</text>
+                <rect x="594" y="298" width="290" height="48" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="604" y="318" class="svg-step">payload\0</text>
+                <text x="604" y="336" class="svg-sub">at most 7,999 bytes + NUL</text>
+                <rect x="884" y="298" width="68" height="48" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="892" y="326" class="svg-sub">pad</text>
+                <text x="40" y="364" class="svg-sub">16-byte header</text>
+                <line x1="40" y1="352" x2="424" y2="352" stroke="#d98226" stroke-width="1"/>
+                <text x="40" y="400" class="svg-note">Schematic: entry widths are not to scale. Grey dashed boxes are dummy entries (InvalidOid) that pad a page's end.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Every database writes into the same pages, and every reader filters by database and channel. The tail is the
+              smallest cursor, so the one listener that stopped reading decides how much of the queue must be kept. Layout from
+              the code; widths schematic.
+            </p>
+          </figure>
+
+          <h3>How full is full</h3>
+          <p>
+            Fullness is counted in pages. <code>asyncQueueIsFull</code> subtracts the tail page from the head page and compares
+            with <code>max_notify_queue_pages</code> (<code>async.c:1944-1948</code>). The default is 1,048,576 pages: 8 GB at
+            8 KB. The minimum is 64, and the setting is postmaster-only, fixed at start (<code>guc_parameters.dat:2039-2044</code>).
+            PG 17 introduced the setting, with a default equal to the old fixed 8 GB limit, and switched to 64-bit page numbers,
+            so the wraparound handling of older releases is gone (commit <code>2cdf131c46</code>). <code>notify_buffers</code>
+            sets how many pages are cached in shared memory: default 16, which the lab's server reported as <code>128kB</code>
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The tail is a cursor, not a page. When a page fills, the writer zero-fills the next one and, when that page's number is a multiple
+            of <code>QUEUE_CLEANUP_DELAY</code> (4), sets <code>tryAdvanceTail</code> (<code>async.c:2097-2131</code>).
+            Advancing it, one backend at a time, sets the logical tail to the minimum read position over all listeners and
+            truncates files only at an SLRU segment boundary (<code>async.c:2875-2920</code>).
+            <code>pg_notification_queue_usage()</code> first tries that advance, then returns occupied pages over the cap
+            (<code>async.c:2155-2185</code>). The same constant of 4 pages is also the distance an uninterested listener must
+            fall behind before a sender wakes it, and the comment asks that it stay below <code>notify_buffers</code>, so lagging
+            readers catch up before their pages leave the cache (<code>async.c:271-283</code>).
+          </p>
+          <p>
+            The writer is careful about failure. It holds <code>NotifyQueueLock</code> and the SLRU bank lock while it copies,
+            works on a local copy of the head so that a failed page allocation, out of disk for example, never advances the shared
+            head, and simply forgets what it wrote if it fails, because its transaction rolls back (<code>async.c:2036-2057</code>)
+            <span class="src">from the code</span>. Figure 1 puts it together: one listener behind the head holds every
+            page after it, whichever database wrote them. §06 is what happens when that reaches the cap.
+          </p>
+
+          <h2 id="p2-the-lock"><span class="secnum">03</span>The lock on "database 0"</h2>
+          <p>
+            Commit order across the instance does not come for free. A queue only shows commit order if entries go in in the order
+            transactions commit, and two backends committing at once would interleave. Postgres solves this with a lock that every
+            NOTIFYing transaction must take before it writes.
+          </p>
+          <p>
+            <code>CommitTransaction</code> calls <code>PreCommit_Notify</code> late in the pre-commit sequence, on purpose.
+            <code>backend/access/transam/xact.c:2381-2387</code>:
+          </p>
+<pre><code>	/*
+	 * Insert notifications sent by NOTIFY commands into the queue.  This
+	 * should be late in the pre-commit sequence to minimize time spent
+	 * holding the notify-insertion lock.  However, this could result in
+	 * creating a snapshot, so we must do it before serializable cleanup.
+	 */
+	PreCommit_Notify();</code></pre>
+          <p>
+            Inside, the function first assigns an XID if the transaction has none, outside any queue lock, and then takes the lock
+            (<code>async.c:1271-1296</code>). Its comment gives the reason and admits the shape. <code>async.c:1279-1296</code>:
+          </p>
+<pre><code>		/*
+		 * Serialize writers by acquiring a special lock that we hold till
+		 * after commit.  This ensures that queue entries appear in commit
+		 * order, and in particular that there are never uncommitted queue
+		 * entries ahead of committed ones, so an uncommitted transaction
+		 * can't block delivery of deliverable notifications.
+		 *
+		 * We use a heavyweight lock so that it'll automatically be released
+		 * after either commit or abort.  This also allows deadlocks to be
+		 * detected, though really a deadlock shouldn't be possible here.
+		 *
+		 * The lock is on "database 0", which is pretty ugly but it doesn't
+		 * seem worth inventing a special locktag category just for this.
+		 * (Historical note: before PG 9.0, a similar lock on "database 0" was
+		 * used by the flatfiles mechanism.)
+		 */
+		LockSharedObject(DatabaseRelationId, InvalidOid, 0,
+						 AccessExclusiveLock);</code></pre>
+          <p>
+            An AccessExclusive heavyweight lock on a shared object: every NOTIFYing transaction in the instance, in any database,
+            takes the same one. Then the writing begins, one page at a time. <code>async.c:1331-1344</code>:
+          </p>
+<pre><code>			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+			if (firstIteration)
+			{
+				queueHeadBeforeWrite = QUEUE_HEAD;
+				firstIteration = false;
+			}
+			asyncQueueFillWarning();
+			if (asyncQueueIsFull())
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("too many notifications in the NOTIFY queue")));
+			nextNotify = asyncQueueAddEntries(nextNotify);
+			queueHeadAfterWrite = QUEUE_HEAD;
+			LWLockRelease(NotifyQueueLock);</code></pre>
+          <p>
+            The lightweight <code>NotifyQueueLock</code> is taken and dropped per page. The heavyweight lock stays. Two lines in
+            this loop matter later. <code>queueHeadBeforeWrite</code> and <code>queueHeadAfterWrite</code> record the exact range
+            this transaction wrote, which 19 uses to skip listeners (§04); the code notes that without the heavyweight lock,
+            holding <code>NotifyQueueLock</code> across all insertions would keep that guarantee (<code>async.c:1305-1308</code>).
+            And the fill warning and the full check run here, in the publisher, before every page (§06). The ERROR is raised while
+            the transaction can still roll back <span class="src">from the code</span>.
+          </p>
+
+          <h3>What the lock is held across</h3>
+          <p>
+            "Till after commit" covers a lot. The order inside <code>CommitTransaction</code> is: <code>PreCommit_Notify</code>
+            (lock taken, pages written), <code>RecordTransactionCommit</code>, <code>ProcArrayEndTransaction</code>, release of
+            every heavyweight lock, then <code>AtCommit_Notify</code> (<code>xact.c:2387</code>, <code>:2423</code>,
+            <code>:2447</code>, <code>:2495-2497</code>, <code>:2513-2518</code>). <code>RecordTransactionCommit</code> is where the
+            commit record is flushed to WAL and where, with synchronous replication, the backend waits for the standby
+            (<code>xact.c:1548</code>, <code>:1609</code>). So the lock's hold time includes the WAL flush and the replication
+            wait, and every other NOTIFYing commit in the instance queues behind it <span class="src">from the code</span>.
+          </p>
+          <p>
+            The lab made that visible. With <code>synchronous_standby_names</code> naming a standby that did not exist, so every
+            commit waited forever, three sessions committed: A with a NOTIFY, B with a NOTIFY, C with a plain INSERT
+            (<code>run.sh lockwait</code>, <code>out_blocked_lock.txt</code>) <span class="recon">measured here</span>:
+          </p>
+<pre><code>(811219, 'IPC', 'SyncRep', 'COMMIT', 'object', 'pg_database', 0, 'AccessExclusiveLock', True)
+(811222, 'Lock', 'object', 'COMMIT', 'object', 'pg_database', 0, 'AccessExclusiveLock', False)
+(811223, 'IPC', 'SyncRep', 'COMMIT', None, None, None, None, None)</code></pre>
+          <p>
+            A waits for the standby and holds the lock on <code>pg_database</code> OID 0. B waits on <code>Lock/object</code>, the
+            lock not granted. C, with no NOTIFY, waits only for the standby. Figure 2 draws the three lanes.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-f2">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">Inside CommitTransaction: the notify lock spans the WAL flush and the replication wait</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 330" role="img" aria-label="Three lanes. Transaction A with NOTIFY runs PreCommit_Notify, taking the lock on database 0 and writing pages, then RecordTransactionCommit with WAL flush and SyncRep wait, then ProcArrayEndTransaction, release of locks, and AtCommit_Notify which signals listeners. The lock is held from PreCommit_Notify to the release. Transaction B with NOTIFY waits on Lock/object for that whole span and only then runs its own PreCommit_Notify. Transaction C with a plain INSERT waits only in SyncRep.">
+                <defs>
+                  <marker id="fig-p2-f2-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-f2-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="22" class="svg-lane">TIME →  (ORDER FROM xact.c, WIDTHS SCHEMATIC)</text>
+                <rect x="190" y="36" width="615" height="22" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 3"/>
+                <text x="200" y="52" class="svg-sub" fill="#765b98">AccessExclusiveLock on "database 0" held by A</text>
+                <text x="20" y="88" class="svg-step">A · NOTIFY</text>
+                <text x="20" y="104" class="svg-sub">then COMMIT</text>
+                <rect x="190" y="70" width="140" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="198" y="90" class="svg-step">PreCommit_Notify</text>
+                <text x="198" y="108" class="svg-sub">lock · write pages</text>
+                <rect x="340" y="70" width="220" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="348" y="90" class="svg-step">RecordTransactionCommit</text>
+                <text x="348" y="108" class="svg-sub">WAL flush · SyncRep wait</text>
+                <rect x="570" y="70" width="120" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="578" y="90" class="svg-step">ProcArrayEnd</text>
+                <text x="578" y="108" class="svg-sub">now visible</text>
+                <rect x="700" y="70" width="105" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="708" y="90" class="svg-step">release</text>
+                <text x="708" y="108" class="svg-sub">all locks</text>
+                <rect x="815" y="70" width="160" height="48" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="823" y="90" class="svg-step">AtCommit_Notify</text>
+                <text x="823" y="108" class="svg-sub">SIGUSR1 to listeners</text>
+                <line x1="330" y1="94" x2="338" y2="94" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <line x1="560" y1="94" x2="568" y2="94" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <line x1="690" y1="94" x2="698" y2="94" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <line x1="805" y1="94" x2="813" y2="94" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <text x="20" y="178" class="svg-step">B · NOTIFY</text>
+                <text x="20" y="194" class="svg-sub">then COMMIT</text>
+                <rect x="220" y="160" width="585" height="48" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="230" y="180" class="svg-step">waits in LockSharedObject</text>
+                <text x="230" y="198" class="svg-sub">wait_event Lock/object · measured</text>
+                <rect x="815" y="160" width="160" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="823" y="180" class="svg-step">PreCommit_Notify</text>
+                <text x="823" y="198" class="svg-sub">its turn</text>
+                <line x1="805" y1="122" x2="805" y2="156" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f2-st)"/>
+                <text x="20" y="268" class="svg-step">C · INSERT</text>
+                <text x="20" y="284" class="svg-sub">no NOTIFY</text>
+                <rect x="190" y="250" width="140" height="48" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="198" y="270" class="svg-step">pre-commit</text>
+                <text x="198" y="288" class="svg-sub">no notify lock</text>
+                <rect x="340" y="250" width="220" height="48" fill="#ffffff" stroke="#252525"/>
+                <text x="348" y="270" class="svg-step">RecordTransactionCommit</text>
+                <text x="348" y="288" class="svg-sub">SyncRep wait only · measured</text>
+                <line x1="330" y1="274" x2="338" y2="274" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f2-ctl)"/>
+                <text x="600" y="280" class="svg-note">group commit can batch C with other INSERTs</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              The order is from <code>xact.c</code>; the wait states are from one lab run with an unreachable synchronous standby.
+              A NOTIFYing commit holds everyone else's NOTIFY for its whole commit, flush and replication included, and signals
+              listeners only after letting go.
+            </p>
+          </figure>
+
+          <h3>What it costs</h3>
+          <p>
+            Group commit lets concurrent transactions share one WAL flush. A transaction that holds the notify lock across its flush
+            cannot share it with another NOTIFYing transaction, because that one is still waiting for the lock. pgbench measured the
+            difference: an INSERT script, and the same script plus a NOTIFY, no listeners, 1 and 4 clients, one 5 s run each
+            (<code>bench.sh</code>, <code>out_bench.txt</code>) <span class="recon">measured here</span>.
+          </p>
+
+          <figure class="figure" id="fig-p2-f6">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">pgbench transactions per second: INSERT vs INSERT plus NOTIFY, 1 and 4 clients</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 700 330" role="img" aria-label="Horizontal bars. With synchronous_commit on: INSERT 1,080 and 3,449 tps at 1 and 4 clients; with NOTIFY 1,057 and 1,413. With synchronous_commit off: INSERT 5,861 and 9,822; with NOTIFY 4,793 and 7,647.">
+                <text x="20" y="22" class="svg-lane">SYNCHRONOUS_COMMIT = ON</text>
+                <text x="20" y="48" class="svg-sub">1 client · INSERT</text>
+                <rect x="200" y="36" width="49" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="256" y="49" class="svg-num">1,080</text>
+                <text x="20" y="72" class="svg-sub">1 client · + NOTIFY</text>
+                <rect x="200" y="60" width="48" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="255" y="73" class="svg-num">1,057</text>
+                <text x="20" y="100" class="svg-sub">4 clients · INSERT</text>
+                <rect x="200" y="88" width="155" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="362" y="101" class="svg-num">3,449</text>
+                <text x="20" y="124" class="svg-sub">4 clients · + NOTIFY</text>
+                <rect x="200" y="112" width="64" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="271" y="125" class="svg-num">1,413</text>
+                <text x="20" y="166" class="svg-lane">SYNCHRONOUS_COMMIT = OFF</text>
+                <text x="20" y="192" class="svg-sub">1 client · INSERT</text>
+                <rect x="200" y="180" width="264" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="471" y="193" class="svg-num">5,861</text>
+                <text x="20" y="216" class="svg-sub">1 client · + NOTIFY</text>
+                <rect x="200" y="204" width="216" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="423" y="217" class="svg-num">4,793</text>
+                <text x="20" y="244" class="svg-sub">4 clients · INSERT</text>
+                <rect x="200" y="232" width="442" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="649" y="245" class="svg-num">9,822</text>
+                <text x="20" y="268" class="svg-sub">4 clients · + NOTIFY</text>
+                <rect x="200" y="256" width="344" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="551" y="269" class="svg-num">7,647</text>
+                <line x1="200" y1="30" x2="200" y2="280" stroke="#b8b8b1" stroke-width="1"/>
+                <text x="20" y="312" class="svg-note">Bars to scale (0 at the rule). One 5 s pgbench run per bar, loopback, 2 vCPU: relative only.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              With commits flushed, four clients bought INSERT 3.2 times the rate of one, and INSERT plus NOTIFY only 1.3 times.
+              Without the flush wait inside the lock, the gap mostly closes. Relative behaviour on one box, never capacity.
+            </p>
+          </figure>
+
+          <p>
+            The numbers in Figure 3 are what the code predicts <span class="recon">reconstruction</span>: the NOTIFY
+            column cannot group its flushes, so its 4-client rate stays near the 1-client one, while turning off the flush wait
+            lets the lock pass quickly. No listener was connected; this cost is paid by publishers alone. The register has it as
+            <a href="../no-broker/#D28">D28</a>, class D, unchanged on master. The lock is also what makes §04 possible: because
+            only one sender writes at a time, it knows exactly which range of the queue it wrote.
+          </p>
+
+          <h2 id="p2-waking"><span class="secnum">04</span>Who gets woken: 18 vs 19</h2>
+          <p>
+            Once the lock is released, <code>AtCommit_Notify</code> applies listen changes and, if the transaction notified
+            anything, calls <code>SignalBackends</code> (<code>async.c:1376-1404</code>). The signal is a SIGUSR1 multiplexed through
+            procsignal: one <code>SendProcSignal(pid, PROCSIG_NOTIFY_INTERRUPT, procno)</code> per target, built into a list under
+            <code>NotifyQueueLock</code> and sent after releasing it. A failed send, because the target already exited, is logged
+            at DEBUG3 and nothing more, since this runs inside <code>CommitTransaction</code> and must not fail
+            (<code>async.c:2370-2392</code>) <span class="src">from the code</span>. The question is whom to signal. PostgreSQL 19.0
+            answers it very differently from 18.7.
+          </p>
+
+          <h3>18.7: everyone in the database</h3>
+          <p>
+            In 18.7 the sender knows only which backends are listening, not to what. It walks every registered listener and
+            applies one rule. <code>18.7 async.c:1607-1625</code>:
+          </p>
+<pre><code>		if (QUEUE_BACKEND_DBOID(i) == MyDatabaseId)
+		{
+			/*
+			 * Always signal listeners in our own database, unless they're
+			 * already caught up (unlikely, but possible).
+			 */
+			if (QUEUE_POS_EQUAL(pos, QUEUE_HEAD))
+				continue;
+		}
+		else
+		{
+			/*
+			 * Listeners in other databases should be signaled only if they
+			 * are far behind.
+			 */
+			if (asyncQueuePageDiff(QUEUE_POS_PAGE(QUEUE_HEAD),
+								   QUEUE_POS_PAGE(pos)) &lt; QUEUE_CLEANUP_DELAY)
+				continue;
+		}</code></pre>
+          <p>
+            Every listener in the sender's database that is not at the head gets a signal, whatever channel it listens on. 18.7
+            also keeps no "already signalled" flag: its per-listener state is only PID, database, next-listener link and read
+            position, so each NOTIFY commit re-signals every listener that is behind, including one that has not run since the last
+            signal (<code>18.7 async.c:243-249</code>). It allocates the two <code>MaxBackends</code>-sized target arrays on every
+            call, under an XXX comment noting that this could fail after commit (<code>:1591-1596</code>). And a woken listener
+            checks each entry against its channels with a linear <code>strcmp</code> over a List (<code>:1205-1223</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>19.0: a channel table, and direct advance</h3>
+          <p>
+            Commit <code>282b1cde9d</code> (2026-01-15, Joel Jacobson, reviewed and committed by Tom Lane; first tag
+            <code>REL_19_0</code>) added a shared hash table in dynamic shared memory, keyed by database OID and channel name, whose
+            entries hold an array of listener <code>ProcNumber</code>s (<code>async.c:395-413</code>). The array starts with room
+            for 4 and doubles when full (<code>:393</code>, <code>:1586-1600</code>). A LISTEN is entered into it before commit
+            with a <code>removeOnAbort</code> flag, cleared after commit and undone on abort (<code>:1508-1513</code>). Each backend
+            also keeps a local hash, so a reader's per-entry check, <code>IsListeningOn</code>, is one lookup however many channels
+            it holds (<code>:1880-1892</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <code>SignalBackends</code> now runs two loops. The first looks up each distinct channel the transaction notified and
+            marks its listeners wakeup-pending, unless they already are or already sit at the head. <code>async.c:2300-2301</code>:
+          </p>
+<pre><code>			if (QUEUE_BACKEND_WAKEUP_PENDING(i))
+				continue;		/* already signaled, no need to repeat */</code></pre>
+          <p>
+            So a burst of NOTIFYs sends at most one signal per listener until it reads. Listeners whose LISTEN is still staged are
+            signalled too, on purpose: otherwise the next loop could skip a new listener past messages it should see
+            (<code>:2286-2292</code>). The second loop walks every other registered listener, in every database, skipping any that
+            is pending or mid-read (<code>isAdvancing</code>). <code>async.c:2349-2365</code>:
+          </p>
+<pre><code>		if (!QUEUE_POS_PRECEDES(pos, queueHeadBeforeWrite) &amp;&amp;
+			QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite))
+		{
+			/* We can directly advance its pointer past what we wrote */
+			QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
+		}
+		else if (asyncQueuePageDiff(QUEUE_POS_PAGE(QUEUE_HEAD),
+									QUEUE_POS_PAGE(pos)) &gt;= QUEUE_CLEANUP_DELAY)
+		{
+			/* It's idle and far behind, so wake it up */
+			Assert(pid != InvalidPid);
+
+			QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+			signalPids[count] = pid;
+			signalProcnos[count] = i;
+			count++;
+		}</code></pre>
+          <p>
+            An idle listener on another channel sits exactly at <code>queueHeadBeforeWrite</code> when the sender starts, which
+            passes the first test. The sender moves its cursor past what it just wrote, under the lock, and never signals it. This
+            is what the global lock of §03 buys a second time: only one writer at a time, so the written range is exact. The sender
+            still walks every listener on every commit; 19 removes wake-ups, not the scan (<code>:2266</code>, <code>:2327</code>)
+            <span class="src">from the code</span>. Figure 4 draws both rules on the same listeners.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-f3">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">One NOTIFY on channel hot, the same listeners, two versions</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 400" role="img" aria-label="Left, PostgreSQL 18.7: the publisher signals the hot listener and every idle listener in the same database; a listener in another database close to the head is not signalled. Right, PostgreSQL 19.0: the publisher signals only the hot listener and moves the cursors of the idle listeners and of the other-database listener without a signal. Measured with 1,000 idle bystanders: about 54 ms of server CPU per NOTIFY on 18.7 against about 68 microseconds on 19.0.">
+                <defs>
+                  <marker id="fig-p2-f3-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-f3-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">POSTGRESQL 18.7</text>
+                <text x="520" y="24" class="svg-lane">POSTGRESQL 19.0</text>
+                <line x1="500" y1="10" x2="500" y2="330" stroke="#deded9" stroke-width="1"/>
+                <rect x="20" y="130" width="140" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="30" y="150" class="svg-step">publisher</text>
+                <text x="30" y="167" class="svg-sub">NOTIFY hot</text>
+                <rect x="300" y="44" width="180" height="36" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="310" y="67" class="svg-step">LISTEN hot</text>
+                <rect x="300" y="94" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="310" y="117" class="svg-sub">LISTEN idle_1</text>
+                <rect x="300" y="144" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="310" y="167" class="svg-sub">LISTEN idle_2</text>
+                <rect x="300" y="194" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="310" y="217" class="svg-sub">… idle_1000</text>
+                <rect x="300" y="244" width="180" height="36" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="310" y="267" class="svg-sub">other database</text>
+                <line x1="160" y1="146" x2="296" y2="62" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <line x1="160" y1="150" x2="296" y2="112" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <line x1="160" y1="156" x2="296" y2="162" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <line x1="160" y1="162" x2="296" y2="210" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <text x="186" y="252" class="svg-sub">no signal:</text>
+                <text x="186" y="267" class="svg-sub">&lt; 4 pages behind</text>
+                <rect x="520" y="130" width="140" height="48" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="530" y="150" class="svg-step">publisher</text>
+                <text x="530" y="167" class="svg-sub">NOTIFY hot</text>
+                <rect x="800" y="44" width="180" height="36" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="810" y="67" class="svg-step">LISTEN hot</text>
+                <rect x="800" y="94" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="810" y="117" class="svg-sub">LISTEN idle_1</text>
+                <rect x="800" y="144" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="810" y="167" class="svg-sub">LISTEN idle_2</text>
+                <rect x="800" y="194" width="180" height="36" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="810" y="217" class="svg-sub">… idle_1000</text>
+                <rect x="800" y="244" width="180" height="36" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="3 2"/>
+                <text x="810" y="267" class="svg-sub">other database</text>
+                <line x1="660" y1="146" x2="796" y2="62" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f3-ctl)"/>
+                <line x1="660" y1="154" x2="796" y2="112" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f3-st)"/>
+                <line x1="660" y1="158" x2="796" y2="162" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f3-st)"/>
+                <line x1="660" y1="162" x2="796" y2="210" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f3-st)"/>
+                <line x1="660" y1="166" x2="796" y2="258" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f3-st)"/>
+                <text x="566" y="262" class="svg-sub" fill="#765b98">cursor moved</text>
+                <text x="566" y="278" class="svg-sub" fill="#765b98">by the sender</text>
+                <text x="20" y="318" class="svg-step">≈ 54 ms server CPU per NOTIFY · 36/s</text>
+                <text x="20" y="336" class="svg-sub">~1,021 bystander context switches per NOTIFY</text>
+                <text x="520" y="318" class="svg-step">≈ 68 µs server CPU per NOTIFY · ~12,000/s</text>
+                <text x="520" y="336" class="svg-sub">0 bystander context switches</text>
+                <text x="20" y="378" class="svg-note">Thick black: a SIGUSR1. Dashed purple: a cursor write, no wake-up. Numbers: 1 hot listener + 1,000 idle bystanders, loopback, relative.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              18.7 wakes every listener in the sender's database to tell most of them nothing. 19.0 wakes only the interested one and
+              walks the rest forward itself. Rules from the code; costs measured on this box with schedstat, relative only.
+            </p>
+          </figure>
+
+          <h3>Measured: bystanders</h3>
+          <p>
+            The harness: one listener on <code>hot</code>, N listeners each on its own channel <code>idle_i</code>, one publisher
+            sending <code>NOTIFY hot</code> and waiting for each reply. CPU per process comes from <code>/proc/&lt;pid&gt;/schedstat</code>,
+            three reps, both versions built with the same flags and <code>max_connections=1100</code>, so every NOTIFY is a
+            WAL-flushed commit (<code>r2lab.py wake 18|19</code>). One line per version at N = 1000 <span class="recon">measured here</span>:
+          </p>
+<pre><code>wake pg18 N_idle=1000 rep=0 notifies=  108 wall=3.01s rate=     36/s | per NOTIFY us: server= 52904.3 publisher= 8733.3 hot=  88.9 idle_sum= 44046.9 other=  35.3 | idle ctxsw/NOTIFY=1021.40 (vol  996.93)
+wake pg19 N_idle=1000 rep=0 notifies=20000 wall=1.62s rate=  12377/s | per NOTIFY us: server=    65.7 publisher=   45.8 hot=  19.6 idle_sum=     0.0 other=   0.2 | idle ctxsw/NOTIFY=   0.00 (vol    0.00)</code></pre>
+          <p>
+            On 19.0 the idle listeners used zero CPU and made zero context switches across 20,000 NOTIFYs at every N up to 1,000:
+            server CPU per NOTIFY stayed 60–77 µs. On 18.7 every NOTIFY woke every idle listener once, and server CPU per NOTIFY grew
+            442 µs, then 4.7–4.9 ms, then 52.9–54.2 ms for N = 10, 100, 1000; the rate fell to 3,600–3,800, 347–380 and 35–36 per
+            second. At 1,000 bystanders that is about 800 times the server CPU and about 340 times the rate. The commit message
+            promised "integer multiples" when many listen and few are interested; for this shape that understates it. At N = 10 the
+            gap is about 7 times in CPU. Each 18.7 bystander wake-up cost 27–45 µs, and the publisher about 9 µs per signal, so
+            the total is linear in N. The 19.0 sender's walk over 1,000 uninterested listeners was within run-to-run noise. All
+            loopback on 2 vCPU, relative only <span class="recon">measured here</span>. The register has it as
+            <a href="../no-broker/#D91">D91</a>, class E.
+          </p>
+
+          <figure class="figure" id="fig-p2-f8">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">Server CPU per NOTIFY, 18.7 vs 19.0, by number of idle bystanders (log scale)</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 480" role="img" aria-label="Log-scale bars of server CPU per NOTIFY. With 10, 100 and 1,000 idle bystanders, 18.7 used 442 microseconds, 4,855 microseconds and 52,904 microseconds; 19.0 used 60, 67 and 66 microseconds. Most of 18.7's cost is in the idle bystanders. A second panel with every listener interested at N equals 1,000 shows 76 to 81 microseconds per delivery on 18.7 and 72 to 74 on 19.0.">
+                <text x="20" y="22" class="svg-lane">1 HOT LISTENER + N IDLE BYSTANDERS · µs PER NOTIFY</text>
+                <line x1="290" y1="40" x2="290" y2="330" stroke="#b8b8b1" stroke-width="1"/>
+                <line x1="440" y1="40" x2="440" y2="330" stroke="#deded9" stroke-width="1"/>
+                <line x1="590" y1="40" x2="590" y2="330" stroke="#deded9" stroke-width="1"/>
+                <line x1="740" y1="40" x2="740" y2="330" stroke="#deded9" stroke-width="1"/>
+                <line x1="890" y1="40" x2="890" y2="330" stroke="#deded9" stroke-width="1"/>
+                <text x="290" y="44" class="svg-sub" text-anchor="middle">10</text>
+                <text x="440" y="44" class="svg-sub" text-anchor="middle">100</text>
+                <text x="590" y="44" class="svg-sub" text-anchor="middle">1,000</text>
+                <text x="740" y="44" class="svg-sub" text-anchor="middle">10,000</text>
+                <text x="890" y="44" class="svg-sub" text-anchor="middle">100,000</text>
+                <text x="20" y="69" class="svg-step">N = 10 · 18.7</text>
+                <text x="20" y="85" class="svg-sub">pub 133 · hot 33 · idle 277</text>
+                <rect x="290" y="56" width="247" height="18" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="543" y="70" class="svg-num">442</text>
+                <text x="20" y="109" class="svg-step">N = 10 · 19.0</text>
+                <text x="20" y="125" class="svg-sub">pub 42 · hot 18 · idle 0</text>
+                <rect x="290" y="96" width="117" height="18" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="413" y="110" class="svg-num">60</text>
+                <text x="20" y="165" class="svg-step">N = 100 · 18.7</text>
+                <text x="20" y="181" class="svg-sub">pub 913 · hot 58 · idle 3,880</text>
+                <rect x="290" y="152" width="403" height="18" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="699" y="166" class="svg-num">4,855</text>
+                <text x="20" y="205" class="svg-step">N = 100 · 19.0</text>
+                <text x="20" y="221" class="svg-sub">pub 46 · hot 21 · idle 0</text>
+                <rect x="290" y="192" width="124" height="18" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="420" y="206" class="svg-num">67</text>
+                <text x="20" y="261" class="svg-step">N = 1,000 · 18.7</text>
+                <text x="20" y="277" class="svg-sub">pub 8,733 · hot 89 · idle 44,047</text>
+                <rect x="290" y="248" width="559" height="18" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="855" y="262" class="svg-num">52,904</text>
+                <text x="20" y="301" class="svg-step">N = 1,000 · 19.0</text>
+                <text x="20" y="317" class="svg-sub">pub 46 · hot 20 · idle 0</text>
+                <rect x="290" y="288" width="123" height="18" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="419" y="302" class="svg-num">66</text>
+                <text x="20" y="366" class="svg-lane">EVERY LISTENER INTERESTED · N = 1,000 · µs PER DELIVERY</text>
+                <line x1="290" y1="376" x2="290" y2="440" stroke="#b8b8b1" stroke-width="1"/>
+                <text x="20" y="395" class="svg-step">18.7 · 3 reps</text>
+                <rect x="290" y="382" width="132" height="18" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="428" y="396" class="svg-num">76–81</text>
+                <text x="20" y="429" class="svg-step">19.0 · 3 reps</text>
+                <rect x="290" y="416" width="129" height="18" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="425" y="430" class="svg-num">72–74</text>
+                <text x="20" y="468" class="svg-note">Same log axis in both panels. Top: rep 0 of 3 (reps agree within ~15%). schedstat CPU, loopback, 2 vCPU: relative only.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Bystanders cost 18.7 almost all of its CPU and cost 19.0 nothing. When every listener wants every message there is
+              nothing to skip, and the two versions land within about 5 to 10 percent of each other. N = 0 was not run.
+            </p>
+          </figure>
+
+          <h3>Measured: when everyone listens</h3>
+          <p>
+            The commit message says there is "no improvement for the simplest case where every listener reads every message", and
+            the lab agrees: with N = 1000 interested listeners, 18.7 and 19.0 cost 76–81 and 72–74 µs per delivery. That case has
+            its own shape. In the collection's cross-system harness the Postgres cost per delivery fell from N = 1 to N = 100 and
+            then rose sharply at 1000, unlike Redis and NATS. Round 2 took it apart with schedstat. The cost per delivery is
+            wake-ups per delivery times CPU per wake-up, plus about 9–12 µs of publisher CPU per signal. At N = 100 the harness
+            pipelined 200 NOTIFYs ahead and listeners woke only 0.14–0.18 times per delivery, reading several entries per wake-up.
+            At N = 1000 they woke 0.94–0.96 times. CPU per wake-up rose only from 56–57 to 66–69 µs <span class="recon">measured here</span>.
+          </p>
+          <p>
+            So the jump is lost batching, not dearer wake-ups. Forcing the same depth of 20 at N = 100 put cost per delivery at
+            39–42 µs, and no depth restored batching at 1,000: with 200 queued, listeners still woke 0.96–0.98 times per delivery.
+            On two vCPUs with 1,000 runnable listeners the publisher's next commit seems to come only after they drain the
+            previous one, which is inference; there is no scheduler trace (<a href="../no-broker/#D95">D95</a>). What remains, about
+            1.2 to 1.3 times dearer per wake-up at 1,000, is not isolated, and the cross-system harness's 25.8 ms p99 at 1,000
+            listeners is unexplained. One method note travels with these numbers: <code>/proc/&lt;pid&gt;/stat</code> tick sums
+            misattributed CPU when 1,000 processes each ran tens of microseconds, giving 0.95 to 6.6 s for runs that used about
+            5.7 s (<a href="../no-broker/#D96">D96</a>).
+          </p>
+          <p>
+            Two follow-up fixes to the new design shipped before <code>REL_19_0</code>: <code>0f24332aeb</code> made staged LISTENs
+            wakeup targets, and <code>1db74dc0ec</code> cleared a stuck <code>isAdvancing</code> flag on abort, which otherwise froze
+            the queue tail. With a November 2025 fix for CLOG truncation under unread notifications, back-patched to 14, the register files these as <a href="../no-broker/#D35">D35</a>, class E: fixed before the pin, relevant to readers on older minors. And the
+            documentation still says a listener in a long transaction blocks cleanup; in 19 an uninterested one is advanced past
+            and does not (<a href="../no-broker/#D25">D25</a>, §06).
+          </p>
+
+          <h2 id="p2-reading"><span class="secnum">05</span>A listener reads only when idle</h2>
+          <p>
+            The signal does not deliver anything. It marks work to do. The handler for <code>PROCSIG_NOTIFY_INTERRUPT</code> sets
+            one flag, <code>notifyInterruptPending</code>; the generic SIGUSR1 handler sets the process latch; the real work waits
+            for a safe point (<code>async.c:2552-2559</code>). The safe point is checked first thing.
+            <code>async.c:2577-2581</code>:
+          </p>
+<pre><code>void
+ProcessNotifyInterrupt(bool flush)
+{
+	if (IsTransactionOrTransactionBlock())
+		return;					/* not really idle */</code></pre>
+          <p>
+            A listener inside a transaction, or busy running a query, receives nothing until it is idle again
+            <span class="src">from the code</span>. There are two idle points. Just before <code>ReadyForQuery</code> at the end of
+            a command, <code>PostgresMain</code> delivers pending notifications without an extra flush, so the client sees them
+            before it sees the command finish (<code>postgres.c:4692-4701</code>). And while the backend is blocked reading the
+            next command, the latch interrupts the read and <code>ProcessClientReadInterrupt</code> calls
+            <code>ProcessNotifyInterrupt(true)</code> (<code>postgres.c:518-529</code>). That second path is the one an idle
+            listener lives on. The documentation states the same contract from the other side: a listener inside a transaction
+            gets notifications only after its own transaction ends, so keep transactions short
+            <span class="src">from the docs</span>.
+          </p>
+
+          <h3>The read is a transaction</h3>
+          <p>
+            Reading the queue starts its own transaction, sets the process title to <code>notify interrupt</code>, reads, commits,
+            and only then flushes the socket, and only on the idle-read path (<code>async.c:3067-3084</code>). Inside,
+            <code>asyncQueueReadAllNotifications</code> takes <code>NotifyQueueLock</code> shared just long enough to clear its
+            wakeup-pending flag, record the current head as its stop point and set <code>isAdvancing</code>, which tells senders not
+            to move its cursor. Then it lets go and reads with no queue lock at all; any later head movement brings a later signal
+            (<code>async.c:2605-2620</code>). 18.7 has neither field <span class="src">from the code</span>.
+          </p>
+          <p>
+            Whether a sender committed is decided against a snapshot, registered once for the whole pass with
+            <code>RegisterSnapshot(GetLatestSnapshot())</code> (<code>async.c:2661</code>). Each entry from another database is
+            skipped. For the rest, an entry from a transaction still in progress according to the snapshot
+            (<code>XidInMVCCSnapshot</code>, <code>async.c:2770</code>) stops the scan, and the cursor backs up so the entry is
+            re-read next time. Otherwise the sender's fate decides. <code>async.c:2810-2821</code>:
+          </p>
+<pre><code>			if (TransactionIdDidCommit(qe-&gt;xid))
+			{
+				memcpy(local_buf_end, qe, qe-&gt;length);
+				local_buf_end += qe-&gt;length;
+			}
+			else
+			{
+				/*
+				 * The source transaction aborted or crashed, so we just
+				 * ignore its notifications.
+				 */
+			}</code></pre>
+          <p>
+            The order matters: the snapshot test runs before
+            <code>TransactionIdDidCommit</code>, so a reader never returns a message from a transaction its snapshot cannot see yet.
+            An entry from a transaction still committing stops the scan. Because the global lock of §03 is held until after
+            commit, such an entry can only sit at the head <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            Each page is handled in two steps. Matching-database committed entries are copied into an 8 KB stack buffer while the
+            SLRU bank lock is held, read-only; the lock is released; then each copy is checked with <code>IsListeningOn</code> and
+            sent (<code>async.c:2739-2748</code>, <code>:2827-2848</code>). The network write never happens under an SLRU lock.
+            The listener's shared read position is published once, at the end of the whole pass, and the snapshot is released only
+            then (<code>async.c:2700-2716</code>) <span class="src">from the code</span>. Both facts come back in §06.
+          </p>
+          <p>
+            Two guarantees, and one warning, are written into this function. If sending to the client raises any ERROR, an
+            encoding failure for example, <code>ExitOnAnyError</code> turns it into FATAL and closes the connection, rather than
+            dropping one notification or resending it forever; that changed in late 2025, commit <code>1b4699090e</code>
+            (<code>async.c:2663-2684</code>). And the long comment above the snapshot spells out a race the code cannot close: a
+            client that LISTENs and reads table state in the same transaction can miss a notification about a concurrent change.
+            "Applications must commit a LISTEN before inspecting database state" (<code>async.c:2649-2652</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>The message on the wire</h3>
+          <p>
+            Each match becomes one protocol message. <code>NotifyMyFrontEnd</code>, <code>async.c:3102-3106</code>:
+          </p>
+<pre><code>		pq_beginmessage(&amp;buf, PqMsg_NotificationResponse);
+		pq_sendint32(&amp;buf, srcPid);
+		pq_sendstring(&amp;buf, channel);
+		pq_sendstring(&amp;buf, payload);
+		pq_endmessage(&amp;buf);</code></pre>
+          <p>
+            The next line is a comment: "we do not do pq_flush() here". The message goes into the backend's 8,192-byte output
+            buffer and leaves with whatever is flushed next. The type byte is <code>'A'</code>, distinct from a notice's
+            <code>'N'</code> (<code>protocol.h:41</code>). A logging proxy in front of a listener captured one, for
+            <code>NOTIFY orders, 'id=42'</code> <span class="recon">measured here</span>:
+          </p>
+
+          <figure class="figure" id="fig-p2-f4">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">One NotificationResponse, 22 bytes, as captured on loopback</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 700 250" role="img" aria-label="Twenty-two bytes in a row. Byte 0x41, the letter A, is the message type. The next four bytes, 00 00 00 15, are the length 21, which counts itself but not the type. The next four, 00 0c 50 d1, are the sender's backend PID 807121. Then seven bytes spell orders and a NUL, the channel, and six bytes spell id=42 and a NUL, the payload.">
+                <text x="20" y="22" class="svg-lane">'A' NOTIFICATIONRESPONSE · NOTIFY orders, 'id=42'</text>
+                <text x="20" y="50" class="svg-sub">type 0x41 = 'A'</text>
+                <line x1="35" y1="56" x2="35" y2="66" stroke="#d98226" stroke-width="1"/>
+                <rect x="20" y="68" width="30" height="34" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="35" y="90" class="svg-sub" text-anchor="middle">41</text>
+                <rect x="50" y="68" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="65" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="80" y="68" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="95" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="110" y="68" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="125" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="140" y="68" width="30" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="155" y="90" class="svg-sub" text-anchor="middle">15</text>
+                <rect x="170" y="68" width="30" height="34" fill="#ece6f3" stroke="#765b98"/>
+                <text x="185" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="200" y="68" width="30" height="34" fill="#ece6f3" stroke="#765b98"/>
+                <text x="215" y="90" class="svg-sub" text-anchor="middle">0c</text>
+                <rect x="230" y="68" width="30" height="34" fill="#ece6f3" stroke="#765b98"/>
+                <text x="245" y="90" class="svg-sub" text-anchor="middle">50</text>
+                <rect x="260" y="68" width="30" height="34" fill="#ece6f3" stroke="#765b98"/>
+                <text x="275" y="90" class="svg-sub" text-anchor="middle">d1</text>
+                <rect x="290" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="305" y="90" class="svg-sub" text-anchor="middle">6f</text>
+                <rect x="320" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="335" y="90" class="svg-sub" text-anchor="middle">72</text>
+                <rect x="350" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="365" y="90" class="svg-sub" text-anchor="middle">64</text>
+                <rect x="380" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="395" y="90" class="svg-sub" text-anchor="middle">65</text>
+                <rect x="410" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="425" y="90" class="svg-sub" text-anchor="middle">72</text>
+                <rect x="440" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="455" y="90" class="svg-sub" text-anchor="middle">73</text>
+                <rect x="470" y="68" width="30" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="485" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <rect x="500" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="515" y="90" class="svg-sub" text-anchor="middle">69</text>
+                <rect x="530" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="545" y="90" class="svg-sub" text-anchor="middle">64</text>
+                <rect x="560" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="575" y="90" class="svg-sub" text-anchor="middle">3d</text>
+                <rect x="590" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="605" y="90" class="svg-sub" text-anchor="middle">34</text>
+                <rect x="620" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="635" y="90" class="svg-sub" text-anchor="middle">32</text>
+                <rect x="650" y="68" width="30" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="665" y="90" class="svg-sub" text-anchor="middle">00</text>
+                <text x="305" y="120" class="svg-sub" text-anchor="middle">o</text>
+                <text x="335" y="120" class="svg-sub" text-anchor="middle">r</text>
+                <text x="365" y="120" class="svg-sub" text-anchor="middle">d</text>
+                <text x="395" y="120" class="svg-sub" text-anchor="middle">e</text>
+                <text x="425" y="120" class="svg-sub" text-anchor="middle">r</text>
+                <text x="455" y="120" class="svg-sub" text-anchor="middle">s</text>
+                <text x="485" y="120" class="svg-sub" text-anchor="middle">\0</text>
+                <text x="515" y="120" class="svg-sub" text-anchor="middle">i</text>
+                <text x="545" y="120" class="svg-sub" text-anchor="middle">d</text>
+                <text x="575" y="120" class="svg-sub" text-anchor="middle">=</text>
+                <text x="605" y="120" class="svg-sub" text-anchor="middle">4</text>
+                <text x="635" y="120" class="svg-sub" text-anchor="middle">2</text>
+                <text x="665" y="120" class="svg-sub" text-anchor="middle">\0</text>
+                <path d="M52,134 L52,140 L168,140 L168,134" fill="none" stroke="#252525" stroke-width="1"/>
+                <text x="56" y="160" class="svg-step">length 21</text>
+                <text x="56" y="176" class="svg-sub">Int32, counts</text>
+                <text x="56" y="190" class="svg-sub">itself</text>
+                <path d="M172,134 L172,140 L288,140 L288,134" fill="none" stroke="#252525" stroke-width="1"/>
+                <text x="176" y="160" class="svg-step">PID 807121</text>
+                <text x="176" y="176" class="svg-sub">Int32, sender's</text>
+                <text x="176" y="190" class="svg-sub">backend</text>
+                <path d="M292,134 L292,140 L498,140 L498,134" fill="none" stroke="#252525" stroke-width="1"/>
+                <text x="296" y="160" class="svg-step">channel</text>
+                <text x="296" y="176" class="svg-sub">String, NUL-terminated</text>
+                <path d="M502,134 L502,140 L678,140 L678,134" fill="none" stroke="#252525" stroke-width="1"/>
+                <text x="506" y="160" class="svg-step">payload</text>
+                <text x="506" y="176" class="svg-sub">String, NUL-terminated</text>
+                <text x="20" y="230" class="svg-note">No sequence number, no transaction id, no timestamp: the PID is the only field a client can tell senders apart by.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Bytes from one capture on PostgreSQL 19.0; field layout from the protocol chapter. The PID field equalled the
+              publishing session's backend PID. A notification carries who sent it, where, and what, and nothing that orders or
+              identifies it.
+            </p>
+          </figure>
+
+          <p>
+            The protocol chapter says a NotificationResponse is currently sent only outside a transaction, possibly just before
+            ReadyForQuery, and tells clients to accept one at any point anyway <span class="src">from the docs</span>. On the
+            client, libpq parses each <code>'A'</code> into a <code>malloc</code>'d <code>PGnotify</code> and appends it to a
+            per-connection linked list with no bound, which the application drains with <code>PQnotifies()</code>; on
+            out-of-memory it drops the connection rather than lose one (<code>fe-protocol3.c:1657-1705</code>). An application that
+            never calls <code>PQnotifies</code> grows that list forever: <a href="../no-broker/#D32">D32</a>, class D.
+          </p>
+
+          <h3>A listener that waits for a safe snapshot</h3>
+          <p>
+            The delivery transaction is an ordinary transaction, so it inherits the session's defaults: isolation level, read-only,
+            deferrable. In a SERIALIZABLE READ ONLY DEFERRABLE transaction the first snapshot comes from <code>GetSafeSnapshot</code>,
+            which waits until no concurrent serializable transaction could make it unsafe (<code>snapmgr.c:316-319</code>,
+            <code>predicate.c:1633-1634</code>). Which transactions count is decided in <code>predicate.c:1795-1818</code>: every
+            active serializable transaction not declared READ ONLY, whether or not it has written anything
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The lab set a listener's session defaults to all three and held another session in an open SERIALIZABLE transaction
+            that only ran a SELECT (<code>r2lab.py serial 19</code>). After 2 s the listener had received nothing, sat in wait
+            event <code>IPC/SafeSnapshot</code> with an open transaction and an xmin, and
+            <code>pg_safe_snapshot_blocking_pids</code> named the blocker. The notification arrived within 0.05 s of the blocker's
+            COMMIT. With a READ COMMITTED blocker, a SERIALIZABLE READ ONLY blocker, or a listener without the deferrable defaults,
+            it arrived at once. 18.7 behaved the same <span class="recon">measured here</span>. While it waits, the listener is
+            mid-read, so senders neither advance nor re-signal it, and it pins the queue tail (<code>async.c:2335</code>).
+          </p>
+          <p>
+            Master fixed this with commit <code>6e9e5681b8</code> (2026-10-26), which gives the reader a plain snapshot. It was
+            explicitly not back-patched: 19.0 and 18.7 both carry the wait, and neither stable branch had the fix on 2026-12-04.
+            The fix's message says the reader could be "blocked by any long-running concurrent transaction"; measured, only a
+            serializable one not declared READ ONLY does it (<a href="../no-broker/#D36">D36</a>, class D, fixed on
+            master only).
+          </p>
+
+          <h2 id="p2-full-queue"><span class="secnum">06</span>When the queue fills, the publisher pays</h2>
+          <p>
+            Redis and NATS core give each subscriber its own buffer and cut the subscriber when it overflows. Postgres has no
+            per-listener buffer to overflow. Every listener reads the same pages, and pages are freed only behind the slowest
+            reader. <code>asyncQueueAdvanceTail</code>, <code>async.c:2895-2901</code>:
+          </p>
+<pre><code>	min = QUEUE_HEAD;
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
+	{
+		Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
+		min = QUEUE_POS_MIN(min, QUEUE_BACKEND_POS(i));
+	}
+	QUEUE_TAIL = min;</code></pre>
+          <p>
+            The minimum runs over every registered listener in every database. In 19 a listener that never reads pins the tail only
+            once its position falls behind what senders write: it listens on a notified channel, or it was already behind. An idle
+            listener on other channels is advanced by the senders, as §04 showed <span class="src">from the code</span>. Nothing
+            is dropped, ever. The only lever left is the one in the publisher's loop from §03: <code>asyncQueueIsFull()</code>
+            runs under <code>NotifyQueueLock</code> before every page, and its ERROR, SQLSTATE 54000, lands in
+            <code>PreCommit_Notify</code> of whoever is committing a NOTIFY (<code>async.c:1331-1344</code>). That transaction
+            aborts, and anything else it wrote is rolled back with it <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Measured: which listener pins it</h3>
+          <p>
+            The lab shrank the queue to 128 pages and sent notifications of about one page each, in batches of ten, while a
+            second session LISTENed and then sat in an open transaction (<code>QPAGES=128 run.sh fill</code>,
+            <code>out_queue.txt</code>) <span class="recon">measured here</span>. With the stuck listener on the notified channel,
+            usage went 0.3125, 0.625, 0.9375 after 40, 80 and 120 notifications; one <code>NOTIFY queue is 50% full</code> warning
+            named its PID; the thirteenth batch's COMMIT failed with 54000. Ending the listener's transaction dropped usage to 0.
+            The same stuck listener on a different channel left usage at 0.0000 through 400 notifications.
+          </p>
+          <p>
+            A third run used a listener whose client never reads its socket, with 7.9 KB payloads and a 1,024-page cap
+            (<code>QPAGES=1024 BATCHES=72 run.sh blocked</code>). For 180 notifications nothing happened. Then the kernel
+            buffers, somewhere around 1.4–1.9 MB, were full, and usage climbed from 0.0195 at 240 to 0.4883 at 720. Draining
+            5.7 MB from the socket returned it to 0. Figure 7 plots the three.
+          </p>
+
+          <figure class="figure" id="fig-p2-f5">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">Queue usage as notifications are sent, for three kinds of stuck listener</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 700 330" role="img" aria-label="Line chart of pg_notification_queue_usage against notifications sent. A listener idle in a transaction on the notified channel climbs from 0 to 0.94 by 120 notifications and hits 1.0 with a COMMIT error at about 130. The same listener on another channel stays at 0 through 400. A listener whose client stops reading stays at 0 until 180, then climbs steadily to 0.49 at 720.">
+                <text x="20" y="22" class="svg-lane">PG_NOTIFICATION_QUEUE_USAGE() · POSTGRESQL 19.0</text>
+                <line x1="80" y1="240" x2="660" y2="240" stroke="#b8b8b1" stroke-width="1"/>
+                <line x1="80" y1="40" x2="80" y2="240" stroke="#b8b8b1" stroke-width="1"/>
+                <line x1="80" y1="40" x2="660" y2="40" stroke="#deded9" stroke-width="1" stroke-dasharray="3 3"/>
+                <line x1="80" y1="140" x2="660" y2="140" stroke="#deded9" stroke-width="1" stroke-dasharray="3 3"/>
+                <text x="72" y="244" class="svg-sub" text-anchor="end">0</text>
+                <text x="72" y="144" class="svg-sub" text-anchor="end">0.5</text>
+                <text x="72" y="44" class="svg-sub" text-anchor="end">1.0</text>
+                <text x="80" y="258" class="svg-sub" text-anchor="middle">0</text>
+                <text x="241" y="258" class="svg-sub" text-anchor="middle">200</text>
+                <text x="402" y="258" class="svg-sub" text-anchor="middle">400</text>
+                <text x="563" y="258" class="svg-sub" text-anchor="middle">600</text>
+                <text x="660" y="258" class="svg-sub" text-anchor="middle">720</text>
+                <text x="370" y="276" class="svg-sub" text-anchor="middle">notifications sent</text>
+                <polyline points="80,240 112,177.5 144,115 177,52.5 185,40" fill="none" stroke="#ad4b43" stroke-width="2"/>
+                <circle cx="185" cy="40" r="4" fill="#ad4b43"/>
+                <text x="194" y="56" class="svg-step" fill="#ad4b43">COMMIT fails: 54000</text>
+                <text x="194" y="72" class="svg-sub">idle in transaction, notified channel</text>
+                <polyline points="80,240 402,240" fill="none" stroke="#367f59" stroke-width="2"/>
+                <text x="250" y="230" class="svg-sub">same listener, other channel: 0.0000</text>
+                <polyline points="80,240 225,240 273,236.1 322,224.4 370,212.7 418,200.9 467,189.2 515,177.5 563,165.8 612,154.1 660,142.3" fill="none" stroke="#3c6f97" stroke-width="2"/>
+                <text x="470" y="168" class="svg-sub" text-anchor="end">client stopped reading</text>
+                <text x="470" y="182" class="svg-sub" text-anchor="end">(cap 1,024 pages)</text>
+                <text x="20" y="306" class="svg-note">Usage is pages held over the cap; every notification here is about one page. Red and green: cap 128 pages.</text>
+                <text x="20" y="322" class="svg-note">Blue: cap 1,024 pages, flat until the kernel socket buffers filled. Single runs, loopback.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              A stuck listener costs the queue only when it falls behind what senders write. On another channel, 19 advances it
+              for free; on the notified channel, or behind a client that does not read, it holds every page written after it,
+              and the publisher's COMMIT is what fails.
+            </p>
+          </figure>
+
+          <p>
+            The collection's cross-system harness made the same point next to Redis and NATS: one healthy listener, one whose
+            client stopped reading, the cap at its 64-page minimum, 1 KiB payloads. After 2,177 committed NOTIFYs every further
+            one failed at COMMIT, 223 times before the harness stopped. Nothing committed was lost to anyone. The healthy listener
+            got exactly 2,177; the stalled one, once it read, got all 2,177 too, and its connection stayed open. The failed
+            NOTIFYs reached no one, because their transactions aborted. Single run <span class="recon">measured here</span>. That
+            is <a href="../no-broker/#D27">D27</a>, class D: one listener on a notified channel that does not read makes
+            every NOTIFY in the instance fail once the queue fills.
+          </p>
+
+          <h3>The warning names the wrong thing</h3>
+          <p>
+            From 50% full, every sender's <code>asyncQueueFillWarning</code> warns, at most once every 5 s for the whole instance
+            (<code>QUEUE_FULL_WARN_INTERVAL</code>, <code>async.c:382</code>). It finds the listener at the minimum position and
+            describes it. <code>async.c:2221-2228</code>:
+          </p>
+<pre><code>		ereport(WARNING,
+				(errmsg("NOTIFY queue is %.0f%% full", fillDegree * 100),
+				 (minPid != InvalidPid ?
+				  errdetail("The server process with PID %d is among those with the oldest transactions.", minPid)
+				  : 0),
+				 (minPid != InvalidPid ?
+				  errhint("The NOTIFY queue cannot be emptied until that process ends its current transaction.")</code></pre>
+          <p>
+            The code picks the minimum position and never checks what that backend is doing <span class="src">from the code</span>.
+            The documentation names one cause, a session that LISTENs and then stays in a long transaction
+            <span class="src">from the docs</span>. The lab's listener that stopped reading was neither. To see what it was, look
+            again at the function that delivers. <code>async.c:3069-3084</code>:
+          </p>
+<pre><code>	/*
+	 * We must run asyncQueueReadAllNotifications inside a transaction, else
+	 * bad things happen if it gets an error.
+	 */
+	StartTransactionCommand();
+
+	asyncQueueReadAllNotifications();
+
+	CommitTransactionCommand();
+
+	/*
+	 * If this isn't an end-of-command case, we must flush the notify messages
+	 * to ensure frontend gets them promptly.
+	 */
+	if (flush)
+		pq_flush();</code></pre>
+          <p>
+            There are two places a write can block. The output buffer is 8,192 bytes (<code>PQ_SEND_BUFFER_SIZE</code>,
+            <code>pqcomm.c:120</code>). When it is full, <code>internal_putbytes</code> switches the socket to blocking mode and
+            flushes in the middle of the pass (<code>pqcomm.c:1283-1290</code>). A pass with more than 8 KiB to write blocks there,
+            inside the delivery transaction, with its snapshot registered. A pass with less leaves its bytes in the buffer, commits,
+            and blocks in the trailing <code>pq_flush()</code> with no transaction at all. The blocked write waits on the latch
+            with no timeout, under wait event <code>ClientWrite</code> (<code>be-secure.c:347-368</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Round 2 reproduced both, on 19.0 and on 18.7, with a 64-page cap and a client that never reads
+            (<code>r2lab.py regime 19|18</code>) <span class="recon">measured here</span>. Regime A, ten 7.9 KB NOTIFYs per
+            transaction: within 0.5 s the listener showed <code>idle</code>, <code>Client/ClientWrite</code>, an open transaction
+            and <code>backend_xmin</code> 689, which stayed fixed for 8.6 s; the 29th transaction's COMMIT failed after 290
+            notifications. Regime B, one 4,000-byte NOTIFY every 10 ms: the listener kept up for about 5 s, roughly 1.9 MB into
+            kernel buffers, then showed <code>idle</code>, <code>ClientWrite</code>, no transaction and no xmin, and the queue
+            filled to the error at 577. The two lines from <code>out_regime_19.txt</code>:
+          </p>
+<pre><code>t=  0.5s notifies=  250 usage=0.46875 listener(...)=('869682', 'idle', 'Client', 'ClientWrite', 't', None, '689', '0.5', '0.5')
+t=  5.1s notifies=  475 usage=0.203125 listener(...)=('869936', 'idle', 'Client', 'ClientWrite', 'f', None, None, None, '5.1')</code></pre>
+          <p>
+            Which regime you get depends on whether the pass that first meets a full socket has more than 8 KiB to write, and
+            batching can push a run of small notifications over that line. Both pin the queue. Both look <code>idle</code> in
+            <code>pg_stat_activity</code>, because the pass starts from inside the client read and the state reported before the
+            read is never replaced (<code>postgres.c:518-529</code>). Only regime A holds back the xmin horizon of the whole
+            instance, and with it VACUUM. And the warning reads the same in both: in B the named process has no transaction, and in
+            A its transaction is the server's own delivery pass, which ends only when the client reads. Figure 8 puts
+            the listener's states on one page. This is <a href="../no-broker/#D26">D26</a>, class D, wording unchanged on
+            master.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-f7">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">Where a listener's backend is when it is not reading, and the two places a client can stop it</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1000 470" role="img" aria-label="State diagram. A backend running a query or inside a transaction block only sets a flag when signalled. When idle and reading the next command, a signal starts a delivery pass in its own transaction. If the pass fills the 8 KiB output buffer and the socket is full, it blocks inside the transaction holding an xmin: regime A. Otherwise the pass commits and the trailing pq_flush runs; if the socket is full it blocks there with no transaction: regime B. Both show state idle and wait event ClientWrite. The queue-fill hint, end its current transaction, fits neither.">
+                <defs>
+                  <marker id="fig-p2-f7-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-f7-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="40" y="24" class="svg-lane">THE LISTENER'S BACKEND · 19.0 AND 18.7 ALIKE</text>
+                <rect x="40" y="48" width="220" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="52" y="70" class="svg-step">Running a query</text>
+                <text x="52" y="88" class="svg-sub">signal: flag only</text>
+                <rect x="40" y="118" width="220" height="50" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="52" y="140" class="svg-step">In a transaction block</text>
+                <text x="52" y="158" class="svg-sub">signal: flag only</text>
+                <text x="40" y="190" class="svg-note">Delivered at end of command, never inside.</text>
+                <line x1="260" y1="73" x2="338" y2="104" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f7-st)"/>
+                <line x1="260" y1="143" x2="338" y2="124" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p2-f7-st)"/>
+                <rect x="340" y="84" width="220" height="60" fill="#dfede5" stroke="#367f59"/>
+                <text x="352" y="106" class="svg-step">Idle: reading next command</text>
+                <text x="352" y="124" class="svg-sub">ClientRead · no transaction</text>
+                <line x1="560" y1="114" x2="636" y2="114" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <text x="566" y="106" class="svg-sub">SIGUSR1</text>
+                <rect x="640" y="70" width="320" height="90" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="652" y="92" class="svg-step">Delivery pass, its own transaction</text>
+                <text x="652" y="110" class="svg-sub">StartTransactionCommand · snapshot</text>
+                <text x="652" y="126" class="svg-sub">one 'A' per match into the 8 KiB</text>
+                <text x="652" y="142" class="svg-sub">output buffer, no per-message flush</text>
+                <line x1="900" y1="160" x2="900" y2="256" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <text x="892" y="200" class="svg-sub" text-anchor="end">buffer full and</text>
+                <text x="892" y="214" class="svg-sub" text-anchor="end">socket full</text>
+                <rect x="640" y="260" width="320" height="86" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="652" y="282" class="svg-step">Regime A: blocked mid-pass</text>
+                <text x="652" y="300" class="svg-sub">pass has more than 8 KiB to write</text>
+                <text x="652" y="316" class="svg-sub">ClientWrite · in transaction</text>
+                <text x="652" y="332" class="svg-sub">xmin held: VACUUM held back too</text>
+                <path d="M680,160 L680,230 L460,230 L460,256" fill="none" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <text x="472" y="222" class="svg-sub">pass ends, transaction commits</text>
+                <rect x="340" y="260" width="220" height="60" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="352" y="282" class="svg-step">Trailing pq_flush()</text>
+                <text x="352" y="300" class="svg-sub">no transaction</text>
+                <line x1="380" y1="260" x2="380" y2="148" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <text x="388" y="200" class="svg-sub">flushed</text>
+                <line x1="340" y1="290" x2="304" y2="290" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-f7-ctl)"/>
+                <rect x="40" y="260" width="260" height="86" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="52" y="282" class="svg-step">Regime B: blocked in the flush</text>
+                <text x="52" y="300" class="svg-sub">socket full after commit</text>
+                <text x="52" y="316" class="svg-sub">ClientWrite · no transaction</text>
+                <text x="52" y="332" class="svg-sub">no xmin</text>
+                <rect x="40" y="372" width="920" height="76" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="52" y="394" class="svg-step">The 50% warning's HINT: "until that process ends its current transaction"</text>
+                <text x="52" y="414" class="svg-sub">A: the transaction is the server's own pass; it ends only when the client reads.</text>
+                <text x="52" y="432" class="svg-sub">B: there is no transaction. Both show state 'idle'. Freed by: client reads, or pg_terminate_backend.</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              States and block points from <code>async.c</code>, <code>postgres.c</code> and <code>pqcomm.c</code>; both regimes
+              reproduced on 19.0 and 18.7. Neither is a long transaction in the documentation's sense, so the advice the server
+              prints cannot be followed.
+            </p>
+          </figure>
+
+          <p>
+            Draining the socket releases the listener in both regimes: in A it delivered all 280 queued notifications, 2.2 MB,
+            returned to <code>ClientRead</code>, lost its transaction and xmin, and usage went to 0. The kernel threshold where a
+            non-reading client starts to block its backend was only bracketed, at 1.4–1.9 MB, and depends on loopback buffer
+            autotuning. None of this was crash-tested; there is nothing durable here to test.
+          </p>
+
+          <h2 id="p2-timeouts"><span class="secnum">07</span>No timeout frees a blocked listener</h2>
+          <p>
+            An operator's first thought for a stuck session is a timeout. Postgres has three that sound right:
+            <code>transaction_timeout</code>, <code>idle_in_transaction_session_timeout</code> and
+            <code>idle_session_timeout</code>. None of them frees a listener blocked on a client that does not read. The reason is
+            one function. A blocked socket write, when its latch is set, calls <code>ProcessClientWriteInterrupt(true)</code> and
+            retries (<code>be-secure.c:347-368</code>). That function acts on one thing only. <code>postgres.c:564-575</code>:
+          </p>
+<pre><code>	if (ProcDiePending)
+	{
+		/*
+		 * We're dying.  If it's not possible to write, then we should handle
+		 * that immediately, else a stuck client could indefinitely delay our
+		 * response to the signal.  If we haven't tried to write yet, make
+		 * sure the process latch is set, so that if the write would block
+		 * then we'll come back here and die.  If we're done writing, also
+		 * make sure the process latch is set, as we might've undesirably
+		 * cleared it while writing.
+		 */
+		if (blocked)</code></pre>
+          <p>
+            <code>ProcDiePending</code> is SIGTERM, which is what <code>pg_terminate_backend</code> sends. Query cancel and all
+            three timeouts only set a pending flag and the latch; the FATAL is raised later, by <code>ProcessInterrupts</code>,
+            which a blocked write never calls (<code>postinit.c:1419-1424</code>, <code>postgres.c:3570-3580</code>)
+            <span class="src">from the code</span>. Each timeout has a second reason of its own:
+          </p>
+          <ul>
+            <li><code>idle_in_transaction_session_timeout</code> is armed only when the main loop is about to send
+              ReadyForQuery inside a transaction block (<code>postgres.c:4675-4687</code>). An idle listener is outside one, and the
+              server's delivery transaction starts later, from inside the client read. It never arms.</li>
+            <li><code>transaction_timeout</code> is armed by <code>StartTransaction</code> for every transaction
+              (<code>xact.c:2272-2274</code>), so it covers regime A's delivery pass, which the documentation's wording, explicit
+              transactions and single statements, does not mention (<a href="../no-broker/#D94">D94</a>, class C). In
+              regime B the pass has already committed. Nothing is pending.</li>
+            <li><code>idle_session_timeout</code> is armed when an idle session sends ReadyForQuery and disarmed only after the
+              next client message is read (<code>postgres.c:4733-4739</code>, <code>:4795-4796</code>). Receiving notifications
+              does not touch it.</li>
+          </ul>
+          <p>
+            Round 2 set each one to 2 s on the listener session only and ran both regimes on 19.0 and 18.7
+            (<code>r2lab.py regime 19|18</code>) <span class="recon">measured here</span>. Figure 9 is the result.
+          </p>
+
+          <figure class="figure" id="fig-p2-f9">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">What frees a listener blocked on a client that does not read (2 s settings, 19.0 and 18.7 alike)</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead>
+                  <tr><th>Setting or action</th><th>A, blocked</th><th>A, after drain</th><th>B, blocked</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>idle_<wbr/>in_<wbr/>transaction_<wbr/>session_<wbr/>timeout</td>
+                    <td style="background: var(--red-soft)">never fires</td>
+                    <td style="background: var(--red-soft)">never fires</td>
+                    <td style="background: var(--red-soft)">never fires, nor on a later NOTIFY</td></tr>
+                  <tr><td>transaction_<wbr/>timeout</td>
+                    <td style="background: var(--red-soft)">not for 8.6 s blocked</td>
+                    <td style="background: var(--orange-soft)">FATAL 25P04, 2.0 s after the drain began, while idle</td>
+                    <td style="background: var(--red-soft)">never fires; survives the drain</td></tr>
+                  <tr><td>idle_<wbr/>session_<wbr/>timeout</td>
+                    <td style="background: var(--red-soft)">not while blocked</td>
+                    <td style="background: var(--orange-soft)">alive 14.7 s later; 57P05 only on a later NOTIFY</td>
+                    <td style="background: var(--orange-soft)">killed at 2.0 s, before it got stuck</td></tr>
+                  <tr><td>pg_<wbr/>terminate_<wbr/>backend</td>
+                    <td style="background: var(--green-soft)">frees it in 0.1 s</td>
+                    <td>not needed</td>
+                    <td style="background: var(--green-soft)">frees it in 0.1 s</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              A and B are the two regimes of §06. Red: no effect. Orange: the timeout acts, late or at the wrong session. Green: frees the stuck listener, and queue
+              usage returns to 0. Only termination works while the client is not reading. <code>statement_timeout</code> was not
+              tested.
+            </p>
+          </figure>
+
+          <p>
+            The <code>transaction_timeout</code> case looks like a stale flag but is not one. Sampling the drain every 0.25 s, the
+            regime-A listener was back in <code>ClientRead</code> with no transaction 0.26 s into the drain, and was terminated
+            "due to transaction timeout" 2.0 s after the drain began. The delivery transaction really had run past 2 s; the flag
+            was set then, and nothing acted on it until a later SIGALRM set the latch. <code>timeout.c</code> leaves the kernel
+            interval timer armed when a timeout is disabled, and its handler always ends <code>timeout.c:374-377</code>:
+          </p>
+<pre><code>	 * SIGALRM is always cause for waking anything waiting on the process
+	 * latch.
+	 */
+	SetLatch(MyLatch);</code></pre>
+          <p>
+            A re-run with 3.5 s killed the listener 3.53 s after the drain, which ties the delay to the timer armed by the next
+            delivery pass <span class="recon">measured here</span>. The timeout was real; its enforcement was late. The register
+            files the whole row as <a href="../no-broker/#D92">D92</a>, class D, unchanged on master as of 2026-12-04.
+          </p>
+          <p>
+            <code>idle_session_timeout</code> has the opposite problem. Its documentation defines idle as "waiting for a client
+            query", which a LISTEN-only session always is. A healthy listener that read one notification every 0.5 s and sent no
+            query was killed at exactly 2.0 s with 57P05 on both versions; the other two timeouts left it alive for 6 s
+            (<code>r2lab.py idlectl 19|18</code>) <span class="recon">measured here</span>. Neither that setting's entry nor the
+            LISTEN page warns about it (<a href="../no-broker/#D93">D93</a>). The practical answer is monitoring: a
+            listener in <code>ClientWrite</code> while usage climbs, then <code>pg_terminate_backend</code>.
+          </p>
+
+          <h2 id="p2-what-it-is-not"><span class="secnum">08</span>Not durable, not replicated, not pooled, not private</h2>
+          <p>
+            Put the pieces together and the delivery contract is short. A notification reaches the sessions that are listening, on
+            that instance, when the sender commits, at most once. Everything outside that sentence is missing, and each gap is in the
+            code or the docs.
+          </p>
+
+          <h3>Not durable</h3>
+          <p>
+            The queue is not WAL-logged, not fsync'd, and wiped at every start (§02). A listener that disconnects stops being a
+            listener: on first LISTEN a backend registers a <code>before_shmem_exit</code> hook that removes it from every channel
+            and from the listener array (<code>async.c:1432-1440</code>), and nothing remembers what it missed. A client that
+            reconnects must re-read whatever state the notifications were about. There is no acknowledgement either: a
+            successful COMMIT means the entries are in the queue in commit order and listeners have been signalled, never that
+            anyone read them. No crash or power-loss test was run here; the
+            code makes the answer plain <span class="src">from the code</span>.
+          </p>
+
+          <h3>Not replicated</h3>
+          <p>
+            NOTIFY needs an XID, so it cannot run during recovery. LISTEN could, but is refused "lest the user get the wrong idea";
+            UNLISTEN is allowed as a no-op (<code>utility.c:327-340</code>). Both are allowed in a read-only transaction on a
+            primary. The hot-standby chapter lists them among commands refused on a standby, stricter than ordinary read-only
+            transactions <span class="src">from the docs</span>. On a streaming standby in the lab (<code>standby.sh</code>)
+            <span class="recon">measured here</span>:
+          </p>
+<pre><code>standby&gt; LISTEN ch
+    ERROR:  cannot execute LISTEN during recovery
+standby&gt; NOTIFY ch, 'x'
+    ERROR:  cannot execute NOTIFY during recovery
+standby&gt; SELECT pg_notify('ch','x')
+    ERROR:  cannot execute NOTIFY during recovery
+standby&gt; UNLISTEN ch</code></pre>
+          <p>
+            Queue usage on the standby read 0. Notifications sent on the primary never reach it, and after a failover the new
+            primary starts with an empty queue and no listeners
+            <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Not pooled</h3>
+          <p>
+            A LISTEN registration belongs to one server session. A transaction-mode pooler hands that session to other clients
+            between transactions, so it cannot carry LISTEN: PgBouncer's feature map marks LISTEN "Never" supported in transaction
+            pooling, while NOTIFY works in every mode <span class="src">from the docs</span>. A listener needs a session-mode pool
+            or a direct connection, and each listener is a full backend process, which is what the 1,000 bystanders of §04 were.
+            Together with the standby refusal this is <a href="../no-broker/#D31">D31</a>, class D.
+          </p>
+
+          <h3>Not private</h3>
+          <p>
+            "Notifications are visible to all users" is the documentation's whole statement on access control
+            (<code>notify.sgml:36-37</code>). There is no privilege on a channel. Any session in the database can LISTEN on any
+            channel and read every payload sent to it
+            (<a href="../no-broker/#D30">D30</a>, class D, documented). Payloads that carry anything sensitive belong in a
+            table with privileges, with the notification carrying only a key <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            What Postgres offers in exchange is the property the other brokers in this collection do not: a notification exists
+            if and only if the data change it describes committed, in one order for the instance.
+            Against Part 1's <a href="../one-publish/#p1-six-questions">six questions</a>: an exact channel per database;
+            at-most-once, only to sessions connected at commit and only if the transaction commits; total commit order per
+            instance; a behind listener pins the shared queue until a publisher's COMMIT fails with 54000; the payload written
+            once, then a signal and a wake-up per interested listener per batch, with every NOTIFY commit serialised; and no
+            distribution, because there is one instance.
+            <a href="../keeping-the-messages/">Part 3</a> turns to a system that keeps the messages instead.
+          </p>
+
+          <h2 id="p2-sources"><span class="secnum">09</span>Sources</h2>
+          <ul>
+            <li>PostgreSQL <code>REL_19_0</code> (<code>5c839a2a</code>, 2026-11-16): <code>async.c</code>, <code>xact.c</code>,
+              <code>postgres.c</code>, <code>pqcomm.c</code>, <code>be-secure.c</code>, <code>timeout.c</code>,
+              <code>predicate.c</code>, <code>fe-protocol3.c</code> and the SGML docs.</li>
+            <li>PostgreSQL <code>REL_18_7</code> (<code>f5c41f66</code>), for every 18-vs-19 comparison; both built from source with
+              the same flags.</li>
+            <li><a href="https://www.postgresql.org/docs/devel/sql-notify.html">postgresql.org: NOTIFY</a> and
+              <a href="https://www.postgresql.org/docs/devel/runtime-config-client.html">runtime-config-client</a>, for the
+              documented contract and the three timeouts.</li>
+            <li><a href="https://www.pgbouncer.org/features.html">pgbouncer.org/features</a>, for LISTEN in transaction pooling.</li>
+            <li>Lab outputs, each beside the script that wrote it: <code>lab/results/postgres-notify/</code>,
+              <code>lab/results/patterns/</code> and <code>lab/results/r2-postgres/</code>. Register ids (D25–D36, D91–D96) point at
+              the findings register in <a href="../no-broker/#p5-findings">Part 5</a>.</li>
+          </ul>
+          <p>Re-running the lab (from <code>~/pubsub-ref</code>; <code>python</code> is the lab virtualenv, and the scripts expect
+            PostgreSQL 19.0 and 18.7 built from source under <code>lab/</code>):</p>
+<pre><code>L="flock ~/pubsub-ref/lab/.cpu.lock"
+$L bash lab/results/postgres-notify/run.sh proxy semantics limits      # out_basic.txt
+$L bash lab/results/postgres-notify/run.sh fill blocked lockwait       # out_queue.txt
+QPAGES=1024 $L bash lab/results/postgres-notify/run.sh blocked lockwait  # out_blocked_lock.txt
+$L bash lab/results/postgres-notify/bench.sh                           # out_bench.txt
+$L bash lab/results/postgres-notify/standby.sh                         # out_standby.txt
+$L python lab/results/patterns/xlab.py stall pg                        # patterns/stall_pg.txt
+for c in wake fanout regime idlectl serial; do for v in 19 18; do
+  $L python lab/results/r2-postgres/r2lab.py $c $v                     # r2-postgres/out_${c}_${v}.txt
+done; done</code></pre>
+          <p class="footnote">
+            <strong>Provenance.</strong> Sourced: every <code>path:line</code> above, read at the pins. Measured here: loopback
+            runs on a shared 2-vCPU machine, relative only, from <code>run.sh</code>, <code>bench.sh</code>,
+            <code>standby.sh</code>, <code>xlab.py stall pg</code> and <code>r2lab.py wake|fanout|regime|serial|idlectl 19|18</code>.
+            Mine: the readings marked reconstruction, and the schematic layout of every figure. Not verified: the residual 1.2–1.3 times dearer wake-up at 1,000 woken
+            listeners and the 25.8 ms p99 (need <code>perf</code> or more cores); the kernel-buffer threshold at which a
+            non-reading client blocks its backend, bracketed at 1.4–1.9 MB (vary <code>net.ipv4.tcp_rmem</code>); whether late
+            timeout enforcement also follows other blocked writes, such as a large <code>COPY … TO STDOUT</code> to a client that
+            stops reading; which releases introduced the three timeouts. No crash or power-loss test was run. Nothing was reported
+            upstream.
+          </p>
+        </section>
+      </article>
+
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <p>
+          <a href="../">Pub/sub, taken apart</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../one-publish/">Part 1: One publish, many subscribers</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../keeping-the-messages/">Part 3: When pub/sub keeps the messages</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../leases-and-acks/">Part 4: Leases, acks and "exactly once"</a>
+          <span aria-hidden="true"> · </span>
+          <a href="../no-broker/">Part 5: Pub/sub with no broker</a>
+          <span aria-hidden="true"> · </span>
+          <a href="mailto:suraj@xo.builders">suraj@xo.builders</a>
+        </p>
+      </div>
+    </footer>
+    <script>
+      /*
+       * Inline copy of shared/paper.js — reading time, progress bar,
+       * floating TOC, contents rail, scroll-spy. Posts stay self-contained
+       * (a post never depends on the viewer); keep this in sync with
+       * shared/paper.js when that file changes. See AGENTS.md §5.
+       */
+(() => {
+  "use strict";
+
+  /* Reading time — #reading-time, computed from main's innerText. */
+  const readingTime = document.querySelector("#reading-time");
+  if (readingTime) {
+    const readingText = document.querySelector("main")?.innerText || "";
+    const wordCount = readingText.trim().split(/\s+/).filter(Boolean).length;
+    const roundedMinutes = Math.max(5, Math.round(wordCount / 225 / 5) * 5);
+    readingTime.textContent = `About ${roundedMinutes} minutes`;
+  }
+
+  const progress = document.querySelector(".progress");
+  const floatingToc = document.querySelector(".floating-toc");
+  const tocButton = floatingToc
+    ? floatingToc.querySelector(".toc-button")
+    : null;
+  const tocButtonLabel = floatingToc
+    ? floatingToc.querySelector(".toc-button-label")
+    : null;
+  const tocLinks = floatingToc
+    ? [...floatingToc.querySelectorAll(".toc-menu a")]
+    : [];
+  const contentsRail = document.querySelector(".contents-rail");
+  const railLinks = contentsRail
+    ? [...contentsRail.querySelectorAll("a")]
+    : [];
+  const contentsLinks = [...tocLinks, ...railLinks];
+  const introduction = document.querySelector("#introduction");
+
+  /* Floating TOC — open/close, Escape, click-outside, close on navigate. */
+  if (floatingToc && tocButton) {
+    const setTocOpen = (open) => {
+      floatingToc.classList.toggle("open", open);
+      tocButton.setAttribute("aria-expanded", String(open));
+    };
+
+    tocButton.addEventListener("click", () => {
+      setTocOpen(!floatingToc.classList.contains("open"));
+    });
+
+    document.addEventListener("click", (event) => {
+      if (!floatingToc.contains(event.target)) setTocOpen(false);
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && floatingToc.classList.contains("open")) {
+        setTocOpen(false);
+        tocButton.focus();
+      }
+    });
+
+    tocLinks.forEach((link) => {
+      link.addEventListener("click", () => setTocOpen(false));
+    });
+  }
+
+  /*
+   * Progress bar + nav reveal, rAF-throttled. The bar width is set
+   * directly with no transition, so prefers-reduced-motion is honored
+   * as-is (paper.css additionally zeroes all transition durations under
+   * the reduced-motion media query).
+   */
+  if (progress || floatingToc || contentsRail) {
+    let ticking = false;
+
+    const updateScroll = () => {
+      ticking = false;
+      if (progress) {
+        const available = document.documentElement.scrollHeight - innerHeight;
+        progress.style.width =
+          (available > 0 ? (scrollY / available) * 100 : 0) + "%";
+      }
+      if (floatingToc) {
+        floatingToc.classList.toggle("visible", scrollY > 420);
+      }
+      if (contentsRail) {
+        const threshold = introduction ? introduction.offsetTop - 180 : 420;
+        contentsRail.classList.toggle("visible", scrollY > threshold);
+      }
+    };
+
+    addEventListener(
+      "scroll",
+      () => {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(updateScroll);
+      },
+      { passive: true },
+    );
+    updateScroll();
+  }
+
+  /*
+   * Scroll-spy — observe every element inside <main> (or body) whose id
+   * has a corresponding href="#<id>" link in the rail or TOC; highlight
+   * those links and update the TOC button label.
+   */
+  if (contentsLinks.length && "IntersectionObserver" in window) {
+    const linkedIds = new Set(
+      contentsLinks.map((link) => (link.hash || "").slice(1)).filter(Boolean),
+    );
+    const scope = document.querySelector("main") || document.body;
+    const spyTargets = [...scope.querySelectorAll("[id]")].filter((element) =>
+      linkedIds.has(element.id),
+    );
+
+    if (spyTargets.length) {
+      const sectionObserver = new IntersectionObserver(
+        (entries) => {
+          const visible = entries
+            .filter((entry) => entry.isIntersecting)
+            .sort(
+              (a, b) => a.boundingClientRect.top - b.boundingClientRect.top,
+            );
+
+          if (!visible[0]) return;
+          const id = visible[0].target.id;
+
+          contentsLinks.forEach((link) => {
+            link.classList.toggle("active", link.hash === "#" + id);
+          });
+
+          const activeLink = tocLinks.find((link) => link.hash === "#" + id);
+          if (activeLink && tocButtonLabel) {
+            tocButtonLabel.textContent = activeLink.classList.contains(
+              "toc-parent",
+            )
+              ? activeLink.textContent
+              : "§ " + activeLink.textContent.replace(" · ", " ");
+          }
+        },
+        { rootMargin: "-14% 0px -72% 0px", threshold: 0 },
+      );
+
+      spyTargets.forEach((section) => sectionObserver.observe(section));
+    }
+  }
+})();
+    </script>
+  </body>
+</html>

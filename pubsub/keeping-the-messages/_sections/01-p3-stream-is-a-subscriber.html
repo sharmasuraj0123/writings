@@ -1,0 +1,166 @@
+          <h2 id="p3-stream-is-a-subscriber"><span class="secnum">{{S}}</span>A stream is a subscriber</h2>
+          <p class="lede">
+            Publish/subscribe is one idea: address what a message is about, and let something in the middle decide who gets it.
+            Every system in this collection is defined by where it puts the buffer and who pays when a subscriber falls behind.
+            JetStream's answer is a log. It adds storage to NATS without changing the router: a stream is one more subscriber
+            that writes what it hears to disk, and a consumer is a cursor over that log, not a copy of it. A slow subscriber
+            stops being a crisis, because the log absorbs it. The cost moves into the promises. An ack means the page cache, or a
+            majority of unsynced logs. The duplicate window survives a leader kill, but forgets a removed message once the
+            replica leading at retry time has restarted. <a href="../one-publish/#p1-slow">Part 1</a> showed NATS core cutting a
+            slow subscriber; this part keeps its messages.
+          </p>
+          <p>
+            Start with the plumbing. A stream is configured by <code>StreamConfig</code>. Its first fields are the subjects it
+            captures, a retention policy, the limits (messages, bytes, age, per subject), a discard policy, the storage type, the
+            replica count and the duplicate window (<code>stream.go:52-67</code>) <span class="src">from the code</span>. The way
+            it captures those subjects is the whole design. <code>stream.go:5307-5315</code>:
+          </p>
+<pre><code>func (mset *stream) subscribeToStream() error {
+	if mset.active {
+		return nil
+	}
+	for _, subject := range mset.cfg.Subjects {
+		if _, err := mset.subscribeInternal(subject, jsRequestHandler(mset.processInboundJetStreamMsg)); err != nil {
+			return err
+		}
+	}</code></pre>
+          <p>
+            For each subject the stream makes an ordinary subscription, on its own internal client, whose callback is
+            <code>processInboundJetStreamMsg</code> <span class="src">from the code</span>. The router does not know it is talking
+            to storage. A publish to <code>ord.new</code> is matched against the subscription list exactly as in
+            <a href="../one-publish/#p1-nats-publish">Part 1</a>, and the stream's subscription is one more match. Inside one
+            account, two streams may not capture overlapping subjects: creation fails with error 10065, "subjects overlap with an
+            existing stream" (<code>stream.go:1914-1926</code>).
+          </p>
+
+          <h3>The ingest queue</h3>
+          <p>
+            The callback does not store anything. It copies the message and pushes it onto a per-stream in-process queue, an
+            <code>ipQueue</code>, and returns to the publisher's read loop (<code>stream.go:6573-6589</code>). The queue is bounded.
+            <code>streamDefaultMaxQueueMsgs = 100_000</code> and <code>streamDefaultMaxQueueBytes = 128 * 1024 * 1024</code>
+            (<code>stream.go:522-523</code>), overridable server-wide. When a push fails, <code>stream.go:6176-6188</code> decides
+            what the publisher hears:
+          </p>
+<pre><code>	if _, err := ib.push(im); err != nil {
+		im.returnToPool()
+		streamName := mset.getCfgName()
+		mset.srv.RateLimitWarnf("Dropping messages due to excessive stream ingest rate on '%s' > '%s': %s", mset.acc.Name, streamName, err)
+		if rply != _EMPTY_ {
+			hdr := []byte("NATS/1.0 429 Too Many Requests\r\n\r\n")
+			b, _ := json.Marshal(&amp;JSPubAckResponse{PubAck: &amp;PubAck{Stream: streamName}, Error: NewJSStreamTooManyRequestsError()})
+			mset.outq.send(newJSPubMsg(rply, _EMPTY_, _EMPTY_, hdr, b, nil, 0))
+		}
+	}</code></pre>
+          <p>
+            A publisher that gave a reply subject gets a <code>429 Too Many Requests</code>. A publisher that did not, which is
+            what a plain core-NATS publish looks like, gets nothing; the only trace is a rate-limited warning in the server log
+            (<a href="../no-broker/#D44">D44</a>) <span class="src">from the code</span>. So the first place a JetStream message can vanish is before it is stored,
+            and only a request-style publish can tell.
+          </p>
+
+          <h3>One goroutine, then the ack</h3>
+          <p>
+            A single goroutine per stream, <code>internalLoop</code>, drains two queues: the ingest queue, storing or proposing
+            each message, and the outbound queue <code>outq</code>, through which publish acks and consumer deliveries go back into
+            core NATS (<code>stream.go:8686</code>, <code>:8719-8781</code>). Before storing, it reads the conditional headers:
+            <code>Nats-Msg-Id</code> for dedup, <code>Nats-Expected-Stream</code>, <code>Nats-Expected-Last-Sequence</code>,
+            <code>Nats-Expected-Last-Subject-Sequence</code> and <code>Nats-Expected-Last-Msg-Id</code>. A stale expected sequence
+            returns an error ack and stores nothing (<code>stream.go:744-749</code>, <code>:6916-6924</code>); in the lab it came
+            back as error 10071 with <code>"seq":0</code> <span class="recon">measured here</span>.
+          </p>
+          <p>
+            On a single replica (R1) the order is fixed. <code>store.StoreMsg</code> returns a sequence; only then is the ack built
+            and queued; only after that are consumers signalled (<code>stream.go:7477-7483</code>, <code>:7603-7626</code>). The ack
+            is a hand-built JSON prefix <code>{"stream":…,"seq":</code> with the number and <code>}</code> appended
+            (<code>stream.go:1149-1151</code>): <code>{"stream":"ORD","seq":1}</code>, 24 bytes on the wire. The stream does not
+            push the message to anyone. It pushes <code>(subject, seq)</code> onto a signal queue, and a separate goroutine matches
+            the subject against the stream's own consumer list (<code>csl</code>) and pokes each matching consumer
+            (<code>stream.go:8522-8557</code>) <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-f1">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Pub/sub with a log in the middle: the stream subscribes, stores, then signals cursors</p>
+            </div>
+            <div class="figure-body plain">
+                <svg viewBox="0 0 1100 360" role="img" aria-label="A publisher sends to the core NATS router. The router matches the subject and delivers to ordinary subscribers and to the stream's internal subscription. The internal subscription pushes onto an ingest queue capped at 100,000 messages or 128 MiB; overflow returns 429 only if there is a reply subject. The stream's internalLoop stores the record in the file store, sends the PubAck through outq, then pushes subject and sequence onto a signal queue. A signal goroutine pokes matching consumers. Each consumer reads the store at its own sequence and publishes the delivery back into core NATS through outq.">
+                <defs>
+                  <marker id="fig-p3-f1-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p3-f1-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-f1-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="20" class="svg-lane">CORE NATS (UNCHANGED)</text>
+                <text x="20" y="200" class="svg-lane">STREAM ORD (ONE INTERNAL CLIENT)</text>
+                <rect x="20" y="40" width="140" height="56" fill="#ffffff" stroke="#252525"/>
+                <text x="32" y="64" class="svg-step">publisher</text>
+                <text x="32" y="82" class="svg-sub">HPUB ord.new</text>
+                <rect x="220" y="40" width="190" height="56" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="232" y="64" class="svg-step">router</text>
+                <text x="232" y="82" class="svg-sub">sublist match</text>
+                <rect x="470" y="40" width="190" height="56" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="482" y="64" class="svg-step">plain subscribers</text>
+                <text x="482" y="82" class="svg-sub">as in Part 1</text>
+                <line x1="160" y1="68" x2="216" y2="68" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-f1-d)"/>
+                <line x1="410" y1="68" x2="466" y2="68" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-f1-d)"/>
+                <line x1="315" y1="96" x2="315" y2="212" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-f1-d)"/>
+                <rect x="220" y="216" width="190" height="56" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="232" y="240" class="svg-step">internal sub</text>
+                <text x="232" y="258" class="svg-sub">copy, push, return</text>
+                <rect x="440" y="216" width="170" height="56" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="452" y="240" class="svg-step">ingest ipQueue</text>
+                <text x="452" y="258" class="svg-sub">100k msgs / 128 MiB</text>
+                <line x1="410" y1="244" x2="436" y2="244" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-f1-d)"/>
+                <rect x="440" y="300" width="170" height="44" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="452" y="320" class="svg-sub">full: 429 if reply</text>
+                <text x="452" y="336" class="svg-sub">else dropped, logged</text>
+                <line x1="525" y1="272" x2="525" y2="296" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-f1-c)"/>
+                <rect x="640" y="216" width="170" height="56" fill="#ffffff" stroke="#252525"/>
+                <text x="652" y="240" class="svg-step">internalLoop</text>
+                <text x="652" y="258" class="svg-sub">StoreMsg → seq</text>
+                <line x1="610" y1="244" x2="636" y2="244" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f1-c)"/>
+                <rect x="640" y="300" width="170" height="44" fill="#dfede5" stroke="#367f59"/>
+                <text x="652" y="320" class="svg-step">file store</text>
+                <text x="652" y="336" class="svg-sub">one copy</text>
+                <line x1="725" y1="272" x2="725" y2="296" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-f1-d)"/>
+                <rect x="700" y="40" width="160" height="56" fill="#ffffff" stroke="#252525"/>
+                <text x="712" y="64" class="svg-step">outq</text>
+                <text x="712" y="82" class="svg-sub">1 PubAck, 2 deliveries</text>
+                <line x1="725" y1="216" x2="760" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p3-f1-c)"/>
+                <text x="748" y="160" class="svg-num">1</text>
+                <polyline points="780,40 780,30 330,30 330,36" fill="none" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-f1-d)"/>
+                <rect x="840" y="216" width="110" height="56" fill="#ece6f3" stroke="#765b98"/>
+                <text x="852" y="240" class="svg-step">sigq</text>
+                <text x="852" y="258" class="svg-sub">(subj, seq)</text>
+                <line x1="810" y1="244" x2="836" y2="244" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p3-f1-s)"/>
+                <rect x="975" y="200" width="110" height="36" fill="#ffffff" stroke="#252525"/>
+                <text x="985" y="223" class="svg-sub">consumer A</text>
+                <rect x="975" y="250" width="110" height="36" fill="#ffffff" stroke="#252525"/>
+                <text x="985" y="273" class="svg-sub">consumer B</text>
+                <line x1="950" y1="236" x2="971" y2="220" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p3-f1-s)"/>
+                <line x1="950" y1="252" x2="971" y2="266" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p3-f1-s)"/>
+                <line x1="1030" y1="286" x2="1030" y2="322" stroke="#3c6f97" stroke-width="1.5"/>
+                <line x1="1030" y1="322" x2="814" y2="322" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-f1-d)"/>
+                <text x="860" y="314" class="svg-sub">each reads at its seq</text>
+                <line x1="1030" y1="200" x2="864" y2="92" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-f1-d)"/>
+                <text x="944" y="138" class="svg-num">2</text>
+                <text x="880" y="64" class="svg-note">client kind JETSTREAM:</text>
+                <text x="880" y="80" class="svg-note">no fast-producer stall</text>
+                </svg>
+            </div>
+            <p class="figure-caption">
+              Thin blue is data, thick black is control, dashed purple is a signal. The router is the same as in Part 1. Storage
+              sits behind an ordinary subscription, and everything that leaves JetStream, acks and deliveries alike, re-enters core
+              NATS as a publish from the stream's internal client.
+            </p>
+          </figure>
+
+          <p>
+            That re-entry has one consequence worth stating precisely. Acks, deliveries and republishes enter core NATS through
+            the stream's internal client calling <code>processInboundClientMsg</code> (<code>stream.go:8693-8694</code>,
+            <code>:8765</code>, <code>:8776</code>). They obey the same routing and the subscriber-side cut-offs from Part 1,
+            <code>max_pending</code> and <code>write_deadline</code>. They do not obey the fast-producer stall: that brake applies to
+            connections of kind CLIENT (<code>client.go:4054-4061</code>), and the stream's client is kind JETSTREAM
+            (<code>server.go:1951-1952</code>) <span class="src">from the code</span>. A consumer's delivery subscriber can still be
+            cut as slow; the stream itself is never throttled for feeding it.
+          </p>

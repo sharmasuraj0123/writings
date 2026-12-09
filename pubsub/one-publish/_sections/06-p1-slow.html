@@ -1,0 +1,332 @@
+          <h2 id="p1-slow"><span class="secnum">{{S}}</span>When a subscriber stops reading</h2>
+          <p>
+            A subscriber that stops reading does not stop the broker from writing to it. First its kernel receive buffer
+            fills, then the server's send buffer, and from then on every copy from §03 and §04 piles up in user space.
+            Both brokers have to decide how big that pile may get and what happens at the limit. Redis protects the
+            publisher and cuts the subscriber, silently. NATS brakes the publisher first, then cuts the subscriber, and
+            keeps braking for a while after it has cut it.
+          </p>
+
+          <h3>Redis: one policy, disconnect</h3>
+          <p>
+            A client with <code>CLIENT_PUBSUB</code> that is not a replica is in the <code>pubsub</code> class for output
+            limits (<code>networking.c:5498-5506</code>). The defaults are compiled in
+            (<code>redis/src/config.c:184-188</code>):
+          </p>
+<pre><code>clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT] = {
+    {0, 0, 0}, /* normal */
+    {1024*1024*256, 1024*1024*64, 60}, /* slave */
+    {1024*1024*32, 1024*1024*8, 60}  /* pubsub */
+};</code></pre>
+          <p>
+            That is a hard limit of 32 MiB and a soft limit of 8 MiB for 60 seconds. The hard limit fires as soon as
+            the buffered bytes reach it. The soft limit records a timestamp on first sight and fires only when it has
+            been exceeded continuously; the test is <code>elapsed &lt;= soft_limit_seconds</code> on
+            <code>server.unixtime</code>, which has one-second resolution, so it fires after <em>more</em> than 60 whole
+            seconds, and only when the check runs again (<code>networking.c:5571-5596</code>). The size tested is the
+            logical output size, including bytes held by reference. In the publish path the subscriber is freed
+            asynchronously, from cron synchronously; either way the server logs a WARNING with its <code>CLIENT LIST</code>
+            line and bumps <code>client_output_buffer_limit_disconnections</code> (<code>networking.c:5613-5638</code>)
+            <span class="src">from the code</span>. There is no other policy. PUBLISH never blocks, never drops a single
+            message for a live subscriber, and has no queue outside the output buffer to fall back on
+            <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            In the lab a subscriber with a 4 KiB receive buffer that never read was cut at <code>omem=33,570,576</code>,
+            just over 32 MiB, after about 33,300 publishes of 1 KiB in 0.16 s. The log said "scheduled to be closed ASAP
+            for overcoming of output buffer limits", and PUBLISH, which had one subscriber, began returning 0. Of those
+            33,000 messages the subscriber, woken later, read 1,795,582 bytes, about 1,700 frames that had already
+            reached the kernel, then EOF. Everything in Redis's buffer went with the client. With only a soft limit
+            (<code>pubsub 0 1mb 3</code>) and no further publishes, the cron closed the subscriber 3.19 s after the
+            last publish <span class="recon">measured here</span>, a single run. The register files the silence and the
+            off-by-one second as <a href="../no-broker/#D20">D20</a>, class D, unchanged upstream.
+          </p>
+
+          <figure class="figure wide" id="p1-f6">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Where the buffer lives: Redis's per-client output buffer and NATS's pending list, with their lines, above the same kernel drain</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 420" role="img" aria-label="Two vertical buffers. Left, Redis: a per-subscriber output buffer, c->buf then a list of reply blocks, with a soft line at 8 MiB that must be exceeded for more than 60 seconds and a hard line at 32 MiB where the subscriber is freed and its buffer discarded. Right, NATS: a per-subscriber pending list of pooled buffers, with a stall gate at 75 percent of max_pending, 48 MiB, and the MaxPending cut at 64 MiB which marks the connection closed; beside it the writeLoop with a 10 second write_deadline timer on each batch. Below both, the kernel socket buffers that a stuck reader never drains.">
+                <defs>
+                  <marker id="p1-f6-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="p1-f6-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="40" y="28" class="svg-lane">REDIS 8.12 · ONE SUBSCRIBER</text>
+                <text x="580" y="28" class="svg-lane">NATS 2.15.3 · ONE SUBSCRIBER</text>
+
+                <rect x="120" y="50" width="120" height="256" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="120" y="242" width="120" height="64" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="130" y="296" class="svg-sub">c-&gt;buf + replies</text>
+                <line x1="104" y1="242" x2="256" y2="242" stroke="#d98226" stroke-width="1.5" stroke-dasharray="5 3"/>
+                <text x="262" y="238" class="svg-step">8 MiB soft</text>
+                <text x="262" y="254" class="svg-sub">cut after &gt; 60 whole s</text>
+                <line x1="104" y1="50" x2="256" y2="50" stroke="#ad4b43" stroke-width="2.5"/>
+                <text x="262" y="48" class="svg-step">32 MiB hard</text>
+                <text x="262" y="64" class="svg-sub">free client, discard buffer</text>
+                <text x="262" y="80" class="svg-sub">publisher never waits</text>
+                <text x="40" y="180" class="svg-note">grows by</text>
+                <text x="40" y="196" class="svg-note">one copy</text>
+                <text x="40" y="212" class="svg-note">per PUBLISH</text>
+
+                <rect x="660" y="50" width="120" height="256" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="660" y="114" width="120" height="192" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="670" y="296" class="svg-sub">pooled buffers</text>
+                <line x1="644" y1="114" x2="796" y2="114" stroke="#d98226" stroke-width="2" stroke-dasharray="5 3"/>
+                <text x="802" y="110" class="svg-step">75% = 48 MiB</text>
+                <text x="802" y="126" class="svg-sub">stall gate: client publishers</text>
+                <text x="802" y="141" class="svg-sub">wait 2–5 ms, ≤10 ms per pass</text>
+                <line x1="644" y1="50" x2="796" y2="50" stroke="#ad4b43" stroke-width="2.5"/>
+                <text x="802" y="48" class="svg-step">64 MiB max_pending</text>
+                <text x="802" y="64" class="svg-sub">mark closed; gate stays shut</text>
+                <rect x="802" y="190" width="240" height="56" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="812" y="211" class="svg-step">writeLoop, blocked in write</text>
+                <text x="812" y="230" class="svg-sub">write_deadline 10 s per batch</text>
+                <path d="M800,218 L784,218" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#p1-f6-st)"/>
+                <text x="580" y="180" class="svg-note">grows by</text>
+                <text x="580" y="196" class="svg-note">MSG line +</text>
+                <text x="580" y="212" class="svg-note">payload</text>
+
+                <rect x="40" y="340" width="1000" height="40" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="56" y="365" class="svg-step">Kernel socket buffers (server send + client receive)</text>
+                <text x="520" y="365" class="svg-sub">a reader that never reads never drains them</text>
+                <path d="M180,306 L180,336" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f6-data)"/>
+                <path d="M720,306 L720,336" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f6-data)"/>
+                <text x="40" y="408" class="svg-note">Bars to scale within each system only. Red: the cut. Orange dashed: the first line. Purple: the timer that ends it.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Redis has one line that matters and one actor: the subscriber is freed and the publisher never notices.
+              NATS has three lines, and the one that actually ends a stuck subscriber is the write deadline, not
+              <code>max_pending</code> <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <h3>NATS: two cut-offs and a brake</h3>
+          <p>
+            NATS checks the pending bytes every time it queues outbound data, and opens a stall gate on the way
+            (<code>nats-server/server/client.go:2690-2714</code>, trimmed):
+          </p>
+<pre><code>	if c.kind == CLIENT &amp;&amp; c.out.pb &gt; c.out.mp {
+		// Perf wise, it looks like it is faster to optimistically add than
+		// checking current pb+len(data) and then add to pb.
+		c.out.pb -= int64(len(data))
+		...
+		c.Noticef("Slow Consumer Detected: MaxPending of %d Exceeded", c.out.mp)
+		c.markConnAsClosed(SlowConsumerPendingBytes)
+		return
+	}
+	// If the outbound connection is &gt; 75% of maximum pending allowed, create a stall gate.
+	if c.out.pb &gt; c.out.mp/4*3 &amp;&amp; c.out.stc == nil {
+		c.out.stc = make(chan struct{})
+	}</code></pre>
+          <p>
+            The cut at <code>max_pending</code>, 64 MiB by default, applies to client connections only. The tipping
+            message's bytes are already copied; only the counter is rolled back, and the close sets
+            <code>skipFlushOnClose</code>, so everything queued is discarded (<code>client.go:2099-2102</code>). The
+            second cut-off is <code>write_deadline</code>, 10 s per socket write batch. For clients its policy is close;
+            routes, gateways and leaf nodes default to retry, which keeps the link and marks it slow
+            (<code>client.go:2074-2081</code>). The brake is the gate. A CLIENT-kind publisher delivering to a
+            subscriber with a gate open waits in <code>stalledWait</code>: 2 ms, or 5 ms once the subscriber is at the
+            limit, capped at 10 ms per readLoop pass (<code>client.go:124-126</code>, <code>:3821-3859</code>). The cap
+            resets every pass (<code>:1505-1510</code>), so the brake is sustained. Route, gateway, leaf and
+            JetStream-internal publishers are never stalled <span class="src">from the code</span>.
+          </p>
+          <p>
+            Now the order of four things. <code>markConnAsClosed</code> does not close the socket when a writeLoop
+            exists; it signals the writeLoop to do the teardown (<code>client.go:2172-2181</code>). That writeLoop is stuck
+            in a write to a peer that reads nothing, until the deadline. The gate opens only after a write that sent
+            everything it attempted, or below 75%, or in <code>closeConnection</code> (<code>:2009-2014</code>,
+            <code>:6507-6513</code>). And <code>deliverMsg</code> stalls before it checks whether the subscriber is closed
+            (<code>nats-server/server/client.go:4057-4071</code>):
+          </p>
+<pre><code>	if c.kind == CLIENT &amp;&amp; client.out.stc != nil {
+		if srv.getOpts().NoFastProducerStall {
+			mt.addEgressEvent(client, sub, errMsgTraceFastProdNoStall)
+			client.mu.Unlock()
+			return false
+		}
+		client.stalledWait(c)
+	}
+
+	// Check for closed connection
+	if client.isClosed() {</code></pre>
+          <p>
+            Put together, a subscriber NATS has already given up on keeps throttling every matching client publisher
+            until <code>write_deadline</code> fires <span class="recon">reconstruction</span>. The cross-system harness
+            shows it from outside (Figure {{p1-f7}}). One publisher, one healthy and one stuck subscriber, 1 KiB
+            messages. Redis never slowed the publisher: about 80,000–97,000 msg/s throughout, the stuck subscriber cut
+            before the first 0.5 s sample. NATS ran at about 98,000 msg/s until about 50,600 messages, roughly 75% of 64
+            MiB at 1,041 bytes a frame, then held the publisher near 4,500 msg/s, about 20× slower. It logged
+            <code>MaxPending of 67108864 Exceeded</code> at 07:33:54.636 and <code>WriteDeadline of 10s exceeded</code> for
+            the same <code>cid:6</code> at 07:34:00.658. In between, <code>/varz</code> still showed three connections,
+            the server logged <code>Producer was stalled for a total of 10ms</code> three more times, and the rate stayed
+            at 4,500. Only when connections fell to two did it rise, to about 52,000 <span class="recon">measured here</span>.
+            A re-run with <code>max_pending: 16MB</code> condemned the subscriber earlier and throttled for about 9 s
+            after it: the window is set by when the write began blocking, not by the limit. Both are single runs,
+            loopback, relative only. This is <a href="../no-broker/#D1">D1</a>, class D, unchanged on
+            <code>main</code>.
+          </p>
+
+          <figure class="figure wide" id="p1-f7">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One stuck subscriber, publisher rate over time: Redis flat, NATS braked through and past the cut</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 380" role="img" aria-label="Three strips on one time axis from 0 to 11 seconds, publisher rate on a log scale from 1,000 to 100,000 messages per second. Redis: flat at about 90,000 until it finishes at about 1.7 seconds, with the subscriber cut before 0.5 seconds. NATS, max_pending 64 MiB: about 98,000 until 0.5 seconds, then about 4,500 until about 10 seconds, with the MaxPending mark around 4 seconds and the WriteDeadline close about 6 seconds later, then about 52,000. NATS, max_pending 16 MiB: about 4,500 from early in the run, MaxPending at about 1.1 seconds, WriteDeadline about 9 seconds later, then about 39,000.">
+                <g class="svg-sub">
+                  <text x="1040" y="22" text-anchor="end">loopback, 2 vCPU · relative only · single runs</text>
+                </g>
+                <!-- x axis: 0 s at 140, 11 s at 1040 => 81.8 px/s -->
+                <g stroke="#deded9">
+                  <line x1="140" y1="40" x2="140" y2="330"/><line x1="304" y1="40" x2="304" y2="330"/><line x1="467" y1="40" x2="467" y2="330"/>
+                  <line x1="631" y1="40" x2="631" y2="330"/><line x1="795" y1="40" x2="795" y2="330"/><line x1="958" y1="40" x2="958" y2="330"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="140" y="350" text-anchor="middle">0 s</text><text x="304" y="350" text-anchor="middle">2</text>
+                  <text x="467" y="350" text-anchor="middle">4</text><text x="631" y="350" text-anchor="middle">6</text>
+                  <text x="795" y="350" text-anchor="middle">8</text><text x="958" y="350" text-anchor="middle">10</text>
+                </g>
+                <!-- strip 1: y 40..110 ; log10: 100k at 44, 10k at 75, 1k at 106 -->
+                <text x="16" y="66" class="svg-lane">REDIS</text>
+                <text x="16" y="84" class="svg-sub">32 MiB</text>
+                <line x1="140" y1="106" x2="1040" y2="106" stroke="#b8b8b1"/>
+                <path d="M140,47 L279,47" stroke="#3c6f97" stroke-width="2.5" fill="none"/>
+                <line x1="180" y1="40" x2="180" y2="106" stroke="#ad4b43" stroke-width="1.5"/>
+                <text x="186" y="100" class="svg-sub">cut &lt; 0.5 s</text>
+                <text x="290" y="52" class="svg-sub">~80–97k msg/s, then done (150,000 sent)</text>
+
+                <!-- strip 2: y 140..210 ; 100k at 144, 10k at 175, 1k at 206 -->
+                <text x="16" y="166" class="svg-lane">NATS</text>
+                <text x="16" y="184" class="svg-sub">64 MiB</text>
+                <line x1="140" y1="206" x2="1040" y2="206" stroke="#b8b8b1"/>
+                <path d="M140,144 L182,144 L182,186 L950,186 L950,153 L1040,153" stroke="#3c6f97" stroke-width="2.5" fill="none"/>
+                <line x1="459" y1="140" x2="459" y2="206" stroke="#d98226" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <text x="465" y="150" class="svg-sub">MaxPending: marked closed (≈4 s)</text>
+                <line x1="950" y1="140" x2="950" y2="206" stroke="#ad4b43" stroke-width="1.5"/>
+                <text x="944" y="218" class="svg-sub" text-anchor="end">WriteDeadline, 6.0 s later</text>
+                <text x="200" y="182" class="svg-sub">~4.5k</text>
+                <text x="190" y="140" class="svg-sub">98k</text>
+                <text x="976" y="148" class="svg-sub">~52k</text>
+                <rect x="459" y="180" width="491" height="12" fill="#ad4b43" opacity="0.12"/>
+                <text x="600" y="176" class="svg-note">condemned, still braking</text>
+
+                <!-- strip 3: y 250..320 ; 100k at 254, 10k at 285, 1k at 316 -->
+                <text x="16" y="276" class="svg-lane">NATS</text>
+                <text x="16" y="294" class="svg-sub">16 MiB</text>
+                <line x1="140" y1="316" x2="1040" y2="316" stroke="#b8b8b1"/>
+                <path d="M140,254 L152,254 L152,296 L966,296 L966,267 L1040,267" stroke="#3c6f97" stroke-width="2.5" fill="none"/>
+                <line x1="230" y1="250" x2="230" y2="316" stroke="#d98226" stroke-width="1.5" stroke-dasharray="4 3"/>
+                <text x="236" y="262" class="svg-sub">MaxPending ≈1.1 s</text>
+                <line x1="966" y1="250" x2="966" y2="316" stroke="#ad4b43" stroke-width="1.5"/>
+                <text x="960" y="330" class="svg-sub" text-anchor="end">WriteDeadline, 9.0 s later</text>
+                <text x="300" y="290" class="svg-sub">~4.5k</text>
+                <text x="976" y="262" class="svg-sub">~39k</text>
+                <rect x="230" y="290" width="736" height="12" fill="#ad4b43" opacity="0.12"/>
+
+                <text x="140" y="372" class="svg-note">Rates on a log scale per strip (1k to 100k msg/s). Mark positions from sample times and log timestamps; both MaxPending marks are interpolated.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The red band is the time NATS spent braking a publisher for a subscriber it had already condemned: about
+              6 s in the first run, about 9 s with a smaller <code>max_pending</code>. Redis's publisher never saw the
+              subscriber at all <span class="recon">measured here</span>, cross-system harness, single runs.
+            </p>
+          </figure>
+
+          <h3>Fan-in, and the switch that turns the brake off</h3>
+          <p>
+            The 10 ms budget belongs to the producer's readLoop pass (<code>producer.in.tst</code>), so each of N
+            publishers is braked separately and nothing adds their stall time up per subscriber. A second harness, with
+            Python publishers and 1 KiB frames, measured what that means (Figure {{p1-f11}}). While the condemned
+            subscriber was still open, the aggregate rate was about 5.9k msg/s with one publisher, 23.4k with four and
+            92.6k with sixteen, against 550–660k once it was gone: about 110× for one publisher, only about 5–6× for
+            sixteen. More publishers reached <code>max_pending</code> sooner, at 3.01, 0.97 and 0.57 s, and the brake
+            still lasted to the <code>write_deadline</code> close at 10.01 s in all three. The server logged six
+            "Producer was stalled" lines per run while <code>stalled_clients</code> counted 4,559, 17,976 and 62,764
+            stalls <span class="recon">measured here</span>. A healthy subscriber on the same subject was neither braked
+            nor dropped. The 20× above and the 110× here come from different harnesses and are not a comparison: the
+            ratio depends on the harness.
+          </p>
+          <p>
+            <code>no_fast_producer_stall: true</code>, added in v2.11.0, replaces the wait with a drop, for client
+            publishers only. With it the publisher ran at 650–740k msg/s and <code>stalled_clients</code> stayed 0. The
+            stuck subscriber's <code>pending_bytes</code> froze at 50,332,350–50,332,356, just above 75% of 64 MiB
+            (50,331,648), because every message that arrives while the gate exists is dropped. So
+            <code>max_pending</code> never fires, and the subscriber stays connected, losing everything, until
+            <code>write_deadline</code> closes it at 10.0 s. At 9.96 s its <code>out_msgs</code> read 7,197,820 against
+            about 48,000 messages actually buffered <span class="recon">measured here</span>. The only per-message
+            record is a message-trace egress event, for traced messages; there is no counter. docs.nats.io says the
+            server "drops messages to the slow consumer instead" and stops there. The register holds the black hole as
+            <a href="../no-broker/#D99">D99</a>, class D, and the missing consequences in the docs as <a href="../no-broker/#D100">D100</a>, class
+            C. Setting both knobs, <code>no_fast_producer_stall</code> and <code>write_deadline: "1s"</code>, gave the
+            shortest bad window measured: publisher unbraked at about 647k msg/s, subscriber closed at 1.01 s.
+          </p>
+
+          <figure class="figure wide" id="p1-f11">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Fan-in onto one stuck NATS subscriber: aggregate publish rate for 1, 4 and 16 publishers, and with no_fast_producer_stall</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 400" role="img" aria-label="Publisher aggregate rate from 0 to 12 seconds on a log scale from 1,000 to 1,000,000 messages per second. One publisher: about 5,900 while the condemned subscriber is open, MaxPending at 3.01 s, close at 10.01 s, then about 660,000. Four publishers: about 23,400, MaxPending at 0.97 s, close at 10.01 s, then about 620,000. Sixteen publishers: about 92,600, MaxPending at 0.57 s, close at 10.01 s, then about 552,000. With no_fast_producer_stall: one publisher flat at about 737,000 throughout, subscriber pinned at 75 percent of max_pending, every message to it dropped, closed at 10.01 s.">
+                <text x="1040" y="22" class="svg-sub" text-anchor="end">loopback, 2 vCPU · Python publishers, 1 KiB · relative only</text>
+                <!-- x: 0 s at 160, 12 s at 1040 => 73.3 px/s ; y log: 1M at 50, 100k at 120, 10k at 190, 1k at 260 -->
+                <g stroke="#deded9">
+                  <line x1="160" y1="50" x2="1040" y2="50"/><line x1="160" y1="120" x2="1040" y2="120"/>
+                  <line x1="160" y1="190" x2="1040" y2="190"/><line x1="160" y1="260" x2="1040" y2="260"/>
+                </g>
+                <g class="svg-sub" text-anchor="end">
+                  <text x="150" y="54">1M</text><text x="150" y="124">100k</text><text x="150" y="194">10k</text><text x="150" y="264">1k msg/s</text>
+                </g>
+                <g class="svg-sub" text-anchor="middle">
+                  <text x="160" y="282">0 s</text><text x="307" y="282">2</text><text x="453" y="282">4</text><text x="600" y="282">6</text>
+                  <text x="747" y="282">8</text><text x="893" y="282">10</text><text x="1040" y="282">12</text>
+                </g>
+                <line x1="894" y1="40" x2="894" y2="266" stroke="#ad4b43" stroke-width="1.5"/>
+                <text x="888" y="40" class="svg-sub" text-anchor="end">write_deadline close, 10.01 s (all runs)</text>
+
+                <!-- 1 pub: 5.9k -> y = 260 - 70*log10(5.9)=260-54=206 ; 660k -> 260-70*2.82=63 -->
+                <path d="M160,206 L894,206 L894,63 L1040,63" stroke="#3c6f97" stroke-width="2.5" fill="none"/>
+                <circle cx="381" cy="206" r="4" fill="#d98226"/>
+                <text x="392" y="222" class="svg-sub">1 publisher ~5.9k · MaxPending 3.01 s</text>
+                <!-- 4 pub: 23.4k -> 260-70*1.369=164 ; 620k -> 65 -->
+                <path d="M160,164 L894,164 L894,65" stroke="#367f59" stroke-width="2.5" fill="none"/>
+                <circle cx="231" cy="164" r="4" fill="#d98226"/>
+                <text x="242" y="158" class="svg-sub">4 publishers ~23.4k · MaxPending 0.97 s</text>
+                <!-- 16 pub: 92.6k -> 260-70*1.967=122 ; 552k -> 69 -->
+                <path d="M160,122 L894,122 L894,69" stroke="#765b98" stroke-width="2.5" fill="none"/>
+                <circle cx="202" cy="122" r="4" fill="#d98226"/>
+                <text x="213" y="116" class="svg-sub">16 publishers ~92.6k · MaxPending 0.57 s</text>
+                <!-- nfps: 737k -> 260-70*2.867=59 -->
+                <path d="M160,59 L894,59" stroke="#252525" stroke-width="1.5" stroke-dasharray="6 4" fill="none"/>
+                <text x="170" y="80" class="svg-sub">no_fast_producer_stall, 1 publisher ~737k: never braked</text>
+                <text x="960" y="98" class="svg-sub">550–660k</text>
+                <text x="960" y="112" class="svg-sub">after close</text>
+
+                <rect x="160" y="310" width="734" height="34" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="172" y="331" class="svg-sub">no_fast_producer_stall: subscriber pinned at 50,332,356 B (75% line); every message dropped; out_msgs counts them</text>
+                <text x="16" y="331" class="svg-lane">STUCK SUB</text>
+                <circle cx="387" cy="374" r="4" fill="#d98226"/>
+                <text x="398" y="378" class="svg-sub">MaxPending: subscriber marked closed, brake continues</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Fan-in weakens the brake almost linearly, and does not shorten it: the window ends at the write deadline
+              in every run. The switch removes the brake and makes the window silent instead
+              <span class="recon">measured here</span>, one harness, single runs per row.
+            </p>
+          </figure>
+
+          <p>
+            The memory bill differs as well. Redis held about 32 MiB for the dead subscriber and then freed it. NATS
+            held up to 64 MiB, and the server's RSS went from about 15 MB to about 97 MB during the run
+            <span class="recon">measured here</span>. Even the counter disagrees with itself: <code>slow_consumers</code>,
+            commented as counting clients disconnected, ended at 2 for one client, because MaxPending and WriteDeadline
+            each counted it (<a href="../no-broker/#D2">D2</a>, class C; a route over-count was fixed upstream
+            after the pin). Neither broker tells the publisher which subscriber cost it anything. Postgres has no
+            per-subscriber buffer at all and sends the bill to every publisher instead:
+            <a href="../inside-the-transaction/#p2-full-queue">Part 2</a> follows that path.
+          </p>

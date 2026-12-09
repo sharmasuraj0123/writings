@@ -1,0 +1,238 @@
+          <h2 id="p1-across-nodes"><span class="secnum">{{S}}</span>Across nodes: broadcast, shards and interest</h2>
+          <p>
+            One node is where the copying happens. More than one node raises the sixth question: how do interest and
+            messages get from one server to another? Redis never tells another node what its clients want. NATS always
+            does, and only one hop at a time.
+          </p>
+
+          <h3>Redis without a cluster: the replication stream</h3>
+          <p>
+            Outside cluster mode, <code>publishCommand</code> calls <code>forceCommandPropagation(c,PROPAGATE_REPL)</code>
+            (§03). The command goes to the replication stream and not to the AOF. Replicas re-execute it and deliver to
+            their own subscribers (<code>redis/src/pubsub.c:876-877</code>, <code>server.c:3941</code>)
+            <span class="src">from the code</span>. In the lab a PUBLISH on the master reached a subscriber on the
+            replica, and the master's AOF held the SET but no PUBLISH. That stream also feeds the replication backlog.
+            After the link was killed, five PUBLISHes made during the gap, each answered <code>:0</code> on the
+            master, reached the replica's subscriber 0.85 s later through a partial resync
+            <span class="recon">measured here</span>. A replica's subscribers can get messages late, which no other
+            path in Redis pub/sub does (<a href="../no-broker/#D17">D17</a>, class D). Replication of PUBLISH is
+            old: "Now PUBLISH commands are replicated to slaves" (<code>4005fef12</code>) landed on 2010-04-02, four days
+            after pub/sub itself.
+          </p>
+
+          <h3>Redis Cluster: every node, every time</h3>
+          <p>
+            In a cluster the same PUBLISH goes over the cluster bus instead. The source says plainly what it does
+            (<code>redis/src/cluster_legacy.c:4202-4204</code>): "For now we do very little, just propagating [S]PUBLISH
+            messages across the whole cluster. In the future we'll try to get smarter". Then
+            (<code>cluster_legacy.c:4208-4216</code>):
+          </p>
+<pre><code>void clusterPropagatePublish(robj *channel, robj *message, int sharded) {
+    clusterMsgSendBlock *msgblock;
+
+    if (!sharded) {
+        msgblock = clusterCreatePublishMsgBlock(channel, message, CLUSTERMSG_TYPE_PUBLISH);
+        clusterBroadcastMessage(msgblock);
+        clusterMsgSendBlockDecrRefCount(msgblock);
+        return;
+    }</code></pre>
+          <p>
+            <code>clusterBroadcastMessage</code> skips only the node itself and nodes still in handshake, so every master
+            and every replica of every shard gets every classic PUBLISH, subscribers or not. The block is built once and
+            shared by reference across links. A receiving node delivers with plain <code>pubsubPublishMessage</code> and
+            never re-propagates, so the path is one hop; it skips building objects only when it has no subscriptions of
+            that kind at all, not per channel (<code>cluster_legacy.c:3490-3514</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The frame is not small. Its length is the whole cluster header plus 8 bytes of lengths plus channel and
+            payload (<code>cluster_legacy.c:4099-4100</code>):
+          </p>
+<pre><code>    size_t msglen = sizeof(clusterMsg)-sizeof(union clusterMsgData);
+    msglen += sizeof(clusterMsgDataPublish) - 8 + channel_len + message_len;</code></pre>
+          <p>
+            The header is 2,256 bytes, because every bus message carries the sender's slot bitmap: 16,384 slots at one
+            bit each, 2,048 bytes at offset 80, pinned by <code>static_assert</code>s in <code>cluster_legacy.h:278-288</code>.
+            The header builder fills it for PUBLISH too. Figure {{p1-f10}} lays one captured frame out to scale.
+            To capture it the lab announced each node's bus port as a logging proxy, so every frame passed through user
+            space; the frame and counter totals matched exactly. One <code>PUBLISH news hello</code>, a 38-byte request,
+            produced three frames of exactly 2,273 bytes: 2,256 + 8 + 4 + 5. Across a sweep of channels from 1 to 64
+            bytes and payloads from 0 to 100,000, every frame was 2,264 + channel + payload. Then 2,000 publishes of 16
+            bytes with no subscriber anywhere made 6,000 frames and 13,716,000 bytes: 6,858 bus bytes per publish against
+            a 52-byte request, about 132× <span class="recon">measured here</span>. The bus was plaintext; under 8.12's
+            default <code>tls-cluster</code> each frame also pays TLS framing. For scale, the idle 4-node cluster's own
+            heartbeat was about 25 KB/s with <code>cluster-node-timeout 5000</code>. This is
+            <a href="../no-broker/#D15">D15</a>, class D. The "future work" comment is still on <code>unstable</code>.
+            Valkey, the fork, has since sent a light header to peers that support it, 24 + channel + payload bytes, so
+            the overhead is a Redis cost, not one the bus design forces.
+          </p>
+
+          <figure class="figure wide" id="p1-f10">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One Redis bus PUBLISH frame to scale: 2,273 bytes, of which 9 are the message</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" role="img" aria-label="A byte ruler of 2,273 bytes. Bytes 0 to 16: signature RCmb, total length, version, port, type, count. 16 to 40: epochs and replication offset. 40 to 80: sender name. 80 to 2128: the 2,048-byte slot bitmap, shaded, 684 bytes non-zero. 2128 to 2256: master name, IP, ports, flags and 30 reserved bytes. 2256 to 2264: channel_len and message_len. 2264 to 2273: news and hello. Below, a 16-byte publish: a 52-byte client request beside 6,858 bus bytes, three frames of 2,286.">
+                <text x="1040" y="20" class="svg-sub" text-anchor="end">captured on loopback, plaintext bus</text>
+                <!-- ruler: 0 B at 40, 2273 B at 1040 => 0.44 px/B -->
+                <text x="40" y="42" class="svg-lane">ONE FRAME, PUBLISH news hello</text>
+                <rect x="40" y="56" width="7" height="44" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="47" y="56" width="11" height="44" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="58" y="56" width="17" height="44" fill="#ece6f3" stroke="#765b98"/>
+                <rect x="75" y="56" width="901" height="44" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="976" y="56" width="57" height="44" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="1033" y="56" width="3" height="44" fill="#252525"/>
+                <rect x="1036" y="56" width="4" height="44" fill="#d98226"/>
+                <text x="380" y="83" class="svg-step">slot bitmap: 2,048 bytes at offset 80</text>
+                <g class="svg-sub" text-anchor="middle">
+                  <text x="40" y="118">0</text><text x="75" y="118">80</text><text x="976" y="118">2128</text>
+                  <text x="1040" y="118">2273</text>
+                </g>
+                <!-- zoom boxes -->
+                <text x="40" y="152" class="svg-lane">FIRST 80 BYTES</text>
+                <rect x="40" y="162" width="70" height="40" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="48" y="186" class="svg-sub">RCmb…</text>
+                <rect x="110" y="162" width="104" height="40" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="118" y="186" class="svg-sub">epochs, offset</text>
+                <rect x="214" y="162" width="176" height="40" fill="#ece6f3" stroke="#765b98"/>
+                <text x="222" y="186" class="svg-sub">sender name (40 hex)</text>
+                <g class="svg-sub"><text x="40" y="220">0</text><text x="110" y="220" text-anchor="middle">16</text><text x="214" y="220" text-anchor="middle">40</text><text x="390" y="220" text-anchor="middle">80</text></g>
+
+                <text x="560" y="152" class="svg-lane">LAST 145 BYTES</text>
+                <rect x="560" y="162" width="280" height="40" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="568" y="180" class="svg-sub">master name, IP, ports,</text>
+                <text x="568" y="196" class="svg-sub">flags, 30 reserved</text>
+                <rect x="840" y="162" width="70" height="40" fill="#252525"/>
+                <text x="848" y="186" class="svg-sub" fill="#ffffff" style="fill:#ffffff">4 | 5</text>
+                <rect x="910" y="162" width="130" height="40" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="918" y="186" class="svg-sub">newshello</text>
+                <g class="svg-sub"><text x="560" y="220" text-anchor="middle">2128</text><text x="840" y="220" text-anchor="middle">2256</text><text x="910" y="220" text-anchor="middle">2264</text><text x="1040" y="220" text-anchor="end">2273</text></g>
+
+                <text x="40" y="258" class="svg-lane">ONE 16-BYTE PUBLISH, 4 NODES</text>
+                <rect x="40" y="268" width="8" height="24" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="56" y="285" class="svg-sub">client request: 52 B</text>
+                <rect x="260" y="268" width="260" height="24" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="520" y="268" width="260" height="24" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="780" y="268" width="260" height="24" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="270" y="285" class="svg-sub">2,286 B → master</text><text x="530" y="285" class="svg-sub">2,286 B → master</text><text x="790" y="285" class="svg-sub">2,286 B → replica</text>
+                <text x="40" y="318" class="svg-note">6,858 bus bytes per publish, no subscriber anywhere; SPUBLISH on the owner sends only the replica's 2,286.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The slot bitmap is 90% of every PUBLISH frame for a short message, and it says nothing about the
+              message. Sizes are from the code and matched the capture to the byte <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <h3>Shard channels stay home</h3>
+          <p>
+            Sharded pub/sub (<code>SSUBSCRIBE</code>, <code>SPUBLISH</code>) hashes the channel to a slot like a key. An
+            SPUBLISH is sent only to the other nodes of the publisher's own shard
+            (<code>cluster_legacy.c:4220-4228</code>), at the same frame size. In the lab, a non-owner master answered
+            <code>-MOVED</code>, and 2,000 SPUBLISHes on the owner made 2,000 frames of 2,286 bytes, all to its replica:
+            a third of the classic traffic in this cluster <span class="recon">measured here</span>. S-commands are not
+            write commands, so a replica of the owner serves them. It even accepted SPUBLISH and delivered on both
+            replica and master, although redis.io says a shard message must be sent to a node that owns the slot
+            (<a href="../no-broker/#D13">D13</a>, class C). When a slot moves, nothing migrates. Both the old
+            owner and its replica pushed <code>sunsubscribe orders :0</code> to their subscribers, and the new owner had
+            none (<code>pubsub.c:578-585</code>; <a href="../no-broker/#D21">D21</a>). The client stays connected and must subscribe again at the new
+            owner.
+          </p>
+
+          <figure class="figure wide" id="p1-f8">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Across nodes: Redis broadcasts every PUBLISH to every node; NATS sends interest first, then one message per interested hop</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 380" role="img" aria-label="Left: a Redis cluster of three masters and one replica. A PUBLISH on master M2 sends one 2,273-byte frame to each of the three other nodes, whether or not they have subscribers; 10 publishes made 30 bus sends with zero subscribers. SPUBLISH on the owner M1 goes only to its replica R1. Right: a NATS cluster of three servers A, B and C. Two SUBs on A send one RS+ to B and one to C. A PUB on B sends one RMSG to A, which fans out to two MSG lines; C gets nothing.">
+                <defs>
+                  <marker id="p1-f8-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="p1-f8-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">REDIS CLUSTER · NO INTEREST PROPAGATION</text>
+                <text x="580" y="28" class="svg-lane">NATS CLUSTER · INTEREST ON 0 ↔ 1</text>
+
+                <rect x="200" y="56" width="120" height="50" rx="4" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <text x="212" y="78" class="svg-step">M2 PUBLISH</text>
+                <text x="212" y="96" class="svg-sub">reply :1 (local)</text>
+                <rect x="40" y="200" width="110" height="50" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="52" y="222" class="svg-step">M1</text><text x="52" y="240" class="svg-sub">owns orders</text>
+                <rect x="200" y="200" width="110" height="50" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="212" y="222" class="svg-step">M3</text><text x="212" y="240" class="svg-sub">no subscribers</text>
+                <rect x="360" y="200" width="120" height="50" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="372" y="222" class="svg-step">R1</text><text x="372" y="240" class="svg-sub">replica of M1</text>
+                <path d="M230,106 L110,196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f8-data)"/>
+                <path d="M258,106 L256,196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f8-data)"/>
+                <path d="M290,106 L410,196" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f8-data)"/>
+                <text x="330" y="150" class="svg-sub">3 × 2,273 B</text>
+                <path d="M150,262 C230,300 300,300 380,256" stroke="#3c6f97" stroke-width="1.2" stroke-dasharray="2 3" fill="none" marker-end="url(#p1-f8-data)"/>
+                <text x="140" y="312" class="svg-sub">SPUBLISH on M1: one frame, to R1 only</text>
+                <text x="20" y="346" class="svg-note">10 PUBLISHes, zero subscribers anywhere: 30 bus sends,</text>
+                <text x="20" y="364" class="svg-note">the same as with subscribers.</text>
+
+                <line x1="540" y1="44" x2="540" y2="360" stroke="#deded9"/>
+
+                <rect x="640" y="56" width="130" height="50" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="652" y="78" class="svg-step">A</text><text x="652" y="96" class="svg-sub">2 × SUB orders.eu.new</text>
+                <rect x="900" y="56" width="130" height="50" rx="4" fill="#ffffff" stroke="#252525"/>
+                <text x="912" y="78" class="svg-step">C</text><text x="912" y="96" class="svg-sub">no interest</text>
+                <rect x="770" y="230" width="130" height="50" rx="4" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <text x="782" y="252" class="svg-step">B</text><text x="782" y="270" class="svg-sub">PUB orders.eu.new</text>
+                <path d="M770,82 L896,82" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#p1-f8-st)"/>
+                <text x="790" y="74" class="svg-sub">RS+ (once)</text>
+                <path d="M700,106 L790,226" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#p1-f8-st)"/>
+                <text x="620" y="170" class="svg-sub">RS+ (once)</text>
+                <path d="M800,228 L726,110" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f8-data)"/>
+                <text x="770" y="160" class="svg-sub">1 × RMSG</text>
+                <path d="M640,70 L600,50" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f8-data)"/>
+                <path d="M640,96 L600,116" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#p1-f8-data)"/>
+                <text x="560" y="140" class="svg-sub">2 × MSG</text>
+                <text x="580" y="328" class="svg-note">Second local SUB sent no RS+; RS− only when the last left.</text>
+                <text x="580" y="346" class="svg-note">A routed message is never forwarded to another route.</text>
+                <text x="580" y="364" class="svg-note">Purple dashed: interest (state). Blue: messages.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Redis pays for distribution on every publish; NATS pays once per change of interest and then sends a
+              message only where it was asked for <span class="recon">measured here</span>, loopback lab clusters.
+            </p>
+          </figure>
+
+          <h3>NATS: interest first, one hop</h3>
+          <p>
+            A NATS cluster is a full mesh. By default each pair of servers holds three pooled route connections plus a
+            dedicated one for the system account, so a three-node lab cluster showed <code>num_routes=8</code> per server.
+            Interest crosses as text: <code>RS+</code> and <code>RS-</code>, with account, subject and, for queues, a
+            weight equal to the local member count. It is reference-counted per exact subject. Only a plain
+            subscription's 0 → 1 and N → 0 transitions send anything (<code>route.go:2616-2641</code>). Only local
+            interest is advertised, so interest travels one hop, and so do messages
+            (<code>nats-server/server/client.go:5600-5605</code>):
+          </p>
+<pre><code>		switch sub.client.kind {
+		case ROUTER:
+			if (c.kind != ROUTER &amp;&amp; !c.isSpokeLeafNode()) || (flags&amp;pmrAllowSendFromRouteToRoute != 0) {
+				c.addSubToRouteTargets(sub)
+			}
+			continue</code></pre>
+          <p>
+            Remote interest sits in the same account Sublist as local interest, with the route connection as its
+            client, so one trie walk finds both. Route targets are coalesced per connection: however many subscribers
+            a peer has, it gets one <code>RMSG</code> <span class="src">from the code</span>. In the lab one SUB on A sent
+            one <code>RS+ $G orders.eu.new</code> to each peer; a second SUB sent none. One publish from B to two
+            subscribers on A crossed as one <code>RMSG $G orders.eu.new 5</code> and became two <code>MSG</code> lines on
+            A; C saw nothing. There is no wildcard collapsing: 50 literal subscriptions sent 50 <code>RS+</code> lines,
+            and a later <code>x.&gt;</code> sent a 51st <span class="recon">measured here</span>.
+          </p>
+          <p>
+            Gateways join clusters. Since v2.9.0 every account is switched to Interest-Only when a gateway connects,
+            although a constant's comment still calls Optimistic "the default mode". A five-server, three-cluster lab
+            showed exactly that: 100 publishes nobody wanted crossed no gateway; 1,000 publishes to three subscribers in
+            cluster Y made 1,000 gateway <code>RMSG</code>s and 1,000 route <code>RMSG</code>s inside Y, and none to Z.
+            Adding a subscriber in Z made each publish cross twice, once per interested cluster
+            <span class="recon">measured here</span>. Interest learned over a route is passed on to gateways and leaf
+            nodes, though not to other routes, so across those boundaries interest does go further than one hop. Leaf
+            links carry <code>LS+</code> and <code>LMSG</code>, ref-counted and never echoed back to their origin. Order
+            survives a route because each account is pinned to one pooled connection (§04). The next section is about
+            what those two edge kinds get wrong.
+          </p>

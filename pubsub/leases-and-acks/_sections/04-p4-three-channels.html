@@ -1,0 +1,188 @@
+          <h2 id="p4-three-channels"><span class="secnum">{{S}}</span>Acks travel outside the stream</h2>
+          <p>
+            StreamingPull is a bidirectional stream. The proto says the server streams messages and the client streams acks and
+            deadline changes back; the server may close it with UNAVAILABLE to rebalance (<code>pubsub.proto:1353-1361</code>). Its
+            comment on the ack deadline even says to send ack IDs "in a <code>StreamingModifyAckDeadlineRequest</code> if using
+            streaming pull" (<code>pubsub.proto:1559-1562</code>) <span class="src">from the code</span>. The Go client does not.
+            Its stream carries the initial request and pings. Acks, nacks and modacks go out as separate unary
+            <code>Acknowledge</code> and <code>ModifyAckDeadline</code> RPCs, 60 s timeout each, one goroutine per batch.
+          </p>
+          <p>
+            The batch size and the batching clock sit together in <code>iterator.go:50-59</code>:
+          </p>
+<pre><code>const ackIDBatchSize int = 1000
+
+// The following configures how frequently
+// the client library will check for pending
+// acks/nacks/receipt modacks to batch them.
+const (
+	ackInterval     = 100 * time.Millisecond
+	nackInterval    = 100 * time.Millisecond
+	receiptInterval = 100 * time.Millisecond
+)</code></pre>
+          <p>
+            One <code>sender</code> goroutine multiplexes four timers: acks, nacks and receipt modacks every 100 ms, and the
+            keep-alive modacks on the adaptive tick. At v2.2.1 it had a fifth, a 30 s stream ping; v2.5.0 moved that to its own
+            goroutine, the subject of the next section. Figure {{fig-p4-f4}} lays out the three paths.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-f4">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Three channels, not one: the stream, the unary batches, the liveness monitor</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 290" role="img" aria-label="Three lanes between the Go client and the server. Lane one, the StreamingPull stream: the client sends one initial request; the server sends messages and, since protocol version 1, empty ping responses. Lane two, unary RPCs from the sender goroutine: Acknowledge every 100 milliseconds, ModifyAckDeadline 0 for nacks every 100 milliseconds, ModifyAckDeadline for receipts every 100 milliseconds, keep-alive modacks on the adaptive tick, batches of up to 1,000 IDs since v2.6.2, 2,500 before. Lane three, the v2.5.0 keep-alive goroutine: an empty ping on the stream every 30 seconds and a check every 10 seconds that half-closes the stream 15 seconds after an unanswered ping.">
+                <defs>
+                  <marker id="fig-p4-f4-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p4-f4-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-f4-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="22" class="svg-lane">GO CLIENT</text>
+                <text x="820" y="22" class="svg-lane">SERVER</text>
+                <rect x="820" y="34" width="160" height="236" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="832" y="58" class="svg-step">Subscriber</text>
+                <text x="832" y="76" class="svg-sub">service</text>
+                <rect x="20" y="34" width="230" height="62" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="58" class="svg-step">pullStream</text>
+                <text x="32" y="76" class="svg-sub">StreamingPull, 1 stream</text>
+                <line x1="250" y1="52" x2="816" y2="52" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-f4-ctl)"/>
+                <text x="270" y="46" class="svg-sub">initial request (once per open)</text>
+                <line x1="816" y1="80" x2="254" y2="80" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f4-data)"/>
+                <text x="270" y="74" class="svg-sub">messages · empty ping responses (v1)</text>
+                <rect x="20" y="118" width="230" height="78" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="142" class="svg-step">sender goroutine</text>
+                <text x="32" y="160" class="svg-sub">acks · nacks · receipts 100 ms</text>
+                <text x="32" y="178" class="svg-sub">keep-alive modacks: adaptive</text>
+                <line x1="250" y1="136" x2="816" y2="136" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f4-data)"/>
+                <text x="270" y="130" class="svg-sub">unary Acknowledge · ≤1,000 IDs (2,500 at v2.2.1)</text>
+                <line x1="250" y1="172" x2="816" y2="172" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-f4-data)"/>
+                <text x="270" y="166" class="svg-sub">unary ModifyAckDeadline · 0 s = nack · p99 s = lease</text>
+                <rect x="20" y="214" width="230" height="56" fill="#ece6f3" stroke="#765b98"/>
+                <text x="32" y="238" class="svg-step">streamKeepAliveHandler</text>
+                <text x="32" y="256" class="svg-sub">v2.5.0 · ping 30 s · check 10 s</text>
+                <line x1="250" y1="250" x2="816" y2="250" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fig-p4-f4-st)"/>
+                <text x="270" y="244" class="svg-sub">empty request on the stream every 30 s · CloseSend 15 s after an unanswered one</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Read from <code>iterator.go</code> and <code>pullstream.go</code> at v2.9.0. Messages arrive on the stream; everything
+              that ends or extends a lease leaves on unary RPCs, on timers that do not know about each other.
+            </p>
+          </figure>
+
+          <p>
+            The lab counted the calls against the pin-era fake. Receiving and acking 550 messages over one stream produced 60
+            <code>Acknowledge</code> and 60 <code>ModifyAckDeadline</code> RPCs, 550 IDs each in total, about 9 per call, and exactly
+            one client-to-server stream message <span class="recon">measured here</span>, against the fake. Acks never rode the
+            stream. Acking 1,200 held messages at once, v2.9.0 sent two <code>Acknowledge</code> RPCs of 200 and 1,000 IDs; the pin
+            sent one of 1,200. The change is <code>530b88ac7f</code>, v2.6.2, "aligned with Java's value"; two comments in
+            <code>retryModAcks</code> still say "max of 2500 ackIDs" (<code>iterator.go:982-985</code>, <a href="../no-broker/#D107">D107</a>).
+          </p>
+          <p>
+            Because acks bypass the stream, the client never reads the stream's <code>acknowledge_confirmation</code> fields, which
+            the proto says are "not guaranteed to be populated" anyway. With exactly-once, results come from per-ack-ID error
+            metadata on the unary RPCs (<code>iterator.go:868-869</code>, <code>:1241-1247</code>). Retryable codes and
+            <code>TRANSIENT_</code> reasons back off from 1 s to 64 s within the 600 s budget. Acks retry until the budget runs out;
+            modacks stop at <code>retryCount &gt; 3</code>, four retries, under a comment that says "up to 3 times" (<a href="../no-broker/#D56">D56</a>).
+          </p>
+
+          <h3>The nack race</h3>
+          <p>
+            Without exactly-once, a receipt modack is queued the moment messages arrive, fire-and-forget, with the current p99
+            deadline (<code>iterator.go:383-394</code>). If the callback then nacks quickly, <code>done()</code> files the nack in a
+            different map. <code>iterator.go:248-259</code>:
+          </p>
+<pre><code>func (it *messageIterator) done(ackID string, ack bool, r *AckResult, receiveTime time.Time) {
+	it.addToDistribution(receiveTime)
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	delete(it.keepAliveDeadlines, ackID)
+	if ack {
+		it.pendingAcks[ackID] = r
+	} else {
+		it.pendingNacks[ackID] = r
+	}
+	it.checkDrained()
+}</code></pre>
+          <p>
+            The nack goes into <code>pendingNacks</code>; the receipt stays in <code>pendingReceipts</code>. Each map is flushed by
+            its own 100 ms ticker as its own <code>ModifyAckDeadline</code> RPC, one with 0 s and one with 10 s, for the same ack ID.
+            Their arrival order is a coin toss <span class="src">from the code</span>. Figure {{fig-p4-f5}} shows both orders.
+          </p>
+
+          <figure class="figure" id="fig-p4-f5">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Two tickers, one ack ID: modack(10 s) and modack(0) in either order</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 704 250" role="img" aria-label="Two cases at the pin-era fake. Case one: the receipt modack of 10 seconds arrives, then the nack of 0 seconds; the message is redelivered about 0.1 seconds later. Case two: the nack arrives first and the receipt modack second; the fake re-leases the message for 10 seconds and redelivery takes about 10.1 seconds. The v2.9.0 fake ignores a modack after a nack, so case two also redelivers in about 0.1 seconds. Google's docs do not say what the service does.">
+                <defs>
+                  <marker id="fig-p4-f5-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="16" y="22" class="svg-lane">MODACK(10 S) THEN NACK</text>
+                <rect x="16" y="32" width="150" height="34" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="26" y="54" class="svg-sub">modack 10 s</text>
+                <rect x="176" y="32" width="120" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="186" y="54" class="svg-sub">modack 0 s</text>
+                <line x1="300" y1="49" x2="370" y2="49" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-f5-ctl)"/>
+                <rect x="376" y="32" width="300" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="386" y="54" class="svg-sub">redelivered ≈ 0.1 s · both fakes</text>
+                <text x="16" y="104" class="svg-lane">NACK THEN MODACK(10 S)</text>
+                <rect x="16" y="114" width="120" height="34" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="26" y="136" class="svg-sub">modack 0 s</text>
+                <rect x="146" y="114" width="150" height="34" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="156" y="136" class="svg-sub">modack 10 s</text>
+                <line x1="300" y1="131" x2="370" y2="131" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-f5-ctl)"/>
+                <rect x="376" y="114" width="300" height="34" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="386" y="136" class="svg-sub">v2.2.1 fake: re-leased · ≈ 10.1 s</text>
+                <rect x="376" y="156" width="300" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text x="386" y="178" class="svg-sub">v2.9.0 fake: ignored · ≈ 0.1 s</text>
+                <text x="16" y="222" class="svg-note">the service: undocumented for this case</text>
+                <text x="16" y="242" class="svg-sub">arrivals about 1 ms apart · either order seen</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              From <code>nack.txt</code>, <code>nack29.txt</code> and <code>nack29-vs-pstest229.txt</code>, measured against the
+              fakes. The client race is the same in v2.2.1 and v2.9.0; the outcome is a choice the fake makes, and the real service's
+              choice is not documented.
+            </p>
+          </figure>
+
+          <p>
+            The round-1 run, an always-nack callback against the pin-era fake <span class="recon">measured here</span>, against the fake:
+          </p>
+<pre><code>[nack]   0.035s delivery of m0 delivery_attempt=1 gap_since_previous=- -&gt; Nack
+[nack]  10.130s delivery of m0 delivery_attempt=2 gap_since_previous=10095ms -&gt; Nack
+[nack]  20.333s delivery of m0 delivery_attempt=4 gap_since_previous=103ms -&gt; Nack
+[nack]   server saw ModifyAckDeadline  0s at   0.126s
+[nack]   server saw ModifyAckDeadline 10s at   0.127s</code></pre>
+          <p>
+            The nack landed first, the 10 s modack 1 ms later re-leased the message, and redelivery took 10.1 s instead of 0.1 s.
+            The v2.9.0 fake chose otherwise. It rewrites the ack ID per delivery and, on a nack, blanks it, "to ensure subsequent
+            modacks for this same AckId fail" (<code>pstest/fake.go:1525-1540</code>). Against it the v2.9.0 client produced the same
+            pairs about 1 ms apart, but all five deliveries came about 100 ms apart and the message was dead-lettered at 0.54 s.
+            The same v2.9.0 client against the v2.2.1 fake waited 10,096 ms before its fourth delivery, and dead-lettered at 20.5 s.
+            Raw RPCs gave the same split: 10.13 s on the old fake, 0 s on the new <span class="recon">measured here</span>, against the fakes.
+          </p>
+          <p>
+            So the client race is real at v2.9.0, and the effect depends on the server. Google's docs say a nack is modack 0, and
+            that without exactly-once an expired ack ID returns OK and modacks are best effort. Five pages read on 2026-12-04 do
+            not say whether a positive modack after a nack, on an unexpired ack ID, re-leases the message
+            <span class="src">from the docs</span>. The fake's "it must fail" is a model choice. Register entry <a href="../no-broker/#D48">D48</a> stays a
+            pin-era-fake result with an unknown effect on the service. Note also that the subscription's 10 s minimum retry backoff
+            was ignored by both fakes: pstest implements no <code>RetryPolicy</code>.
+          </p>
+          <p>
+            One more consequence of keeping state off the stream: lease deadlines and pending acks live in the iterator, so a
+            reconnect keeps extending and acking messages received on the old stream, which the proto allows
+            (<code>iterator.go:114-121</code>). The stream is reopened on any retryable error with the full initial request. One
+            code is the exception. RESOURCE_EXHAUSTED is retried when opening a stream but not on an established stream's
+            <code>Recv</code>, where it ends <code>Receive</code>, although the service config and docs say it is retried
+            (<code>service.go:81-93</code>, <a href="../no-broker/#D58">D58</a>) <span class="src">from the code</span>. With every default left alone, a reconnect
+            sleeps with gax's zero-value backoff: full jitter between 1 ns and a ceiling that starts at 1 s and doubles to 30 s, and a
+            call that had been blocked 30 s or more skips the sleep altogether, since a long-lived <code>Recv</code> dying is not a
+            hot loop (<code>pullstream.go:133-148</code>, <code>:170-187</code>). None of those reopen paths knows whether the server
+            is alive. That question got its own goroutine in v2.5.0.
+          </p>
