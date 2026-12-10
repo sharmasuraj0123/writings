@@ -11,7 +11,8 @@ Writes  <slug-dir>/meta.json         — derived from the plan
 
 _plan.json: { "title", "status_pill", "kicker", "dek", "byline", "description",
   "og_description", "twitter_description", "canonical_slug", "badges_callout" (HTML for the
-  leading .callout, optional), "footer_links": [{href,label}] (optional),
+  leading .callout, optional), "footer_links": [{href,label}] (optional), "page_css" (optional, see
+  assemble-post.py),
   "sections": [ { "id", "title", "short", "brief", "target_words", "figures": [...] } ] }
 
 Section files use placeholders the stitcher resolves in document order:
@@ -83,6 +84,7 @@ def main(slugdir: pathlib.Path):
     meta["footer_links"] = plan.get("footer_links") or [
         {"href": up, "label": "Writings"}, {"href": "../", "label": "Chromium collection"},
         {"href": f"{up}whitepaper/", "label": "quirq whitepaper"}, {"href": "mailto:suraj@xo.builders", "label": "suraj@xo.builders"}]
+    if plan.get("page_css"): meta["page_css"] = plan["page_css"]
     (slugdir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     report = ap.build(slugdir)

@@ -8,7 +8,9 @@ Output:                 <slug-dir>/index.html   (then run with --validate to che
 meta.json keys: title, status_pill, kicker, dek, byline (text after "Suraj Sharma · XO Labs · "),
   description, og_description, twitter_description, canonical_slug (e.g. "chromium/blink"),
   sections: [{id, title, short}]  (short ≤ 23 chars; one per <h2 id> in order),
-  footer_links: [{href, label}]  (relative to the post dir).
+  footer_links: [{href, label}]  (relative to the post dir),
+  page_css (optional): this post's own CSS, appended after the template's rules; without it the
+  output is unchanged.
 The chrome (tokens, CSS, threadbar, floating TOC, rail, masthead, footer, paper.js) is copied
 byte-for-byte from TEMPLATE, so every post stays self-contained and identical in chrome (AGENTS.md §5).
 """
@@ -30,6 +32,8 @@ def build(slugdir: pathlib.Path):
     depth = len(pathlib.Path(meta["canonical_slug"]).parts)
     up = "../" * depth
     style, script, header = chrome()
+    if meta.get("page_css"):
+        style = style.replace("    </style>", meta["page_css"].rstrip("\n") + "\n    </style>")
     header = header.replace('href="../"', f'href="{up}"')
     secs = meta["sections"]
     for s in secs:
