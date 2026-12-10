@@ -1,0 +1,278 @@
+          <h2 id="worker-pool"><span class="secnum">{{S}}</span>The worker pool: plain first, highlighted later</h2>
+          <p class="lede">
+            The worker pool moves Shiki off the main thread. Data goes out to
+            the workers and HAST comes back. The component paints plain text
+            at once, and the highlighted rows replace it after a worker answers.
+            The docs call it experimental. In 1.5.2 it is the only thing that
+            keeps a big complete diff from freezing the page.
+          </p>
+
+          <h3>Eight workers, two caches, no name lookups</h3>
+          <p>
+            <code>WorkerPoolManager</code> calls the caller's
+            <code>workerFactory</code> <code>poolSize ?? 8</code> times
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L494-L495"><code>WorkerPoolManager.ts:494–495</code></a>).
+            Eight is a fixed default. Nothing in <code>packages/diffs/src</code>
+            reads <code>navigator.hardwareConcurrency</code>. Results go into
+            two LRU maps, <code>fileCache</code> and <code>diffCache</code>, of
+            <code>totalASTLRUCacheSize ?? 100</code> entries each
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L150-L151"><code>:150–151</code></a>).
+            Start-up races every worker against
+            <code>workerInitializationTimeout</code>, default
+            <code>10_000</code> ms
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L544-L546"><code>:544–546</code></a>,
+            constant at <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L73"><code>:73</code></a>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Each worker builds an empty Shiki <code>HighlighterCore</code>. It
+            may not load anything by name. Both resolvers check
+            <code>isWorkerContext()</code> and throw. The language one says
+            "Languages must be pre-resolved on the main thread"
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/highlighter/languages/resolveLanguage.ts#L14-L21"><code>resolveLanguage.ts:14–21</code></a>;
+            the theme twin is
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/highlighter/themes/themeResolution.ts#L12-L18"><code>themeResolution.ts:12–18</code></a>).
+            So the main thread resolves themes and grammars and posts them as
+            structured-cloned data. The pool remembers which grammars each
+            worker holds and ships only the missing ones.
+            <code>getAvailableWorker</code> scans idle, initialised workers and
+            stops at the first that already has every language the task needs.
+            With no full match it does not take the first idle worker: the loop
+            overwrites <code>worker</code> on every idle candidate, so the
+            fallback is the last one scanned
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L1265-L1293"><code>:1265–1293</code></a>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>Two phases</h3>
+          <p>
+            A pooled component first asks for <code>getPlainFileAST</code>. The
+            main-thread highlighter renders it synchronously with
+            <code>forcePlainText</code>, and the component paints rows with no
+            token colours. It then calls <code>highlightFileAST(this, file)</code>,
+            which files the job under a highlight key
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L1295-L1300"><code>:1295–1300</code></a>):
+          </p>
+<pre><code>  private getFileHighlightKey(file: FileContents): string | undefined {
+    if (file.cacheKey == null) {
+      return undefined;
+    }
+    return `file:${file.cacheKey}:${this.renderOptionsVersion}`;
+  }</code></pre>
+          <p>
+            Diffs use the same shape with a <code>diff:</code> prefix. Two
+            components showing the same keyed file share one worker job. A
+            file without a <code>cacheKey</code> gets no key and no shared task.
+            A reply is dropped if the task's version is
+            stale or its options no longer equal the pool's
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L1113-L1118"><code>:1113–1118</code></a>).
+            Otherwise it is cached and reaches only
+            instances whose current request is this task
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L1462-L1466"><code>:1462–1466</code></a>).
+            The renderer stages it as <code>pendingHighlightResult</code> and
+            asks for a render
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/renderers/FileRenderer.ts#L1085-L1091"><code>FileRenderer.ts:1085–1091</code></a>).
+            <code>File</code> and <code>FileDiff</code> re-render at once; the
+            virtualized components go through <code>queueRender</code>, one
+            <code>requestAnimationFrame</code> for every queued callback
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Two rules sit on top. While the pool works, a renderer takes its
+            options, theme included, from the pool, not from its own props
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/renderers/FileRenderer.ts#L396-L405"><code>FileRenderer.ts:396–405</code></a>).
+            An edit session opts out: requests and results are suspended for
+            that renderer and it highlights locally (<a href="#edit-mode">§09</a>). Figures
+            {{fig-shot-lab-e4-worker-phase1-plain}} and
+            {{fig-shot-lab-e4-worker-phase2-highlighted}} catch both phases.
+          </p>
+
+          <figure class="figure wide" id="fig-shot-lab-e4-worker-phase1-plain">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">Phase 1: a 25,000-line-per-side diff painted as plain text</p></div>
+            <div class="figure-body plain"><img src="assets/shots/lab-e4-worker-phase1-plain.webp" width="1600" height="1000" alt="Split VirtualizedFileDiff of b/bench.ts, -10000 +10000. Deleted rows on red ground and added rows on green ground, with word-level change marks such as value_10 versus next_10, separated by collapsed '7 unmodified lines' and '5 unmodified lines' bars. All code text is the same dark grey: no syntax colours." loading="lazy" decoding="async" style="display:block;width:100%;height:auto;border:1px solid #deded9;border-radius:6px;background:#f7f7f5" /></div>
+            <p class="figure-caption">Everything but token colour is there before any worker answers. At capture the page held 300 <code>[data-line]</code> rows and 0 of 900 spans carried a theme style, 3,707 ms after navigation. <span class="src">screenshot</span> of the lab's E4 bench page, <code>/bench-diffs/?worker=1&amp;lines=25000&amp;virt=1&amp;src=patch</code> (served locally for <code>e4-run.mjs</code>), 16 October 2026.</p>
+          </figure>
+
+          <figure class="figure wide" id="fig-shot-lab-e4-worker-phase2-highlighted">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">Phase 2: the same rows after the worker's HAST is swapped in</p></div>
+            <div class="figure-body plain"><img src="assets/shots/lab-e4-worker-phase2-highlighted.webp" width="1600" height="1000" alt="The same split diff of b/bench.ts at the same scroll position, now syntax-coloured: keywords export, function, const and return in red, identifiers and numbers in blue and cyan, the string "x" in orange, comments in grey, with the red and green change grounds and collapsed unmodified-line bars unchanged." loading="lazy" decoding="async" style="display:block;width:100%;height:auto;border:1px solid #deded9;border-radius:6px;background:#f7f7f5" /></div>
+            <p class="figure-caption">Only colour arrives. 1,804 of 1,940 spans now carry theme styles and the DOM still holds 200 rows, because the virtualizer mounts only the window. The first styled span appeared 26,802 ms after navigation. <span class="src">screenshot</span> of the same lab page, 16 October 2026.</p>
+          </figure>
+
+          <h3>Changing the theme</h3>
+          <p>
+            A theme name change goes through <code>setRenderOptions</code>.
+            The heart of it is sixteen lines
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L252-L267"><code>WorkerPoolManager.ts:252–267</code></a>):
+          </p>
+<pre><code>      const workerSetup = this.setRenderOptionsOnWorkers(
+        newRenderOptions,
+        resolvedThemes
+      );
+
+      this.renderOptions = newRenderOptions;
+      this.renderOptionsVersion++;
+      this.diffCache.clear();
+      this.fileCache.clear();
+      this.invalidateRenderTasks();
+
+      for (const instance of this.themeSubscribers) {
+        instance.onThemeChange();
+      }
+
+      await workerSetup;</code></pre>
+          <p>
+            Every worker is sent the new options and takes no render work until
+            it acknowledges them. The version bump makes every old key and
+            in-flight reply stale. <code>File.onThemeChange</code> clears its
+            render cache and re-renders, so the page goes plain, then
+            highlighted, again
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/components/File.ts#L425-L428"><code>File.ts:425–428</code></a>).
+            Concurrent calls are last-writer-wins through a request counter
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L201-L205"><code>:201–205</code></a>).
+            The docs say omitted options "will use defaults". The code
+            destructures each one with the current value as its default, so
+            omitted fields keep what they had
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/worker/WorkerPoolManager.ts#L194-L200"><code>:194–200</code></a>)
+            <span class="src">from the code</span>; the docs line is from
+            Worker Pool › API Reference <span class="src">from the docs</span>. The code wins. Figure
+            {{fig-pool-sequence}} draws both flows. A light/dark flip within a
+            theme pair never gets here; that is CSS (<a href="#shiki-highlighting">§04</a>).
+          </p>
+
+          <figure class="figure wide" id="fig-pool-sequence">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">One highlight request through the pool, and a theme change</p></div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1120 1010" role="img" aria-label="Sequence diagram with four lifelines: component, main-thread highlighter, pool, worker k. Step 1: the component calls getPlainFileAST synchronously on the main-thread highlighter, gets a plain AST back and paints plain rows. Step 2: it calls highlightFileAST; the pool files a task under file:cacheKey:version, where the same key joins an existing task and no cacheKey means no sharing, then picks the first idle worker that has every language, else the last idle one. Step 3: the pool posts the file plus only the missing grammars. The worker runs codeToHast on its own HighlighterCore. Step 4: success returns result and options; the pool drops stale versions or changed options and sets the LRU cache of 100. Step 5: onHighlightSuccess goes only to instances whose current request matches; the component stages pendingHighlightResult and swaps on the next render, the next animation frame when virtualized. Theme change, dashed purple: step 6 setRenderOptions reaches the pool; it posts options to every worker, which stay busy until they acknowledge; the pool bumps renderOptionsVersion, clears both caches and invalidates tasks; step 7 onThemeChange goes to every subscriber, which clears its render cache and re-renders plain then highlighted; the workers' acknowledgements come back last.">
+                <defs>
+                  <marker id="fig-pool-sequence-arr-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#252525"/></marker>
+                  <marker id="fig-pool-sequence-arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3c6f97"/></marker>
+                  <marker id="fig-pool-sequence-arr-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#765b98"/></marker>
+                </defs>
+
+                <!-- lane heads -->
+                <rect x="20" y="14" width="200" height="36" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="36" y="37" class="svg-lane">COMPONENT</text>
+                <rect x="250" y="14" width="220" height="36" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="262" y="37" class="svg-lane">MAIN-THREAD HIGHLIGHTER</text>
+                <rect x="505" y="14" width="230" height="36" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="520" y="37" class="svg-lane">POOL</text>
+                <rect x="860" y="14" width="180" height="36" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="876" y="37" class="svg-lane">WORKER k</text>
+
+                <!-- lifelines -->
+                <line x1="120" y1="50" x2="120" y2="1000" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="360" y1="50" x2="360" y2="180" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="620" y1="50" x2="620" y2="1000" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="950" y1="50" x2="950" y2="1000" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+
+                <!-- 1: plain AST -->
+                <text x="132" y="76" class="svg-sub"><tspan class="svg-num">1</tspan> getPlainFileAST (sync)</text>
+                <line x1="120" y1="84" x2="356" y2="84" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-pool-sequence-arr-ink)"/>
+                <text x="190" y="106" class="svg-sub">plain AST ('text')</text>
+                <line x1="360" y1="112" x2="124" y2="112" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-pool-sequence-arr-blue)"/>
+                <rect x="20" y="124" width="200" height="46" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="143" class="svg-step">paint plain rows</text>
+                <text x="32" y="161" class="svg-sub">phase 1 · no colour</text>
+
+                <!-- 2: subscribe -->
+                <text x="132" y="196" class="svg-sub"><tspan class="svg-num">2</tspan> highlightFileAST(this, file)</text>
+                <line x1="120" y1="204" x2="616" y2="204" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-pool-sequence-arr-ink)"/>
+                <rect x="495" y="222" width="250" height="90" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="507" y="242" class="svg-step">task key</text>
+                <text x="507" y="262" class="svg-sub">file:${cacheKey}:${v}</text>
+                <text x="507" y="280" class="svg-sub">same key → join task</text>
+                <text x="507" y="298" class="svg-sub">no cacheKey → no sharing</text>
+                <rect x="495" y="322" width="250" height="64" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="507" y="342" class="svg-step">pick a worker</text>
+                <text x="507" y="360" class="svg-sub">first idle with every lang,</text>
+                <text x="507" y="377" class="svg-sub">else the last idle one</text>
+
+                <!-- 3: post -->
+                <text x="632" y="406" class="svg-sub"><tspan class="svg-num">3</tspan> file + missing grammars only</text>
+                <line x1="620" y1="414" x2="946" y2="414" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-pool-sequence-arr-blue)"/>
+                <rect x="860" y="428" width="180" height="52" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="872" y="448" class="svg-step">codeToHast</text>
+                <text x="872" y="468" class="svg-sub">own HighlighterCore</text>
+
+                <!-- 4: reply -->
+                <text x="632" y="500" class="svg-sub"><tspan class="svg-num">4</tspan> success {result, options}</text>
+                <line x1="950" y1="508" x2="624" y2="508" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-pool-sequence-arr-blue)"/>
+                <rect x="495" y="522" width="250" height="74" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="507" y="542" class="svg-step">check, then cache</text>
+                <text x="507" y="562" class="svg-sub">stale version/options → drop</text>
+                <text x="507" y="580" class="svg-sub">fileCache.set · LRU 100</text>
+
+                <!-- 5: deliver -->
+                <text x="132" y="616" class="svg-sub"><tspan class="svg-num">5</tspan> onHighlightSuccess (current request only)</text>
+                <line x1="620" y1="624" x2="124" y2="624" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-pool-sequence-arr-blue)"/>
+                <rect x="20" y="638" width="200" height="68" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="657" class="svg-step">stage, then swap</text>
+                <text x="32" y="676" class="svg-sub">pendingHighlightResult</text>
+                <text x="32" y="694" class="svg-sub">virtualized: next rAF</text>
+
+                <!-- theme change -->
+                <line x1="20" y1="726" x2="1100" y2="726" stroke="#deded9" stroke-width="1.5"/>
+                <text x="250" y="748" class="svg-lane">THEME CHANGE · setRenderOptions</text>
+
+                <text x="132" y="764" class="svg-sub"><tspan class="svg-num">6</tspan> setRenderOptions({ theme })</text>
+                <line x1="120" y1="772" x2="616" y2="772" stroke="#765b98" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#fig-pool-sequence-arr-purple)"/>
+                <text x="632" y="792" class="svg-sub">post to every worker</text>
+                <line x1="620" y1="800" x2="946" y2="800" stroke="#765b98" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#fig-pool-sequence-arr-purple)"/>
+                <text x="760" y="820" class="svg-sub">busy until ack</text>
+                <rect x="495" y="812" width="250" height="86" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="507" y="832" class="svg-step">bump, clear, invalidate</text>
+                <text x="507" y="852" class="svg-sub">renderOptionsVersion++</text>
+                <text x="507" y="870" class="svg-sub">fileCache, diffCache cleared</text>
+                <text x="507" y="888" class="svg-sub">invalidateRenderTasks()</text>
+
+                <text x="132" y="914" class="svg-sub"><tspan class="svg-num">7</tspan> onThemeChange() → every subscriber</text>
+                <line x1="620" y1="922" x2="124" y2="922" stroke="#765b98" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#fig-pool-sequence-arr-purple)"/>
+                <rect x="20" y="936" width="200" height="54" rx="6" fill="#ffffff" stroke="#765b98"/>
+                <text x="32" y="956" class="svg-step">clear render cache</text>
+                <text x="32" y="976" class="svg-sub">re-render from step 1</text>
+                <text x="632" y="950" class="svg-sub">ack · worker idle again</text>
+                <line x1="950" y1="958" x2="624" y2="958" stroke="#765b98" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#fig-pool-sequence-arr-purple)"/>
+              </svg>
+            </div>
+            <p class="figure-caption">The main thread never waits on a worker: it paints at step 1 and swaps at step 5. A theme change is a version bump that strands every old key and reply, then the same two phases again. Order and names <span class="src">from the code</span>: <code>WorkerPoolManager.ts</code> 150–151, 252–267, 494, 1113–1118, 1265–1300, 1462–1466; <code>FileRenderer.ts</code> 1085–1091. The layout is a <span class="recon">reconstruction</span>; blue = data, thick black = calls, dashed purple = state.</p>
+          </figure>
+
+          <h3>React, costs, and one downstream choice</h3>
+          <p>
+            <code>WorkerPoolContextProvider</code> holds the module singleton in
+            <code>useState</code>. It counts mounted providers in a
+            <code>useInsertionEffect</code> and terminates the pool only when
+            the count is back to zero
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/react/WorkerPoolContext.tsx#L38-L64"><code>WorkerPoolContext.tsx:38–64</code></a>)
+            <span class="src">from the code</span>. Later providers' options are
+            ignored. <a href="#state">§10</a> places it among the realm-global state.
+          </p>
+          <p>
+            With the pool, a <code>VirtualizedFileDiff</code> had plain rows in
+            the DOM 87.6, 71.1 and 74.2 ms after <code>render()</code> at 6,250,
+            25,000 and 62,500 lines per side. Without it the page stayed blank
+            for a median 9.2 s, 38.4 s and 113.7 s, almost all of it one long
+            task (8.9 s, 38.2 s and 113.4 s at the median)
+            <span class="recon">measured here</span> (median of 3 runs,
+            <code>lab/scripts/e4-run.mjs</code> → <code>e4-summary.json</code>).
+            Pool start-up added 438–499 ms before <code>render()</code>. The
+            headless browser reported <code>hardwareConcurrency</code> 8, so
+            the default pool spawned eight workers on a 2-vCPU machine, where
+            they contend. <a href="#measured-and-limits">§13</a> has the full matrix.
+          </p>
+          <p>
+            OpenCode builds its pools with <code>poolSize: 2</code> and says
+            why: "8 might be a bit overkill, especially because Safari has a
+            significantly slower boot up time for workers"
+            (opencode@ed772f50 <code>packages/session-ui/src/pierre/worker.ts</code>, lines 14–20)
+            <span class="src">from the code</span>. Bundler recipes and the
+            silent main-thread fallback are <a href="#setup-guide">§11</a>.
+          </p>
+          <p>
+            Since the pin, diffs 1.6.0 (20 October 2026) added
+            <code>mainThreadMaxCharacters</code>, so small files skip the pool.
+            The same day, commit <code>6223e211d</code> moved
+            <a href="../diffshub/">DiffsHub</a> and the docs to Highlights on
+            the main thread, without a pool.
+          </p>

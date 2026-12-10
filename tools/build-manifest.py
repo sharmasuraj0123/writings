@@ -12,7 +12,8 @@ Every document folder with an index.html becomes one manifest entry:
     "harbor/", section "llvm" when it starts with "llvm/", section "pubsub"
     when it starts with "pubsub/", section "platonic-representations" when
     it starts with "platonic-representations/", section "fabric" when it
-    starts with "fabric/", or section "coder" when it starts with "coder/"
+    starts with "fabric/", section "coder" when it starts with "coder/", or
+    section "pierre" when it starts with "pierre/"
 
 The loader at research/index.html fetches the manifest at runtime, so a new
 log starts loading as soon as this script has run once:
@@ -95,7 +96,7 @@ def main() -> int:
         entry["date"] = previous.get(entry["path"], entry["date"])
         entries.append(entry)
 
-    # Root-level posts (and the chromium/, git/, docker/, terraform/, kafka/, harbor/, llvm/, pubsub/, platonic-representations/, fabric/ and coder/ collections) are indexed by posts.json;
+    # Root-level posts (and the chromium/, git/, docker/, terraform/, kafka/, harbor/, llvm/, pubsub/, platonic-representations/, fabric/, coder/ and pierre/ collections) are indexed by posts.json;
     # mirror them here so the research log and the viewer never disagree.
     posts = json.loads((ROOT / "posts.json").read_text(encoding="utf-8")).get("posts", [])
     # posts.json carries the measured reading time (words ÷ 225, prose only); it wins.
@@ -121,13 +122,14 @@ def main() -> int:
                    else "pubsub" if slug.startswith("pubsub/")
                    else "platonic-representations" if slug.startswith("platonic-representations/")
                    else "fabric" if slug.startswith("fabric/")
-                   else "coder" if slug.startswith("coder/") else "research")
+                   else "coder" if slug.startswith("coder/")
+                   else "pierre" if slug.startswith("pierre/") else "research")
         entries.append({"slug": slug.split("/")[-1], "path": f"{slug}/", "section": section,
                         **meta_of(index), "date": post.get("published") or date_of(index),
                         "minutes": post.get("readingMinutes") or meta_of(index)["minutes"]})
         seen.add(f"{slug}/")
 
-    order = {"foundations": 0, "research": 1, "chromium": 2, "git": 3, "docker": 4, "terraform": 5, "kafka": 6, "harbor": 7, "llvm": 8, "pubsub": 9, "platonic-representations": 10, "coder": 12, "fabric": 13}
+    order = {"foundations": 0, "research": 1, "chromium": 2, "git": 3, "docker": 4, "terraform": 5, "kafka": 6, "harbor": 7, "llvm": 8, "pubsub": 9, "platonic-representations": 10, "pierre": 11, "coder": 12, "fabric": 13}
     entries.sort(key=lambda e: (order.get(e["section"], 14), e["date"]))
     entries.reverse()  # newest first within a section; sections keep their blocks
 

@@ -1,0 +1,331 @@
+          <h2 id="wat-highlighter"><span class="secnum">{{S}}</span>How a highlighter written in WebAssembly Text works</h2>
+          <p class="lede">
+            <code>@pierre/highlights</code> 0.1.3 replaces grammars with code.
+            It ships 76 hand-written lexers plus <code>plain</code>, in
+            WebAssembly Text (<code>src/langs/*.wat</code>), with no TextMate grammars and no tree-sitter. It
+            does in a byte loop what Shiki does with regexes, writes HTML
+            straight into linear memory, and applies themes after lexing. At the
+            pin it is a separate package, not wired into diffs on main.
+          </p>
+          <p>
+            The diffs integration, PR
+            #1141, sat on <code>stable-1.6</code>; its
+            <code>1.6.0-beta.1</code> manifest held <code>catalog:</code> and
+            <code>workspace:*</code> ranges and failed to install with npm, pnpm
+            and bun <span class="recon">measured here</span>. The build compiles
+            <code>src/highlights.wat</code> with Binaryen at <code>-O3</code> to a
+            175,601-byte module, 80,909 bytes gzipped, in 18,353 ms
+            (<code>e2-repo-benchmarks.sh</code> log)
+            <span class="recon">measured here</span>. 80,909 / 1,024 = 79.0 KiB,
+            the figure on the site in Figure {{fig-shot-diffs-highlights-page}}.
+          </p>
+
+          <figure class="figure wide" id="fig-shot-diffs-highlights-page">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">diffs.com/highlights: the "Experimental" hero with its size, language and speed claim line</p></div>
+            <div class="figure-body plain"><img src="assets/shots/diffs-highlights-page.webp" width="1600" height="1000" alt="The diffs.com/highlights page. A purple Experimental tag above the heading Highlight code at native speed; text saying @pierre/highlights is a fast code highlighter written by hand in WebAssembly Text; buttons pnpm add @pierre/highlights, Documentation and View on GitHub; the line 79.0 KiB gzipped Wasm, 76 built-in languages, 131–590× Shiki HTML throughput (Benchmark); below, pierre-light and pierre-dark theme pickers, an Auto/Light/Dark toggle, a TypeScript selector and a highlighted source.ts preview." loading="lazy" decoding="async" style="display:block;width:100%;height:auto;border:1px solid #deded9;border-radius:6px;background:#f7f7f5" /></div>
+            <p class="figure-caption">79.0 KiB matches our build; 131–590× is the site's claim. <span class="src">screenshot</span> of <a href="https://diffs.com/highlights">&lt;https://diffs.com/highlights&gt;</a>, 16 October 2026.</p>
+          </figure>
+
+          <h3>Input, dispatch and the lexer loop</h3>
+          <p>
+            Figure {{fig-wat-pipeline}} follows one call. The host writes
+            the source as UTF-8 at byte 65,536, ends it with a NUL sentinel, and puts a control block
+            (language id, mode, length) in the first page. <code>highlight</code> resets
+            stream state, begins output, dispatches on the language byte at
+            address 0 and ends output
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/src/highlights.wat#L8-L17"><code>highlights.wat:8–17</code></a>).
+            Dispatch is a <code>call_indirect</code> into a table of lexers; a bad id traps
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/src/languages.wat#L161-L163"><code>languages.wat:161–163</code></a>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            A lexer is one loop over <code>[$ptr, $end)</code>. Hot scans are
+            SIMD: a <code>v128</code> holds 16 bytes,
+            <code>i8x16.eq</code> compares all 16 against one byte value at
+            once, <code>i8x16.bitmask</code> packs the results one bit per byte,
+            and <code>ctz</code> (count trailing zeros) of that mask
+            is the distance to the first hit. In
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/src/scan.wat#L17-L37"><code>scan.wat:17–37</code></a>,
+            <code>$scanToLineEnd</code> finds the next CR or LF that way:
+          </p>
+<pre><code>  ;; advance $ptr to the next CR/LF, or to $end - 16 bytes per step
+  (func $scanToLineEnd
+    (local $mask i32)
+    (local $w v128)
+    (block $found
+      (loop $wide
+        (br_if $found (i32.ge_u (global.get $ptr) (global.get $end)))
+        (local.set $w (v128.load (global.get $ptr)))
+        (local.set $mask
+          (i8x16.bitmask
+            (v128.or
+              (i8x16.eq (local.get $w) (i8x16.splat (i32.const 10)))
+              (i8x16.eq (local.get $w) (i8x16.splat (i32.const 13))))))
+        (if (local.get $mask)
+          (then
+            (global.set $ptr (i32.add (global.get $ptr) (i32.ctz (local.get $mask))))
+            (br $found)))
+        (global.set $ptr (i32.add (global.get $ptr) (i32.const 16)))
+        (br $wide)))
+    (if (i32.gt_u (global.get $ptr) (global.get $end))
+      (then (global.set $ptr (global.get $end)))))</code></pre>
+          <p>
+            Keyword tables
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/src/langs/go.wat#L8-L23"><code>go.wat:8–23</code></a>)
+            become a build-time compress-hash-displace (CHD) perfect hash;
+            lookup is one probe, one 16-byte compare, plus an overlapping
+            tail compare for words longer than 16 bytes
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/src/common.wat#L1039-L1053"><code>common.wat:1039–1053</code></a>)
+            <span class="src">from the code</span>. Names are classified from
+            local context: a name followed by <code>(</code> is a function, or a
+            method after <code>.</code>; a name after <code>func</code> is a
+            function.
+            <code>sig.wat</code> tracks parameter lists with a small register
+            machine. Embedded languages run by shrinking <code>$end</code>
+            around the child body. This is heuristic classification
+            <span class="recon">reconstruction</span>; docs § Highlights ›
+            Tokens warns that token boundaries can differ from Shiki's <span class="src">from the docs</span>.
+          </p>
+
+          <h3>Output, then themes</h3>
+          <p>
+            Lexers emit through two primitives. HTML modes write spans into
+            memory and merge neighbours whose packed
+            five-byte style records are equal, or whose style id is equal in
+            CSS-variable mode
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/src/emit.wat#L218-L233"><code>emit.wat:218–233</code></a>).
+            It caches openers and escapes with SIMD; record mode writes
+            <code>(end, tokenId)</code> pairs. Themes are applied
+            afterwards in JS, so one lex serves several schemes, and <code>cssVariables</code> with
+            <code>toCSS</code> recolours a page without re-lexing
+            <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-wat-pipeline">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">One highlight call: bytes in linear memory, a hand-written lexer, an emitter, themes in JS</p></div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1120 540" role="img" aria-label="Top row: the JS host writes UTF-8 input at byte 65,536 followed by a NUL sentinel, and a control block with language id at byte 0, mode and length, into the first page. The exported highlight function calls sigReset and hlBegin, then highlightLang, which does call_indirect on the language byte into a table of 76 lexers plus plain, then hlEnd. Middle row: a lexer loop over ptr to end, with five helpers: SIMD scanToLineEnd at 16 bytes per step, a CHD keyword table with one probe and a 16-byte compare, context rules for names, the sig.wat register machine for parameters, and end narrowing for embedded languages. Third row: emitTok and emitGap feed either HTML modes, which merge spans on equal five-byte style records, cache openers and escape with SIMD, or record mode, which writes end and tokenId pairs that become per-line UTF-16 records. Bottom row: JS applies themes afterwards as hex tables, CSS variables, multi-theme blobs or Display-P3 openers, so one lex serves several schemes.">
+                <defs>
+                  <marker id="fig-wat-pipeline-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#252525"/></marker>
+                  <marker id="fig-wat-pipeline-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3c6f97"/></marker>
+                </defs>
+
+                <text x="20" y="24" class="svg-lane">1 · INPUT AND DISPATCH (highlights.wat:8–17)</text>
+                <rect x="20" y="36" width="250" height="92" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="34" y="60" class="svg-step">JS host writes memory</text>
+                <text x="34" y="82" class="svg-sub">byte 0: language id</text>
+                <text x="34" y="100" class="svg-sub">+ mode, length (page 1)</text>
+                <text x="34" y="118" class="svg-sub">UTF-8 at 65,536 + NUL</text>
+
+                <rect x="320" y="36" width="380" height="92" rx="6" fill="#ffffff" stroke="#252525"/>
+                <text x="334" y="60" class="svg-step">highlight()</text>
+                <text x="334" y="82" class="svg-sub">$sigReset · $hlBegin</text>
+                <text x="334" y="100" class="svg-sub">$highlightLang(load8_u 0)</text>
+                <text x="334" y="118" class="svg-sub">$hlEnd</text>
+
+                <rect x="750" y="36" width="350" height="92" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="764" y="60" class="svg-step">call_indirect table</text>
+                <text x="764" y="82" class="svg-sub">76 lexers + plain</text>
+                <text x="764" y="100" class="svg-sub">out-of-range id traps</text>
+                <text x="764" y="118" class="svg-sub">languages.wat:161–163</text>
+
+                <line x1="270" y1="82" x2="314" y2="82" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-wat-pipeline-blue)"/>
+                <line x1="700" y1="82" x2="744" y2="82" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-wat-pipeline-ink)"/>
+                <line x1="925" y1="128" x2="925" y2="168" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-wat-pipeline-ink)"/>
+
+                <text x="20" y="160" class="svg-lane">2 · ONE LEXER: A LOOP OVER [$ptr, $end)</text>
+                <rect x="20" y="172" width="1080" height="112" rx="8" fill="#ffffff" stroke="#252525" stroke-width="1.5"/>
+                <rect x="34" y="186" width="200" height="84" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="46" y="208" class="svg-step">$scanToLineEnd</text>
+                <text x="46" y="230" class="svg-sub">16 bytes per step</text>
+                <text x="46" y="248" class="svg-sub">eq · bitmask · ctz</text>
+                <text x="46" y="264" class="svg-sub">scan.wat:17–37</text>
+
+                <rect x="246" y="186" width="200" height="84" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="258" y="208" class="svg-step">CHD keywords</text>
+                <text x="258" y="230" class="svg-sub">1 probe, 16-byte cmp</text>
+                <text x="258" y="248" class="svg-sub">+ overlapping tail</text>
+                <text x="258" y="264" class="svg-sub">go.wat:8–23</text>
+
+                <rect x="458" y="186" width="200" height="84" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="470" y="208" class="svg-step">context rules</text>
+                <text x="470" y="230" class="svg-sub">name( → function</text>
+                <text x="470" y="248" class="svg-sub">.name( → method</text>
+                <text x="470" y="264" class="svg-sub">func name → function</text>
+
+                <rect x="670" y="186" width="200" height="84" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="682" y="208" class="svg-step">sig.wat machine</text>
+                <text x="682" y="230" class="svg-sub">marks paren depth</text>
+                <text x="682" y="248" class="svg-sub">after def heads</text>
+                <text x="682" y="264" class="svg-sub">→ parameters</text>
+
+                <rect x="882" y="186" width="204" height="84" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="894" y="208" class="svg-step">$end narrowing</text>
+                <text x="894" y="230" class="svg-sub">parent sets $end,</text>
+                <text x="894" y="248" class="svg-sub">calls child lexer,</text>
+                <text x="894" y="264" class="svg-sub">restores boundary</text>
+
+                <line x1="560" y1="284" x2="560" y2="318" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-wat-pipeline-blue)"/>
+                <text x="572" y="306" class="svg-sub">$emitTok · $emitGap</text>
+
+                <text x="20" y="316" class="svg-lane">3 · EMIT INTO LINEAR MEMORY</text>
+                <rect x="20" y="328" width="530" height="92" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="34" y="352" class="svg-step">HTML modes</text>
+                <text x="34" y="374" class="svg-sub">merge span if 5-byte style record equal</text>
+                <text x="34" y="392" class="svg-sub">(style id in CSS-variable mode)</text>
+                <text x="34" y="410" class="svg-sub">opener cache · SIMD escape · emit.wat:218–233</text>
+
+                <rect x="570" y="328" width="530" height="92" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="584" y="352" class="svg-step">record mode</text>
+                <text x="584" y="374" class="svg-sub">(end, tokenId) pairs</text>
+                <text x="584" y="392" class="svg-sub">→ per-line UTF-16 records</text>
+                <text x="584" y="410" class="svg-sub">→ token objects in JS</text>
+
+                <line x1="285" y1="420" x2="285" y2="452" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-wat-pipeline-blue)"/>
+                <line x1="835" y1="420" x2="835" y2="452" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-wat-pipeline-blue)"/>
+
+                <text x="20" y="450" class="svg-lane">4 · THEMES, IN JS, AFTER LEXING</text>
+                <rect x="20" y="460" width="1080" height="64" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="34" y="484" class="svg-step">hex tables · CSS variables · multi-theme blobs · Display-P3 openers</text>
+                <text x="34" y="508" class="svg-sub">one lex serves several schemes; cssVariables + toCSS recolours without re-lexing</text>
+              </svg>
+            </div>
+            <p class="figure-caption">No grammar anywhere: dispatch is a table call, classification is local byte logic. Boxes and line references <span class="src">from the code</span>; the four-stage arrangement <span class="recon">reconstruction</span>.</p>
+          </figure>
+
+          <h3>Resumable lexers and the live tokenizer</h3>
+          <p>
+            For streaming, the build injects save and restore of each lexer's
+            live locals around a checkpoint call
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/scripts/build.ts#L199-L326"><code>build.ts:199–326</code></a>).
+            Loops become resumable coroutines with state in
+            <code>$mem.streamState</code> <span class="src">from the code</span>.
+          </p>
+          <p>
+            <code>LiveTokenizer</code> reuses it: per line it restores the incoming state, runs the lexer, and interns the
+            outgoing state as a trimmed blob, by hash. Equal images mean
+            convergence because the incoming state and the line bytes determine
+            the image; trimming trailing zeros only saves storing, hashing and
+            comparing
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/src/live.wat#L478-L489"><code>live.wat:478–489</code></a>).
+            After an edit it re-lexes forward until the end of the document
+            (<code>live.wat:2162–2166</code>) or until a line's new state id
+            equals its old one past the dirty range, in
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/src/live.wat#L2167-L2172"><code>live.wat:2167–2172</code></a>:
+          </p>
+<pre><code>        (if
+          (i32.and
+            (i32.eq (local.get $newId) (local.get $oldId))
+            (i32.ge_u (global.get $lvCursor) (global.get $lvDirtyTo)))
+          (then
+            (call $lvCloseRange (global.get $lvCursor))</code></pre>
+          <p>
+            Viewport lines get a one-millisecond budget,
+            <code>performance.now() + 1</code>; the rest runs in
+            <code>MessageChannel</code> slices
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/highlights/lib/live.ts#L660-L692"><code>live.ts:660–692</code></a>)
+            <span class="src">from the code</span>; Figure {{fig-live-converge}}
+            shows both outcomes. The diffs editor applies the same convergence idea to
+            TextMate rule stacks instead of interned Wasm states; <a href="#edit-mode">§09</a> owns it.
+          </p>
+
+          <figure class="figure" id="fig-live-converge">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">LiveTokenizer after an edit: stop where state ids agree, or run to the end</p></div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 400" role="img" aria-label="Two strips of ten lines, each labelled with its outgoing state id. Case A: an edit on line 4 changes its outgoing id from s1 to s2; line 5 is re-lexed and its new id s0 equals its old id s0 at or past dirtyTo, so re-lexing stops and lines 6 to 10 keep their tokens. Case B: the edit opens a block comment on line 4; every following line now ends in state s7, never equal to its old id, so re-lexing runs to the end of the document. Below, an interned-state table maps ids to trimmed blobs shared by reference, and a note: viewport lines in a 1 ms budget, the rest in MessageChannel slices.">
+                <defs>
+                  <marker id="fig-live-converge-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#252525"/></marker>
+                  <marker id="fig-live-converge-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#765b98"/></marker>
+                </defs>
+
+                <text x="20" y="24" class="svg-lane">A · EDIT INSIDE A LINE, dirtyTo = 4</text>
+                <text x="20" y="62" class="svg-sub">line</text>
+                <text x="20" y="86" class="svg-sub">old id</text>
+                <text x="20" y="108" class="svg-sub">new id</text>
+                <g>
+                  <rect x="90" y="40" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="100" y="62" class="svg-sub">1</text><text x="100" y="86" class="svg-sub">s0</text><text x="100" y="108" class="svg-sub">·</text>
+                  <rect x="170" y="40" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="180" y="62" class="svg-sub">2</text><text x="180" y="86" class="svg-sub">s0</text><text x="180" y="108" class="svg-sub">·</text>
+                  <rect x="250" y="40" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="260" y="62" class="svg-sub">3</text><text x="260" y="86" class="svg-sub">s1</text><text x="260" y="108" class="svg-sub">·</text>
+                  <rect x="330" y="40" width="80" height="78" fill="#f7e3c8" stroke="#d98226"/><text x="340" y="62" class="svg-sub">4 edit</text><text x="340" y="86" class="svg-sub">s1</text><text x="340" y="108" class="svg-sub">s2</text>
+                  <rect x="410" y="40" width="80" height="78" fill="#dfede5" stroke="#367f59"/><text x="420" y="62" class="svg-sub">5</text><text x="420" y="86" class="svg-sub">s0</text><text x="420" y="108" class="svg-sub">s0 =</text>
+                  <rect x="490" y="40" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="500" y="62" class="svg-sub">6</text><text x="500" y="86" class="svg-sub">s0</text><text x="500" y="108" class="svg-sub">kept</text>
+                  <rect x="570" y="40" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="580" y="62" class="svg-sub">7</text><text x="580" y="86" class="svg-sub">s3</text><text x="580" y="108" class="svg-sub">kept</text>
+                  <rect x="650" y="40" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="660" y="62" class="svg-sub">8</text><text x="660" y="86" class="svg-sub">s0</text><text x="660" y="108" class="svg-sub">kept</text>
+                  <rect x="730" y="40" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="740" y="62" class="svg-sub">9</text><text x="740" y="86" class="svg-sub">s0</text><text x="740" y="108" class="svg-sub">kept</text>
+                  <rect x="810" y="40" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="820" y="62" class="svg-sub">10</text><text x="820" y="86" class="svg-sub">s0</text><text x="820" y="108" class="svg-sub">kept</text>
+                </g>
+                <line x1="334" y1="134" x2="484" y2="134" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-live-converge-ink)"/>
+                <text x="500" y="139" class="svg-note">re-lex 4–5; newId == oldId past dirtyTo → stop</text>
+
+                <text x="20" y="176" class="svg-lane">B · EDIT OPENS /* ON LINE 4</text>
+                <text x="20" y="214" class="svg-sub">line</text>
+                <text x="20" y="238" class="svg-sub">old id</text>
+                <text x="20" y="260" class="svg-sub">new id</text>
+                <g>
+                  <rect x="90" y="192" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="100" y="214" class="svg-sub">1</text><text x="100" y="238" class="svg-sub">s0</text><text x="100" y="260" class="svg-sub">·</text>
+                  <rect x="170" y="192" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="180" y="214" class="svg-sub">2</text><text x="180" y="238" class="svg-sub">s0</text><text x="180" y="260" class="svg-sub">·</text>
+                  <rect x="250" y="192" width="80" height="78" fill="#f7f7f5" stroke="#b8b8b1"/><text x="260" y="214" class="svg-sub">3</text><text x="260" y="238" class="svg-sub">s1</text><text x="260" y="260" class="svg-sub">·</text>
+                  <rect x="330" y="192" width="80" height="78" fill="#f7e3c8" stroke="#d98226"/><text x="340" y="214" class="svg-sub">4 /*</text><text x="340" y="238" class="svg-sub">s1</text><text x="340" y="260" class="svg-sub">s7</text>
+                  <rect x="410" y="192" width="80" height="78" fill="#f3dfdc" stroke="#ad4b43"/><text x="420" y="214" class="svg-sub">5</text><text x="420" y="238" class="svg-sub">s0</text><text x="420" y="260" class="svg-sub">s7 ≠</text>
+                  <rect x="490" y="192" width="80" height="78" fill="#f3dfdc" stroke="#ad4b43"/><text x="500" y="214" class="svg-sub">6</text><text x="500" y="238" class="svg-sub">s0</text><text x="500" y="260" class="svg-sub">s7 ≠</text>
+                  <rect x="570" y="192" width="80" height="78" fill="#f3dfdc" stroke="#ad4b43"/><text x="580" y="214" class="svg-sub">7</text><text x="580" y="238" class="svg-sub">s3</text><text x="580" y="260" class="svg-sub">s7 ≠</text>
+                  <rect x="650" y="192" width="80" height="78" fill="#f3dfdc" stroke="#ad4b43"/><text x="660" y="214" class="svg-sub">8</text><text x="660" y="238" class="svg-sub">s0</text><text x="660" y="260" class="svg-sub">s7 ≠</text>
+                  <rect x="730" y="192" width="80" height="78" fill="#f3dfdc" stroke="#ad4b43"/><text x="740" y="214" class="svg-sub">9</text><text x="740" y="238" class="svg-sub">s0</text><text x="740" y="260" class="svg-sub">s7 ≠</text>
+                  <rect x="810" y="192" width="80" height="78" fill="#f3dfdc" stroke="#ad4b43"/><text x="820" y="214" class="svg-sub">10</text><text x="820" y="238" class="svg-sub">s0</text><text x="820" y="260" class="svg-sub">s7 ≠</text>
+                </g>
+                <line x1="334" y1="286" x2="886" y2="286" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-live-converge-ink)"/>
+                <text x="500" y="306" class="svg-note">never equal → cursor reaches line count → finish</text>
+
+                <rect x="90" y="324" width="420" height="62" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="102" y="346" class="svg-step">interned states</text>
+                <text x="102" y="368" class="svg-sub">id → trimmed blob, by hash, shared</text>
+                <line x1="510" y1="355" x2="560" y2="355" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#fig-live-converge-purple)"/>
+                <rect x="566" y="324" width="324" height="62" rx="6" fill="#ffffff" stroke="#252525"/>
+                <text x="578" y="346" class="svg-step">scheduling</text>
+                <text x="578" y="368" class="svg-sub">viewport ≤ 1 ms, rest sliced</text>
+              </svg>
+            </div>
+            <p class="figure-caption">A local edit re-lexes a line or two; an unclosed comment re-lexes to the end. Stop test (<code>live.wat:2162–2172</code>) <span class="src">from the code</span>; ids and documents illustrative <span class="recon">reconstruction</span>.</p>
+          </figure>
+
+          <h3>Speed, attributed</h3>
+          <p>
+            Figure {{fig-speed-claims}} keeps three sources apart. Every speed
+            ratio is against Shiki's default
+            <code>createHighlighter</code>, not the <code>shiki-js</code> engine
+            diffs uses by default. The gap against <code>shiki-js</code>
+            is open; fidelity is unmeasured.
+          </p>
+
+          <figure class="figure wide" id="fig-speed-claims">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">Highlights against Shiki: three sources, never blended</p></div>
+            <div class="figure-body">
+              <table>
+                <thead><tr><th>Source</th><th>Machine</th><th>HTML vs Shiki</th><th>Tokens vs Shiki</th><th>Other</th></tr></thead>
+                <tbody>
+                  <tr><td>Site hero, 16 Oct 2026</td><td>not stated</td><td>131–590×</td><td>—</td><td>79.0 KiB gz, 76 languages</td></tr>
+                  <tr><td>Team README, 5 Oct 2026</td><td>Apple M4 Pro, Bun 1.4.0</td><td>130–638× (298× large.ts)</td><td>146–214×</td><td>streaming 29.1–257×</td></tr>
+                  <tr><td>This lab, 16 Oct 2026</td><td>Xeon 2 vCPU, Bun 1.4.0</td><td>119–487×</td><td>149–179×</td><td>large.ts: 9.70 ms; tree-sitter 275 ms; Shiki 2,050 ms</td></tr>
+                  <tr><td>This lab, memory</td><td>same</td><td colspan="3">current RSS, large.ts → HTML: 48 / 130 / 261 MiB; ×10: 101 / 596 / 788 MiB (Highlights / Shiki JS / Shiki Wasm), one sample</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">The lab ratios hold their order of magnitude on a slower machine. Rows 1–2: <span class="src">screenshot</span> and <code>benchmark/README.md</code> <span class="src">from the code</span>; rows 3–4 <span class="recon">measured here</span> by <code>e2-repo-benchmarks.sh</code> and <code>e2d-highlights-memory-json.sh</code>. The README's peak-RSS table is omitted: on Linux each child inherits the parent's maxRSS, so 23 of 24 cells read 738 MiB (<code>e2c-maxrss-inherit.mjs</code>).</p>
+          </figure>
+
+          <h3>Themes upstream, and since then</h3>
+          <p>
+            <code>@pierre/theme</code> generates 10 VS Code and Shiki themes
+            (light, dark, soft, vibrant Display-P3 and two colour-vision
+            variants) plus a Zed family from palette-to-role tables;
+            diffs reads its git colours for additions and deletions <span class="src">from the code</span>.
+            <code>@pierre/theming</code> adds a resolver, catalog and SSR-safe <code>createThemeController</code> with a
+            <code>useSyncExternalStore</code> binding (setup <a href="#setup-guide">§11</a>, state <a href="#state">§10</a>).
+          </p>
+          <p>
+            Since the pin, diffs 1.6.0 (20 October 2026) made Highlights an opt-in
+            backend, <code>preferredHighlighter: 'highlights'</code>,
+            with Shiki still the default. Highlights reached 0.7.0 on
+            8 December 2026, adding ANSI output and 152 built-in languages
+            (0.4.0) and splitting lexers from the emitter (0.6.0).
+          </p>

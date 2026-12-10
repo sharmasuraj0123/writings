@@ -1,0 +1,364 @@
+          <h2 id="subscriptions-and-react"><span class="secnum">{{S}}</span>Subscriptions, React and the SSR handoff</h2>
+          <p class="lede">
+            The model lives outside React. React receives a stable model
+            object, a component that renders only the host element, and a
+            <code>useSyncExternalStore</code> bridge with a one-slot cache.
+            Emits are synchronous and unbatched; rendering coalesces
+            downstream. On SSR, markup crosses the wire and state does not.
+          </p>
+
+          <h3>Two channels</h3>
+          <p>
+            The model offers two ways to listen. <code>subscribe(fn)</code> is
+            a bare ping: <code>#emit()</code> calls each listener with no
+            argument
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L1945-L1949"><code>FileTreeController.ts:1945–1949</code></a>).
+            <code>onMutation(type, fn)</code>, with a type or
+            <code>'*'</code>, receives semantic events, but only for add,
+            remove, move, batch and reset; store expand, collapse and load
+            events map to <code>null</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/mutationEvents.ts#L214-L227"><code>mutationEvents.ts:214–227</code></a>).
+            Each event carries the invalidation flags
+            <code>canonicalChanged</code>, <code>projectionChanged</code> and
+            <code>visibleCountDelta</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/mutationEvents.ts#L12-L14"><code>12–14</code></a>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The controller's <code>subscribe</code> calls a new listener once
+            before it returns
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L1043-L1049"><code>FileTreeController.ts:1043–1049</code></a>).
+            The public <code>FileTree.subscribe</code> exists to undo that
+            replay. From
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/FileTree.ts#L339-L353"><code>FileTree.ts:339–353</code></a>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>  public subscribe(listener: FileTreeListener): () =&gt; void {
+    let hasSeenInitialSnapshot = false;
+
+    return this.#controller.subscribe(() =&gt; {
+      // useSyncExternalStore seeds the initial render through getSnapshot(), so
+      // the model-level subscribe wrapper suppresses the controller's immediate
+      // replay and only forwards subsequent store changes to React.
+      if (!hasSeenInitialSnapshot) {
+        hasSeenInitialSnapshot = true;
+        return;
+      }
+
+      listener();
+    });
+  }</code></pre>
+          <p>
+            The Preact view keeps the same flag. <code>FileTreeView</code>
+            re-subscribes when its layout dependencies change, and while the
+            flag was an effect-local <code>let</code> the first emit after
+            each re-subscribe was swallowed: "the model updated
+            but the DOM went stale until the next emit"
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/controllerSnapshotSubscription.ts#L6-L14"><code>controllerSnapshotSubscription.ts:6–14</code></a>).
+            Issue #883; PR #918 by <code>claude[bot]</code>
+            (<code>37e7ef05</code>, 30 June 2026) moved it into a persistent
+            ref holder
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/controllerSnapshotSubscription.ts#L24-L33"><code>24–33</code></a>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>Unbatched emits, coalesced renders</h3>
+          <p>
+            Every state-changing controller method emits at once.
+            <code>startRenaming</code> expands each collapsed ancestor first
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L1157-L1161"><code>FileTreeController.ts:1157–1161</code></a>),
+            so on a path with four collapsed ancestors it emitted five times:
+            four expands and the rename
+            <span class="recon">measured here</span> (research harness
+            <code>t3.mts</code>, E13). The view's listener bumps a revision
+            counter and recomputes layout on every emit
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/FileTreeView.tsx#L2730-L2735"><code>FileTreeView.tsx:2730–2735</code></a>).
+            Preact 11.0.0-beta.0 marks a component dirty once and drains its
+            queue with
+            <code>queueMicrotask</code> (<code>preact/src/component.js</code>,
+            lines 208–219), so five synchronous emits produced one
+            <code>FileTreeView</code> render
+            <span class="recon">measured here</span> (<code>viewlab/v3.mjs</code>).
+            Layout math runs per emit; the diff runs per microtask.
+          </p>
+
+          <h3>React gets a model, not state</h3>
+          <p>
+            <code>useFileTree(options)</code> builds the model once in a
+            <code>useState</code> initializer and ignores later options;
+            callers use methods such as <code>resetPaths</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/react/useFileTree.ts#L17-L36"><code>useFileTree.ts:17–36</code></a>)
+            <span class="src">from the code</span>. Cleanup schedules
+            <code>cleanUp()</code> 1 ms later and cancels it if the effect
+            re-runs, so StrictMode keeps one instance:
+            <code>1eae213e</code>, "[trees] Strict Mode Fix (#616)", on 27
+            April 2026.
+          </p>
+          <p>
+            The React <code>&lt;FileTree&gt;</code> never subscribes. It
+            renders the host and slots; a layout effect calls
+            <code>model.hydrate</code> when preloaded content is present and
+            <code>model.render</code> otherwise; its cleanup calls
+            <code>model.unmount()</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/react/FileTree.tsx#L247-L262"><code>react/FileTree.tsx:247–262</code></a>).
+            Its own React state is the open context menu, the host element and
+            one menu flag (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/react/FileTree.tsx#L191-L208"><code>191–208</code></a>)
+            <span class="src">from the code</span>. A model change causes no React
+            render of the tree.
+          </p>
+          <p>
+            Reads go through <code>useFileTreeSelector(model, selector,
+            isEqual?)</code>, whose <code>subscribe</code> is
+            <code>model.subscribe</code>. The snapshot function is the cache.
+            From
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/react/useFileTreeSelector.ts#L70-L93"><code>useFileTreeSelector.ts:70–93</code></a>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>  const getSnapshot = useCallback((): TSelected =&gt; {
+    const cache = cacheRef.current;
+    const nextValue = selector(model);
+    const selectorChanged =
+      cache.model !== model || cache.selector !== selector;
+
+    if (selectorChanged || !cache.hasValue) {
+      cache.hasValue = true;
+      cache.model = model;
+      cache.selector = selector;
+      cache.value = nextValue;
+      return nextValue;
+    }
+
+    const previousValue = cache.value as TSelected;
+    if (areSelectedValuesEqual(previousValue, nextValue, isEqual)) {
+      return previousValue;
+    }
+
+    cache.value = nextValue;
+    return nextValue;
+  }, [isEqual, model, selector]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);</code></pre>
+          <p>
+            One slot per hook, reset when the model or selector identity
+            changes; equal means <code>Object.is</code> or a true
+            <code>isEqual</code>. Under React 19.2.7 and jsdom, a component
+            selecting the focused path re-rendered only on focus changes, and
+            the selection hook only on selection changes
+            <span class="recon">measured here</span> (<code>viewlab/v4.mjs</code>).
+            The equality argument is typed optional, but arrays need it. A
+            selector returning <code>getSelectedPaths()</code> without
+            <code>isEqual</code> threw "Maximum update depth exceeded" after
+            55 renders, inline or hoisted; with <code>areArraysEqual</code> it
+            mounted in one render
+            <span class="recon">measured here</span> (<code>viewlab/v4c.mjs</code>).
+            The cause: each call returns a fresh array,
+            <code>Object.is</code> fails, and React sees every snapshot as a
+            new store value <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            <code>unmount()</code> keeps the model; <code>cleanUp()</code>
+            also destroys the controller
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/FileTree.ts#L269-L290"><code>FileTree.ts:269–290</code></a>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>The SSR handoff</h3>
+          <p>
+            <code>preloadFileTree(options)</code> builds a real
+            <code>FileTreeController</code>, renders <code>FileTreeView</code>
+            to a string with Preact's <code>renderToString</code>, and
+            destroys the controller
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/FileTree.ts#L886-L931"><code>FileTree.ts:886–931</code></a>).
+            <code>onSearchChange</code> and <code>onSelectionChange</code>
+            are discarded
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/FileTree.ts#L870-L871"><code>870–871</code></a>).
+            It returns five strings: <code>outerStart</code>,
+            <code>domOuterStart</code>, <code>shadowHtml</code>,
+            <code>outerEnd</code> and <code>id</code>. Ids default to
+            <code>pst_srv_N</code> on the server and <code>pst_ft_N</code> on
+            the client (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/FileTree.ts#L72-L91"><code>72–91</code></a>).
+            Hydrate adopts the server wrapper's <code>data-file-tree-id</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/FileTree.ts#L774-L782"><code>774–782</code></a>)
+            <span class="src">from the code</span>; see Figure {{fig-ssr-handoff}}.
+          </p>
+          <p>
+            Nothing else crosses. A second model rebuilds the state, so the
+            docs require "the same
+            tree-defining options": the same path source, the same
+            <code>id</code> discipline, and the same expansion, search and
+            appearance options when they change the first markup. "A mismatch
+            is not a supported partial merge." (llms-full.txt § SSR API ›
+            Handoff rules) <span class="src">from the docs</span>. The lab
+            imports one <code>treeOptions</code> module on both sides.
+          </p>
+
+          <figure class="figure wide" id="fig-ssr-handoff">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The SSR handoff: five strings cross the wire, the model is built twice</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1120 548" role="img" aria-label="Sequence in three bands. Server: (1) a shared treeOptions module imported by the page and the client component; (2) preloadFileTree builds a throwaway FileTreeController with id pst_srv_N, discarding callbacks; (3) Preact renderToString of FileTreeView, default viewport 420 px, then controller.destroy; (4) a FileTreeSsrPayload of five strings. Wire: the HTML document carries file-tree-container with a template shadowrootmode open holding the 86,452-byte shadowHtml; in Next.js the RSC flight data carries the same 86,452 bytes again as row $16, 96,062 bytes once JS-escaped. A red callout reads: markup crosses, state does not. Browser: (5) the HTML parser turns the template into an open shadow root before any script runs; (6) useFileTree builds a new FileTree and store from the same treeOptions; (7) the React FileTree layout effect finds preloaded content and calls model.hydrate; (8) hydrate adopts the wrapper's data-file-tree-id and the inline style gives way to the adopted stylesheet. A dashed purple line from the shared options to step 6 marks state being rebuilt, not sent.">
+                <defs>
+                  <marker id="fig-ssr-handoff-arr-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#252525"/></marker>
+                  <marker id="fig-ssr-handoff-arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3c6f97"/></marker>
+                  <marker id="fig-ssr-handoff-arr-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#765b98"/></marker>
+                </defs>
+
+                <!-- bands -->
+                <rect x="8" y="6" width="1104" height="158" rx="8" fill="#f7f7f5" stroke="#deded9"/>
+                <rect x="8" y="172" width="1104" height="152" rx="8" fill="#ffffff" stroke="#deded9"/>
+                <rect x="8" y="332" width="1104" height="168" rx="8" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="36" y="26" class="svg-lane">SERVER · ONE REQUEST</text>
+                <text x="36" y="192" class="svg-lane">WIRE · ONE RESPONSE</text>
+                <text x="36" y="352" class="svg-lane">BROWSER</text>
+
+                <!-- server boxes -->
+                <rect x="30" y="38" width="250" height="112" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="42" y="62" class="svg-num">1</text>
+                <text x="60" y="62" class="svg-step">Shared treeOptions</text>
+                <text x="42" y="86" class="svg-sub">one module, imported by</text>
+                <text x="42" y="106" class="svg-sub">server page + client</text>
+                <text x="42" y="126" class="svg-sub">paths, id, expansion</text>
+
+                <rect x="300" y="38" width="250" height="112" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="312" y="62" class="svg-num">2</text>
+                <text x="330" y="62" class="svg-step">preloadFileTree(opts)</text>
+                <text x="312" y="86" class="svg-sub">new FileTreeController</text>
+                <text x="312" y="106" class="svg-sub">id pst_srv_N or opts.id</text>
+                <text x="312" y="126" class="svg-sub">callbacks discarded</text>
+
+                <rect x="570" y="38" width="250" height="112" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="582" y="62" class="svg-num">3</text>
+                <text x="600" y="62" class="svg-step">renderToString(View)</text>
+                <text x="582" y="86" class="svg-sub">Preact, sticky window</text>
+                <text x="582" y="106" class="svg-sub">viewport 420 px default</text>
+                <text x="582" y="126" class="svg-sub">then controller.destroy()</text>
+
+                <rect x="840" y="38" width="250" height="112" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="852" y="62" class="svg-num">4</text>
+                <text x="870" y="62" class="svg-step">FileTreeSsrPayload</text>
+                <text x="852" y="86" class="svg-sub">outerStart, domOuterStart</text>
+                <text x="852" y="106" class="svg-sub">shadowHtml, outerEnd, id</text>
+                <text x="852" y="126" class="svg-sub">five strings, no state</text>
+
+                <line x1="280" y1="94" x2="298" y2="94" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-ssr-handoff-arr-ink)"/>
+                <line x1="550" y1="94" x2="568" y2="94" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-ssr-handoff-arr-ink)"/>
+                <line x1="820" y1="94" x2="838" y2="94" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-ssr-handoff-arr-ink)"/>
+
+                <!-- wire -->
+                <rect x="30" y="206" width="500" height="100" rx="6" fill="#f3dfdc" stroke="#ad4b43" stroke-width="1.5"/>
+                <text x="46" y="234" class="svg-step" fill="#ad4b43">Markup crosses, state does not</text>
+                <text x="46" y="260" class="svg-sub">no controller, selection, focus or</text>
+                <text x="46" y="280" class="svg-sub">callbacks travel: HTML strings + an id</text>
+
+                <rect x="570" y="206" width="250" height="100" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="582" y="228" class="svg-step">HTML document</text>
+                <text x="582" y="250" class="svg-sub">&lt;file-tree-container&gt;</text>
+                <text x="582" y="270" class="svg-sub">&lt;template shadowrootmode&gt;</text>
+                <text x="582" y="290" class="svg-sub">shadowHtml 86,452 B</text>
+
+                <rect x="840" y="206" width="250" height="100" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="852" y="228" class="svg-step">RSC flight (Next.js)</text>
+                <text x="852" y="250" class="svg-sub">shadowHtml: row $16</text>
+                <text x="852" y="270" class="svg-sub">same 86,452 B again</text>
+                <text x="852" y="290" class="svg-sub">96,062 B JS-escaped</text>
+
+                <line x1="900" y1="150" x2="730" y2="204" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-ssr-handoff-arr-blue)"/>
+                <line x1="990" y1="150" x2="990" y2="204" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-ssr-handoff-arr-blue)"/>
+
+                <!-- browser boxes -->
+                <rect x="30" y="364" width="250" height="122" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="42" y="388" class="svg-num">5</text>
+                <text x="60" y="388" class="svg-step">HTML parser</text>
+                <text x="42" y="412" class="svg-sub">template → shadow root</text>
+                <text x="42" y="432" class="svg-sub">before any script runs</text>
+                <text x="42" y="452" class="svg-sub">inline style paints it</text>
+
+                <rect x="300" y="364" width="250" height="122" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="312" y="388" class="svg-num">6</text>
+                <text x="330" y="388" class="svg-step">useFileTree(options)</text>
+                <text x="312" y="412" class="svg-sub">new FileTree, new store</text>
+                <text x="312" y="432" class="svg-sub">same paths → same rows</text>
+                <text x="312" y="452" class="svg-sub">callbacks live here</text>
+
+                <rect x="570" y="364" width="250" height="122" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="582" y="388" class="svg-num">7</text>
+                <text x="600" y="388" class="svg-step">&lt;FileTree&gt; effect</text>
+                <text x="582" y="412" class="svg-sub">client layout effect</text>
+                <text x="582" y="432" class="svg-sub">preloaded content found</text>
+                <text x="582" y="452" class="svg-sub">→ model.hydrate(host)</text>
+
+                <rect x="840" y="364" width="250" height="122" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="852" y="388" class="svg-num">8</text>
+                <text x="870" y="388" class="svg-step">Hydrate adopts DOM</text>
+                <text x="852" y="412" class="svg-sub">id ← data-file-tree-id</text>
+                <text x="852" y="432" class="svg-sub">inline &lt;style&gt; removed</text>
+                <text x="852" y="452" class="svg-sub">shared sheet adopted</text>
+
+                <line x1="280" y1="424" x2="298" y2="424" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-ssr-handoff-arr-ink)"/>
+                <line x1="550" y1="424" x2="568" y2="424" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-ssr-handoff-arr-ink)"/>
+                <line x1="820" y1="424" x2="838" y2="424" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-ssr-handoff-arr-ink)"/>
+
+                <line x1="620" y1="306" x2="200" y2="362" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-ssr-handoff-arr-blue)"/>
+                <line x1="930" y1="306" x2="760" y2="362" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-ssr-handoff-arr-blue)"/>
+
+                <!-- state rebuilt, not sent -->
+                <path d="M30 94 H16 V510 H425 V488" fill="none" stroke="#765b98" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#fig-ssr-handoff-arr-purple)"/>
+                <text x="440" y="530" class="svg-note">same options, imported again: the client rebuilds state from them</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The server's controller lives for one <code>renderToString</code>
+              call; what survives it is HTML and an id. Steps 2–4 and 7–8 are
+              read from <code>FileTree.ts</code> and
+              <code>react/FileTree.tsx</code> <span class="src">from the code</span>;
+              the 86,452 B and 96,062 B sizes are from the lab's Next.js 16.4.2
+              page (<code>b-next-ssr-sizes.txt</code>)
+              <span class="recon">measured here</span>. Thick black: sequence;
+              thin blue: strings on the wire; dashed purple: state rebuilt
+              from the shared options. The layout is a
+              <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <p>
+            Under Next.js 16.4.2 and React 19.3.1, that app hydrated with no
+            warning in <code>next start</code> or <code>next dev</code> and
+            showed 7 rows <span class="recon">measured here</span>
+            (<code>lab/setup2/next</code>, <code>b-next-start.json</code>).
+            The cost is the payload. React <code>&lt;FileTree&gt;</code>
+            writes the template only on the server
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/react/FileTree.tsx#L71-L89"><code>react/FileTree.tsx:71–89</code></a>).
+            But <code>preloadedData</code> is a prop of a client component, so
+            React Flight serializes it too. The 86,452-byte tree
+            <code>shadowHtml</code> appears once in the template and again as
+            RSC text row <code>$16</code>, 96,062 bytes after JS-string
+            escaping. With a preloaded diff (69,819 B, 82,366 B escaped), the
+            two payloads and their copies take 334,699 of the
+            page's 343,485 bytes, 97%; gzip −9 brings the page to 61,438
+            bytes <span class="recon">measured here</span>
+            (<code>b-next-ssr-sizes.txt</code>). Whatever a server component
+            passes to a client component is serialized, and an opaque string
+            is no exception <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            One question stays open. Without
+            <code>initialVisibleRowCount</code>, the server lays out the window
+            for a 420 px viewport, <code>FILE_TREE_DEFAULT_VIEWPORT_HEIGHT</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/virtualization.ts#L11"><code>virtualization.ts:11</code></a>,
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/render/FileTree.ts#L95-L103"><code>FileTree.ts:95–103</code></a>).
+            How the client reconciles that with the real viewport was not
+            traced; the lab set 8 rows.
+          </p>
+          <p>
+            Since the pin, trees 1.2.0 (9 December 2026) lets presorted
+            prepared input for the opt-in Wasm engine travel, prepared with
+          </p>
+<pre><code>encodePresortedFileTreePaths()
+preparePresortedFileTreeBytes()</code></pre>
+          <p>
+            and "can cross a React Server Component boundary"; the engine
+            itself is imported on the client (trees <code>CHANGELOG.md</code>
+            on main, § 1.2.0) <span class="src">from the docs</span>.
+          </p>

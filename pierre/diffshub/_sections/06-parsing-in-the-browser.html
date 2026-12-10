@@ -1,0 +1,339 @@
+          <h2 id="parsing-in-the-browser"><span class="secnum">{{S}}</span>Parsing a 711 MB diff in the browser</h2>
+          <p class="lede">
+            DiffsHub never parses a streamed patch in one call. It splits the bytes at every
+            <code>diff --git</code>, parses one file at a time on the main thread under an 8 ms
+            budget, and publishes at two speeds: small batches straight into the imperative
+            CodeView, large slow snapshots to the tree and stats. That is how Linux's first diff
+            shows in about 3.4 s while most of the 711 MB is still on the wire.
+          </p>
+
+          <h3>One request, one identity</h3>
+          <p>
+            In <code>usePatchLoader</code>, each load creates an <code>AbortController</code> and a
+            new <code>requestId</code>; every async step asks <code>isCurrentRequest()</code>, so a
+            stale stream cannot publish into the new page
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L228-L238"><code>usePatchLoader.ts:228–238</code></a>)
+            <span class="src">from the code</span>. The effect re-runs when <code>path</code>,
+            <code>domain</code>, <code>githubTokenVersion</code> or <code>loadAttempt</code> changes,
+            so a saved token or Try again refetches
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L507-L529"><code>507–517, 527–529</code></a>).
+            Load state is a six-value union
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/types.ts#L4-L10"><code>lib/types.ts:4–10</code></a>)
+            that the status panel shows as "Fetching diff", "Streaming diff", "Preparing diff" and so on
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/DiffsHubStatusPanel.tsx#L31-L49"><code>DiffsHubStatusPanel.tsx:31–49</code></a>).
+            An empty body means "No changes"; a non-empty body that parses to zero files is an
+            error, so the forgiving parser cannot turn a plain-text error page into an empty diff (#1178)
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L264-L273"><code>264–273</code></a>).
+          </p>
+
+          <h3>Splitting the stream at headers</h3>
+          <p>
+            <code>streamGitPatchFiles</code> reads the response body with a
+            <code>TextDecoder</code> called with <code>stream: true</code> and pushes each decoded chunk into a splitter
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/streamGitPatchFiles.ts#L13-L27"><code>streamGitPatchFiles.ts:13–27</code></a>).
+            The boundary is <code>'\ndiff --git '</code>, which is 12 characters long. When no header
+            is found, the next scan starts at the buffer length minus 11, so a header cut in half by a
+            chunk edge is still found and the buffer is never rescanned from the start
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/streamGitPatchFiles.ts#L3-L6"><code>3–6</code></a>,
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/streamGitPatchFiles.ts#L168-L173"><code>168–173</code></a>).
+            Lines 108–133 of the same file are the cut (blank lines dropped):
+          </p>
+          <pre><code>      const nextBoundaryIndex = findNextGitFileBoundary(
+        buffer,
+        nextBoundarySearchIndex
+      );
+      if (nextBoundaryIndex == null) {
+        nextBoundarySearchIndex = getNextBoundarySearchIndex(
+          buffer,
+          fileBoundaryIndex + 1
+        );
+        return undefined;
+      }
+      const splitIndex = getStreamedFileSplitIndex(
+        buffer,
+        fileBoundaryIndex,
+        nextBoundaryIndex
+      );
+      const fileText = buffer.slice(0, splitIndex);
+      buffer = buffer.slice(splitIndex);
+      currentFileBoundaryIndex = findNextGitFileBoundary(buffer, 0);
+      nextBoundarySearchIndex =
+        currentFileBoundaryIndex == null ? 0 : currentFileBoundaryIndex + 1;
+      if (NON_WHITESPACE_PATTERN.test(fileText)) {
+        return fileText;
+      }</code></pre>
+          <p>
+            A file leaves the buffer only after the <em>next</em> header arrives, so every file
+            handed on is complete (lines 79–80). For <code>git format-patch</code>
+            output, <code>getStreamedFileSplitIndex</code> moves the cut back to the last
+            <code>From &lt;hash&gt;</code> line. A commit's metadata then travels with that commit's
+            first file
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/streamGitPatchFiles.ts#L205-L243"><code>205–243</code></a>).
+            Each commit's files go under a folder named by five hash characters
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/gitPatchMetadata.ts#L10-L13"><code>gitPatchMetadata.ts:10–13</code></a>).
+            If no header ever appears, as in a plain unified diff, <code>finish()</code> returns
+            the whole buffer as fallback content. The loader then switches to
+            <code>parsing</code> and calls <code>parsePatchFiles</code> once through
+            <code>buildDiffsHubData</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L249-L259"><code>usePatchLoader.ts:249–259</code></a>,
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L485-L488"><code>485–488</code></a>;
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/diffsHubDataAccumulator.ts#L339-L361"><code>diffsHubDataAccumulator.ts:339–361</code></a>).
+            Figure {{fig-splitter}} shows both paths.
+          </p>
+
+          <figure class="figure" id="fig-splitter">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">The splitter: bytes in, complete files out, the tail held back</p></div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 470" role="img" aria-label="Diagram. Three network chunks of bytes flow into a TextDecoder called with stream true, which pushes text into one string buffer. In the buffer, file A runs from its diff --git header to the next header and is complete. File B starts at the second header and waits for the next one. The last 11 characters of the buffer are rescanned when the next chunk arrives, because the boundary, newline diff --git space, is 12 characters long. Three outcomes follow. When the next header arrives, the buffer is cut there and file A is emitted to onFileText. In format-patch output the cut moves back to the last From hash line, so the commit's metadata travels with its first file. If the stream ends with no header seen, the whole buffer becomes fallback content and parsePatchFiles runs once in the parsing state.">
+                <defs>
+                  <marker id="fig-splitter-arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="40" y="24" class="svg-lane">NETWORK → TEXT · lines 13–27</text>
+                <rect x="40" y="40" width="120" height="56" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="56" y="64" class="svg-step">chunk 1</text>
+                <text x="56" y="84" class="svg-sub">Uint8Array</text>
+                <rect x="175" y="40" width="120" height="56" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="191" y="64" class="svg-step">chunk 2</text>
+                <text x="191" y="84" class="svg-sub">Uint8Array</text>
+                <rect x="310" y="40" width="120" height="56" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="326" y="64" class="svg-step">chunk 3 …</text>
+                <text x="326" y="84" class="svg-sub">Uint8Array</text>
+                <line x1="432" y1="68" x2="488" y2="68" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-splitter-arr-blue)"/>
+                <rect x="490" y="40" width="470" height="56" rx="6" fill="#ffffff" stroke="#252525"/>
+                <text x="506" y="64" class="svg-step">TextDecoder, stream: true</text>
+                <text x="506" y="84" class="svg-sub">decode(value, { stream: true }) → parser.push</text>
+                <line x1="725" y1="98" x2="725" y2="138" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-splitter-arr-blue)"/>
+
+                <text x="40" y="128" class="svg-lane">SPLITTER BUFFER · one string</text>
+                <rect x="40" y="144" width="380" height="56" fill="#dfede5" stroke="#367f59"/>
+                <text x="56" y="168" class="svg-step">file A · complete</text>
+                <text x="56" y="188" class="svg-sub">diff --git a/… b/… + hunks</text>
+                <rect x="420" y="144" width="380" height="56" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="436" y="168" class="svg-step">file B · waiting</text>
+                <text x="436" y="188" class="svg-sub">held until the next header</text>
+                <rect x="800" y="144" width="160" height="56" fill="#f7e3c8" stroke="#d98226" stroke-dasharray="4 3"/>
+                <text x="812" y="168" class="svg-step">last 11 chars</text>
+                <text x="812" y="188" class="svg-sub">rescanned</text>
+                <line x1="40" y1="136" x2="40" y2="210" stroke="#d98226" stroke-width="3"/>
+                <line x1="420" y1="136" x2="420" y2="210" stroke="#d98226" stroke-width="3"/>
+                <text x="46" y="228" class="svg-sub">↑ '\ndiff --git ' (12 chars)</text>
+                <text x="426" y="228" class="svg-sub">↑ next header → cut here</text>
+                <text x="800" y="228" class="svg-sub">↑ resume = length − 11</text>
+                <text x="40" y="252" class="svg-note">GIT_FILE_BOUNDARY_SCAN_OVERLAP = 12 − 1 (lines 3–6, 168–173)</text>
+
+                <text x="40" y="290" class="svg-lane">WHAT LEAVES THE BUFFER</text>
+                <rect x="40" y="306" width="290" height="76" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="56" y="330" class="svg-step">cut at the next header</text>
+                <text x="56" y="350" class="svg-sub">emit file A → onFileText</text>
+                <text x="56" y="370" class="svg-sub">lines 108–133</text>
+                <rect x="355" y="306" width="290" height="76" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="371" y="330" class="svg-step">format-patch output</text>
+                <text x="371" y="350" class="svg-sub">cut moves back to 'From &lt;hash&gt;'</text>
+                <text x="371" y="370" class="svg-sub">lines 205–243</text>
+                <rect x="670" y="306" width="290" height="76" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="686" y="330" class="svg-step">stream ends, no header</text>
+                <text x="686" y="350" class="svg-sub">fallback → parsePatchFiles</text>
+                <text x="686" y="370" class="svg-sub">once, state 'parsing'</text>
+                <text x="40" y="420" class="svg-note">A file is emitted only when the next header arrives, so processFile never sees half a file.</text>
+                <text x="40" y="446" class="svg-note">At the end, finish() emits the last held file, or hands back the whole text if no header was ever seen.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">Holding one file back makes per-file parsing safe on a byte stream, at the cost of
+              rescanning 11 characters. <span class="src">from the code</span>: read from
+              <code>apps/diffshub/lib/streamGitPatchFiles.ts</code> at 3c763dc3 (lines 3–6, 13–27, 79–81, 102–135, 145–164, 168–173, 205–243).</p>
+          </figure>
+
+          <h3>One file at a time, 8 ms at a time</h3>
+          <p>
+            Each emitted file takes a short main-thread path,
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L440-L472"><code>usePatchLoader.ts:440–472</code></a>,
+            abridged (elisions marked):
+          </p>
+          <pre><code>          const fileDiff = processFile(fileText, {
+            cacheKey: `${cacheKeyPrefix}-0-${accumulator.fileIndex}`,
+            isGitDiff: true,
+          });
+          // … lines 444–446: return if fileDiff == null
+          const itemIdRename = appendFileDiffToDiffsHubData(
+            accumulator,
+            fileDiff,
+            streamTreePathPrefix
+          );
+          // … lines 453–458: replay an id rename into the viewer (§07)
+          pendingPublishFileCount++;
+          pendingTreePublishFileCount++;
+          const elapsedWork = performance.now() - lastWorkYieldTime;
+          if (elapsedWork &gt;= STREAM_WORK_BUDGET_MS) {
+            if (shouldDeferInitialPublishForBatchTarget()) {
+              await yieldToBrowser();
+              lastWorkYieldTime = performance.now();
+            } else {
+              await publishPendingData();
+            }
+          } else {
+            await publishPendingDataIfNeeded();
+          }
+          publishTreeSourceIfNeeded();</code></pre>
+          <p>
+            <code>processFile</code> from <code>@pierre/diffs</code> turns the text into a
+            <code>FileDiffMetadata</code>. It releases the library's string-detach scratch buffer in
+            a <code>finally</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/utils/parsePatchFiles.ts#L132-L142"><code>parsePatchFiles.ts:132–142</code></a>).
+            The append bumps Files, Additions, Deletions and Lines
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/diffsHubDataAccumulator.ts#L88-L93"><code>diffsHubDataAccumulator.ts:88–93</code></a>; the accumulator is §07). <code>STREAM_WORK_BUDGET_MS</code> is 8
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L51"><code>line 51</code></a>).
+            Once 8 ms have passed since the last yield, the loader yields if it is still filling the
+            first batch, and otherwise publishes at once.
+            <code>yieldToBrowser</code> resolves on the next animation frame or after 50 ms,
+            whichever comes first
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L643-L658"><code>643–658</code></a>).
+            Browsers throttle <code>requestAnimationFrame</code> (rAF) in background tabs, so the 50 ms timer keeps a hidden tab streaming <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Two publish speeds</h3>
+          <p>
+            Five constants set the clock: 100 ms, 500 ms, 8 ms, 1,000 files and 1,000 ms
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L49-L53"><code>49–53</code></a>).
+            The viewer's first batch is sized to the viewport: <code>ceil(viewportHeight / 24)</code>
+            files, clamped to 25–96, or whatever has arrived by 500 ms
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/lib/constants.ts#L29-L46"><code>constants.ts:29–46</code></a>).
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L351-L377"><code>usePatchLoader.ts:351–371</code></a>
+            is the fork (blank line dropped; 372–376 yield and retry the line hash):
+          </p>
+          <pre><code>        const publishPendingData = async () =&gt; {
+          if (pendingPublishFileCount === 0 || !isCurrentRequest()) {
+            return;
+          }
+          pendingPublishFileCount = 0;
+          lastPublishTime = performance.now();
+          const pendingItems = takePendingDiffsHubItems(accumulator);
+          prepareItemsForViewer(pendingItems);
+          if (!hasPublishedInitialItems) {
+            hasPublishedInitialItems = true;
+            publishTreeSource();
+            setInitialItems(pendingItems);
+          } else {
+            const viewer = viewerRef.current;
+            if (viewer != null) {
+              viewer.addItems(pendingItems);
+            } else {
+              setInitialItems((prev) =&gt; [...prev, ...pendingItems]);
+            }
+          }</code></pre>
+          <p>
+            The first batch enters React state once, as <code>initialItems</code>. Every later batch
+            skips React and goes to <code>viewer.addItems</code>. A batch is flushed at 25 files,
+            after 100 ms, or when the budget trips <span class="src">from the code</span>. The
+            tree, stats and comment file index publish together, first after the very first file
+            (<code>hasPublishedTree</code> starts false), then only at 1,000 pending files or once a second
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L346-L348"><code>346–348</code></a>,
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/diffshub/components/usePatchLoader.ts#L417-L423"><code>417–423</code></a>).
+            On Linux, the measured Files counter read 10,381, 11,178, 12,178 and 13,178 at
+            15.7–18.4 s: the last two steps are exactly one 1,000-file tree batch <span class="recon">measured here</span>.
+            See Figure {{fig-publish-cadences}}.
+          </p>
+
+          <figure class="figure wide" id="fig-publish-cadences">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">Three lanes, one main thread: parse ticks, viewer batches, tree snapshots</p></div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1120 470" role="img" aria-label="Schematic timeline from the start of streaming to about two seconds, not to scale. Parse lane: per-file processFile work in slices of up to 8 milliseconds, each followed by a yield that resolves on the next animation frame or after 50 milliseconds. Viewer lane: the first batch, ceil of viewport height over 24 clamped to 25 to 96 files, or whatever has arrived by 500 milliseconds, goes into React state once as initialItems. After that, batches of at most 25 files go straight to viewer.addItems, flushed at 25 files, after 100 milliseconds, or when the 8 millisecond budget trips. Tree and stats lane: the first snapshot goes out after the very first file, then only at 1,000 pending files or once per 1,000 milliseconds. Five constants are listed: STREAM_WORK_BUDGET_MS 8, STREAM_INITIAL_PUBLISH_INTERVAL_MS 500, STREAM_PUBLISH_INTERVAL_MS 100, STREAM_TREE_PUBLISH_FILE_BATCH_SIZE 1,000, STREAM_TREE_PUBLISH_INTERVAL_MS 1,000.">
+                <defs>
+                  <marker id="fig-publish-cadences-arr-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#252525"/></marker>
+                  <pattern id="fig-publish-cadences-ticks" x="200" y="0" width="22" height="40" patternUnits="userSpaceOnUse">
+                    <rect x="0" y="0" width="14" height="40" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1"/>
+                  </pattern>
+                </defs>
+                <!-- time axis -->
+                <line x1="200" y1="40" x2="1090" y2="40" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-publish-cadences-arr-ink)"/>
+                <text x="200" y="28" class="svg-sub">0 · 'streaming'</text>
+                <text x="420" y="28" class="svg-sub">≤ 500 ms</text>
+                <text x="860" y="28" class="svg-sub">+1,000 ms after</text>
+                <text x="980" y="28" class="svg-sub">~2 s</text>
+                <line x1="420" y1="36" x2="420" y2="300" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+                <line x1="860" y1="36" x2="860" y2="300" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+
+                <!-- parse lane -->
+                <text x="40" y="76" class="svg-lane">PARSE</text>
+                <text x="40" y="94" class="svg-sub">processFile</text>
+                <rect x="200" y="60" width="880" height="40" fill="url(#fig-publish-cadences-ticks)"/>
+                <text x="200" y="120" class="svg-sub">■ ≤ 8 ms of files, then a gap: yieldToBrowser = rAF or 50 ms</text>
+
+                <!-- viewer lane -->
+                <text x="40" y="160" class="svg-lane">VIEWER</text>
+                <text x="40" y="178" class="svg-sub">CodeView</text>
+                <rect x="210" y="146" width="210" height="44" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="222" y="166" class="svg-step">first batch → once</text>
+                <text x="222" y="184" class="svg-sub">ceil(h/24) in 25–96</text>
+                <rect x="440" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="490" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="540" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="590" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="640" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="690" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="740" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="790" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="880" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="930" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="980" y="150" width="36" height="36" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="210" y="210" class="svg-sub">setInitialItems (React state)</text>
+                <text x="440" y="210" class="svg-sub">viewer.addItems(≤ 25) · at 25 files, 100 ms or budget trip</text>
+
+                <!-- tree lane -->
+                <text x="40" y="252" class="svg-lane">TREE + STATS</text>
+                <text x="40" y="270" class="svg-sub">+ comment index</text>
+                <rect x="204" y="240" width="30" height="40" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <rect x="404" y="240" width="30" height="40" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <rect x="845" y="240" width="30" height="40" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text x="244" y="258" class="svg-sub">after file 1</text>
+                <text x="444" y="258" class="svg-sub">with first batch</text>
+                <text x="885" y="258" class="svg-sub">1,000 files or 1 s</text>
+                <text x="244" y="298" class="svg-note">snapshotDiffsHubTreeSource + stats copy</text>
+
+                <!-- constants -->
+                <text x="40" y="340" class="svg-lane">FIVE CONSTANTS · usePatchLoader.ts:49–53</text>
+                <rect x="40" y="352" width="1040" height="96" rx="6" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="60" y="378" class="svg-sub">STREAM_WORK_BUDGET_MS = 8</text>
+                <text x="60" y="402" class="svg-sub">STREAM_INITIAL_PUBLISH_INTERVAL_MS = 500</text>
+                <text x="60" y="426" class="svg-sub">STREAM_PUBLISH_INTERVAL_MS = 100</text>
+                <text x="580" y="378" class="svg-sub">STREAM_TREE_PUBLISH_FILE_BATCH_SIZE = 1_000</text>
+                <text x="580" y="402" class="svg-sub">STREAM_TREE_PUBLISH_INTERVAL_MS = 1_000</text>
+                <text x="580" y="426" class="svg-sub">constants.ts: 24 px row · 25 batch · 96 max</text>
+              </svg>
+            </div>
+            <p class="figure-caption">Many small viewer updates, few big tree snapshots.
+              <span class="src">from the code</span>: constants and branches from <code>usePatchLoader.ts</code> at 3c763dc3 (49–53,
+              338–426, 459–472, 643–658) and <code>lib/constants.ts:29–46</code>. Spacing is a
+              <span class="recon">reconstruction</span>, not a measured trace.</p>
+          </figure>
+
+          <h3>What it costs, measured</h3>
+          <p>
+            A headless-Chromium probe ran against production diffshub.com on 16 October 2026: single
+            runs, and the scratch script was not preserved. PR #1188 (two files, a 6,591-byte patch) requested <code>/api/diff</code> at 1.40 s. Its
+            headers arrived at 1.86 s, "Streaming diff" showed at 2.19 s, and the first diff rendered
+            at 3.15 s, with a 22.9 MB heap. On the Linux v6.0...v7.0 compare at 1440×900,
+            "Streaming diff" showed at 1.5 s and the first diff at 3.35 s, with 433 files already
+            counted <span class="recon">measured here</span>. A 6.6 KB PR and a 711 MB compare
+            paint their first diff 0.2 s apart (3.35 − 3.15), because nothing waits for the rest of
+            the patch. Figure {{fig-shot-diffshub-linux-streaming}} is Linux at 7 s.
+          </p>
+
+          <figure class="figure wide" id="fig-shot-diffshub-linux-streaming">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">Linux v6.0...v7.0, seven seconds in: highlighted diffs on screen while the counters climb</p></div>
+            <div class="figure-body plain"><img src="assets/shots/diffshub-linux-streaming.webp" width="1600" height="1000" alt="DiffsHub showing the Linux v6.0...v7.0 compare while still loading. The left sidebar has a file tree starting at .clang-format, .clippy.toml and the Documentation/ABI folders, with green A marks on added files. Below it, the Diff Stats panel carries a yellow STREAMING badge and reads Files 5,382, Additions 293,658, Deletions 82,241, Lines 616,179. The main pane shows the first file, .clang-format, as a syntax-highlighted split diff with collapsed unmodified-line bands." loading="lazy" decoding="async" style="display:block;width:100%;height:auto;border:1px solid #deded9;border-radius:6px;background:#f7f7f5" /></div>
+            <p class="figure-caption">At 7 s the first file is highlighted and readable while the badge still reads STREAMING. <span class="src">screenshot</span> of <a href="https://diffshub.com/torvalds/linux/compare/v6.0...v7.0">&lt;https://diffshub.com/torvalds/linux/compare/v6.0...v7.0&gt;</a>, 16 October 2026.</p>
+          </figure>
+
+          <p>
+            The DOM stays small: CodeView computes heights arithmetically and mounts only viewport
+            containers. Once the maximum scroll offset passes 11,000,000 px it pages inside a
+            12,000,000 px scroll container (2<sup>22</sup> px in Firefox)
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/components/CodeView.ts#L676-L690"><code>CodeView.ts:676–690</code></a>).
+            The mechanism is in the <a href="../diffs/">diffs teardown</a>; curves and heap are §10.
+            Pierre's essay reports that detaching parsed strings from the raw patch cut memory on
+            the Linux diff from 2.4 GB to about 1.15 GB and parse time by about 80%
+            <span class="src">from the docs</span> (pierre.computer, "On rendering diffs",
+            § "Detaching Parsed Strings"; their measurement, not re-run here). The 10 December 2026
+            freshness check found DiffsHub's architecture unchanged; its one DiffsHub change,
+            Highlights on the main thread (#1186, 19 October 2026), is §13's.
+          </p>

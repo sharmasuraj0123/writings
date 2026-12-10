@@ -1,0 +1,340 @@
+          <h2 id="controller-pipeline"><span class="secnum">{{S}}</span>One listener, one projection, a 512-row cap</h2>
+          <p class="lede">
+            The engine is incremental; the controller is not. The store
+            repairs counts along one path and reports what changed.
+            <code>FileTreeController</code> attaches one wildcard listener to
+            that store, and that listener is the whole propagation pipeline.
+            On every event it invalidates caches, remaps path-keyed state,
+            re-runs any open search and rebuilds the projection, the flat list of
+            visible rows with their ARIA positions (§05). It
+            caps the rebuild at 512 rows only for a plain expand or collapse.
+          </p>
+
+          <h3>What the store announces</h3>
+          <p>
+            Each mutation produces one event. Its invalidation part is five
+            fields: <code>affectedAncestorIds</code>,
+            <code>affectedNodeIds</code>, <code>canonicalChanged</code>,
+            <code>projectionChanged</code> and <code>visibleCountDelta</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/path-store/src/public-types.ts#L153-L159"><code>public-types.ts:153–159</code></a>)
+            <span class="src">from the code</span>. The event builders hard-code
+            <code>canonicalChanged: true</code> for add, remove and move, and
+            compute <code>projectionChanged</code> by comparing a signature of
+            collapsed ancestors before and after
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/path-store/src/events.ts#L56-L126"><code>events.ts:56–126</code></a>,
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/path-store/src/canonical.ts#L990-L1050"><code>canonical.ts:990–1050</code></a>)
+            <span class="src">from the code</span>. Adding
+            <code>src/lib/new.ts</code> under a collapsed <code>src/lib</code>
+            reported <code>projectionChanged: false</code> and a delta of 0;
+            adding a new top-level folder reported <code>true</code> and 1
+            <span class="recon">measured here</span> (research harness
+            <code>t4.mts</code>, experiment E19). A no-op expand, collapse or
+            move emits nothing.
+          </p>
+          <p>
+            Listeners live in a <code>Map</code> from operation type to a
+            <code>Set</code>, and dispatch is synchronous: type-specific
+            handlers first, then <code>'*'</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/path-store/src/events.ts#L419-L424"><code>events.ts:419–424</code></a>)
+            <span class="src">from the code</span>. <code>move</code> takes a
+            <code>collision</code> mode of <code>'error'</code> (default),
+            <code>'replace'</code> or <code>'skip'</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/path-store/src/canonical.ts#L179-L210"><code>canonical.ts:179–210</code></a>),
+            and removing a non-empty folder needs
+            <code>{ recursive: true }</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/path-store/src/canonical.ts#L127-L145"><code>canonical.ts:127–145</code></a>).
+          </p>
+
+          <h3><code>batch</code> buffers; it does not roll back</h3>
+          <p>
+            <code>batch</code> pushes a frame, runs the operations, and emits
+            one <code>batch</code> event when the frame closes. On a throw it
+            closes the frame with <code>false</code> and rethrows. Nothing
+            undoes the operations that already ran. The function is
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/path-store/src/events.ts#L264-L282"><code>events.ts:264–282</code></a>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>export function batchEvents(state: PathStoreState, run: () =&gt; void): void {
+  const previousVisibleCount = getCurrentVisibleCount(state);
+  const frame = createTransactionFrame();
+  state.transactionStack.push(frame);
+
+  try {
+    run();
+  } catch (error) {
+    finishTransaction(state, frame, false);
+    throw error;
+  }
+
+  finishTransaction(
+    state,
+    frame,
+    true,
+    getCurrentVisibleCount(state) - previousVisibleCount
+  );
+}</code></pre>
+          <p>
+            The consequence was measured. A
+            <code>batch</code> of two adds, <code>c.ts</code> then the
+            existing <code>a.ts</code>, threw
+            <code>Path already exists: "a.ts"</code>. Afterwards
+            <code>list()</code> contained <code>c.ts</code>, no event had
+            fired, and the controller still showed two rows until the next
+            <code>add</code> jumped it to four
+            <span class="recon">measured here</span> (research harness, dossier
+            claims M-F107 and M-F201, re-run by the verifier). Trees guards
+            one caller only: multi-item drops replay on a throwaway store
+            first, so a late collision cannot half-apply to the live tree
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L1597-L1605"><code>FileTreeController.ts:1597–1605</code></a>)
+            <span class="src">from the code</span>. path-store also ships an
+            async child-loading state machine and a chunked scheduler, but
+            trees never calls them at the pin (issue #725).
+          </p>
+
+          <h3>The listener</h3>
+          <p>
+            The controller owns one store and keeps all of its own state in
+            <code>#</code> private fields
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L230-L280"><code>FileTreeController.ts:230–280</code></a>).
+            It attaches exactly one listener, at construction and again after
+            every <code>resetPaths</code>. Here it is, from
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L2183-L2224"><code>FileTreeController.ts:2183–2224</code></a>,
+            with the search-focus branch abridged
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>    return this.#store.on('*', (event) =&gt; {
+      if (this.#suppressStoreNotifications) {
+        return;
+      }
+      if (event.canonicalChanged) {
+        this.#itemHandles.clear();
+        this.#invalidateKnownPathCaches();
+      }
+      if (this.#dragSession != null &amp;&amp; isPathMutationEvent(event)) {
+        this.#dragSession = null;
+      }
+      // … #applyMutationState(event) remaps focus and selection;
+      // … #refreshActiveSearchState() re-runs an open query
+      const shouldBuildFullProjection =
+        this.#searchValue != null ||
+        (event.operation !== 'expand' &amp;&amp; event.operation !== 'collapse');
+      this.#rebuildVisibleProjection(
+        searchFocusCandidate,
+        shouldBuildFullProjection
+      );
+      this.#emit();
+      const mutationEvent = toTreesMutationEvent(event);
+      if (mutationEvent != null) {
+        this.#emitMutation(mutationEvent);
+      }</code></pre>
+          <p>
+            The order is fixed: suppression check, invalidate, cancel drag,
+            remap, search, rebuild, <code>#emit()</code>, then typed
+            <code>onMutation</code> handlers. Suppression is for the
+            controller's own bulk work; search rewrites expansion with
+            notifications off and emits once (§07). The remap uses pure string
+            rules in
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/mutationEvents.ts#L108-L151"><code>mutationEvents.ts:108–151</code></a>;
+            §09 takes it apart. <code>#emit()</code> calls each listener with
+            no argument
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L1945-L1958"><code>FileTreeController.ts:1945–1958</code></a>),
+            so every subscriber learns only that something changed.
+            Figure {{fig-mutation-pipeline}} follows one <code>move</code>
+            through all of it.
+          </p>
+
+          <figure class="figure wide" id="fig-mutation-pipeline">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One <code>model.move</code>, from the store through the controller's single listener to its consumers</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1120 556" role="img" aria-label="Sequence of one move. Step 1: the caller calls model.move from src/lib/ to src/core/, which the controller forwards to store.move. Step 2: the PathStore rewrites the node's parent and name and repairs counts up to the root, O(depth). Step 3: it emits one synchronous event with affectedAncestorIds, affectedNodeIds, canonicalChanged, projectionChanged and visibleCountDelta; a no-op emits nothing and a batch emits one batch event. The controller's single wildcard listener then runs steps 4 to 11: return if notifications are suppressed; clear item handles and known-path caches if canonicalChanged; cancel any drag; remap path-keyed state with string rules; re-run an open search; rebuild the projection, 512 rows for a plain expand or collapse with search closed, otherwise a full walk, writing projection state; call #emit with no argument; then call typed onMutation handlers. The controller never reads projectionChanged or visibleCountDelta. #emit reaches three consumers: FileTree's onSelectionChange, which fires if the selection version changed; the Preact view, which bumps a revision and recomputes layout per emit but renders once per microtask; and React hooks via useSyncExternalStore, which re-render only if the selected value changed. onMutation handlers receive add, remove, move, batch or reset events carrying the three flags.">
+                <defs>
+                  <marker id="fig-mutation-pipeline-arr-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#252525"/></marker>
+                  <marker id="fig-mutation-pipeline-arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3c6f97"/></marker>
+                  <marker id="fig-mutation-pipeline-arr-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#765b98"/></marker>
+                </defs>
+
+                <text x="20" y="26" class="svg-lane">CALLER</text>
+                <text x="200" y="26" class="svg-lane">PATHSTORE</text>
+                <text x="470" y="26" class="svg-lane">CONTROLLER · ONE '*' LISTENER</text>
+                <text x="820" y="26" class="svg-lane">CONSUMERS</text>
+
+                <!-- caller -->
+                <rect x="20" y="40" width="160" height="130" rx="8" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+                <text x="32" y="66" class="svg-num">1</text>
+                <text x="52" y="66" class="svg-step">model.move</text>
+                <text x="32" y="92" class="svg-sub">src/lib/ →</text>
+                <text x="32" y="110" class="svg-sub">src/core/</text>
+                <text x="32" y="140" class="svg-sub">forwards to</text>
+                <text x="32" y="158" class="svg-sub">store.move</text>
+                <path d="M180 84 L210 84" fill="none" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-mutation-pipeline-arr-ink)"/>
+
+                <!-- store -->
+                <rect x="200" y="40" width="250" height="286" rx="8" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <rect x="212" y="52" width="226" height="64" rx="6" fill="#ffffff" stroke="#367f59" stroke-width="1"/>
+                <text x="222" y="72" class="svg-num">2</text>
+                <text x="246" y="72" class="svg-step">Mutate the node</text>
+                <text x="246" y="90" class="svg-sub">rewrite parent + name</text>
+                <text x="246" y="108" class="svg-sub">repair counts: O(depth)</text>
+                <rect x="212" y="128" width="226" height="138" rx="6" fill="#ffffff" stroke="#367f59" stroke-width="1"/>
+                <text x="222" y="148" class="svg-num">3</text>
+                <text x="246" y="148" class="svg-step">One event, sync</text>
+                <text x="246" y="172" class="svg-sub">affectedAncestorIds</text>
+                <text x="246" y="190" class="svg-sub">affectedNodeIds</text>
+                <text x="246" y="208" class="svg-sub">canonicalChanged</text>
+                <text x="246" y="226" class="svg-sub">projectionChanged</text>
+                <text x="246" y="244" class="svg-sub">visibleCountDelta</text>
+                <text x="214" y="292" class="svg-note">no-op → no event</text>
+                <text x="214" y="312" class="svg-note">batch → one 'batch' event</text>
+
+                <!-- event to controller -->
+                <path d="M438 197 L458 197 L458 75 L482 75" fill="none" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-mutation-pipeline-arr-blue)"/>
+
+                <!-- projection state -->
+                <rect x="200" y="360" width="250" height="80" rx="8" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+                <text x="214" y="384" class="svg-step">Projection state</text>
+                <text x="214" y="406" class="svg-sub">#projectionPaths</text>
+                <text x="214" y="426" class="svg-sub">#hasFullProjection</text>
+                <path d="M484 344 L452 392" fill="none" stroke="#765b98" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#fig-mutation-pipeline-arr-purple)"/>
+
+                <!-- controller -->
+                <rect x="470" y="40" width="320" height="496" rx="8" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+                <rect x="484" y="52" width="292" height="46" rx="6" fill="#ffffff" stroke="#3c6f97" stroke-width="1"/>
+                <text x="494" y="71" class="svg-num">4</text>
+                <text x="518" y="71" class="svg-step">Suppression check</text>
+                <text x="518" y="89" class="svg-sub">suppressed → return early</text>
+                <rect x="484" y="104" width="292" height="46" rx="6" fill="#ffffff" stroke="#3c6f97" stroke-width="1"/>
+                <text x="494" y="123" class="svg-num">5</text>
+                <text x="518" y="123" class="svg-step">Clear handles + path caches</text>
+                <text x="518" y="141" class="svg-sub">if canonicalChanged</text>
+                <rect x="484" y="156" width="292" height="46" rx="6" fill="#ffffff" stroke="#3c6f97" stroke-width="1"/>
+                <text x="494" y="175" class="svg-num">6</text>
+                <text x="518" y="175" class="svg-step">Cancel drag</text>
+                <text x="518" y="193" class="svg-sub">on a path mutation</text>
+                <rect x="484" y="208" width="292" height="46" rx="6" fill="#ffffff" stroke="#3c6f97" stroke-width="1"/>
+                <text x="494" y="227" class="svg-num">7</text>
+                <text x="518" y="227" class="svg-step">Remap path-keyed state</text>
+                <text x="518" y="245" class="svg-sub">focus, selection: string rules</text>
+                <rect x="484" y="260" width="292" height="46" rx="6" fill="#ffffff" stroke="#3c6f97" stroke-width="1"/>
+                <text x="494" y="279" class="svg-num">8</text>
+                <text x="518" y="279" class="svg-step">Re-run open search</text>
+                <text x="518" y="297" class="svg-sub">#refreshActiveSearchState()</text>
+                <rect x="484" y="312" width="292" height="64" rx="6" fill="#ffffff" stroke="#3c6f97" stroke-width="1"/>
+                <text x="494" y="331" class="svg-num">9</text>
+                <text x="518" y="331" class="svg-step">Rebuild projection</text>
+                <text x="518" y="349" class="svg-sub">expand/collapse, no search: 512</text>
+                <text x="518" y="367" class="svg-sub">anything else: full walk</text>
+                <rect x="484" y="382" width="292" height="46" rx="6" fill="#ffffff" stroke="#3c6f97" stroke-width="1"/>
+                <text x="494" y="401" class="svg-num">10</text>
+                <text x="518" y="401" class="svg-step">#emit()</text>
+                <text x="518" y="419" class="svg-sub">listener(), no argument</text>
+                <rect x="484" y="434" width="292" height="46" rx="6" fill="#ffffff" stroke="#3c6f97" stroke-width="1"/>
+                <text x="494" y="453" class="svg-num">11</text>
+                <text x="518" y="453" class="svg-step">#emitMutation</text>
+                <text x="518" y="471" class="svg-sub">typed handlers, then '*'</text>
+                <text x="486" y="504" class="svg-note">projectionChanged, visibleCountDelta:</text>
+                <text x="486" y="524" class="svg-note">never read by this listener</text>
+
+                <!-- emit fan-out -->
+                <path d="M776 405 L800 405 L800 98" fill="none" stroke="#252525" stroke-width="2.4"/>
+                <path d="M800 98 L816 98" fill="none" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-mutation-pipeline-arr-ink)"/>
+                <path d="M800 206 L816 206" fill="none" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-mutation-pipeline-arr-ink)"/>
+                <path d="M800 314 L816 314" fill="none" stroke="#252525" stroke-width="2.4" marker-end="url(#fig-mutation-pipeline-arr-ink)"/>
+                <path d="M776 457 L816 457" fill="none" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-mutation-pipeline-arr-blue)"/>
+
+                <!-- consumers -->
+                <rect x="820" y="52" width="280" height="92" rx="8" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+                <text x="834" y="76" class="svg-step">FileTree</text>
+                <text x="834" y="100" class="svg-sub">onSelectionChange</text>
+                <text x="834" y="120" class="svg-sub">fires if selection version</text>
+                <text x="834" y="136" class="svg-sub">changed</text>
+                <rect x="820" y="160" width="280" height="92" rx="8" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+                <text x="834" y="184" class="svg-step">Preact view</text>
+                <text x="834" y="208" class="svg-sub">revision + 1, layout per emit</text>
+                <text x="834" y="228" class="svg-sub">render coalesced on a</text>
+                <text x="834" y="244" class="svg-sub">microtask</text>
+                <rect x="820" y="268" width="280" height="92" rx="8" fill="#f7e3c8" stroke="#d98226" stroke-width="1.5"/>
+                <text x="834" y="292" class="svg-step">React hooks</text>
+                <text x="834" y="316" class="svg-sub">useSyncExternalStore</text>
+                <text x="834" y="336" class="svg-sub">re-render only if the</text>
+                <text x="834" y="352" class="svg-sub">selected value changed</text>
+                <text x="828" y="392" class="svg-note">5 sync emits → 1 render, measured</text>
+                <rect x="820" y="420" width="280" height="74" rx="8" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.5"/>
+                <text x="834" y="444" class="svg-step">onMutation(event)</text>
+                <text x="834" y="466" class="svg-sub">add · remove · move · batch</text>
+                <text x="834" y="484" class="svg-sub">· reset, with the 3 flags</text>
+
+                <!-- legend -->
+                <line x1="20" y1="480" x2="52" y2="480" stroke="#252525" stroke-width="2.4"/>
+                <text x="60" y="484" class="svg-sub">call / sequence</text>
+                <line x1="20" y1="502" x2="52" y2="502" stroke="#3c6f97" stroke-width="1.4"/>
+                <text x="60" y="506" class="svg-sub">event data</text>
+                <line x1="20" y1="524" x2="52" y2="524" stroke="#765b98" stroke-width="1.6" stroke-dasharray="5 4"/>
+                <text x="60" y="528" class="svg-sub">state written</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The store does O(depth) work and says precisely what changed;
+              the controller reads one of its three flags and then does the
+              same eight steps for every event. Steps 2–11 are read from
+              <code>FileTreeController.ts:2183–2224</code>,
+              <code>events.ts</code> and <code>canonical.ts</code>
+              <span class="src">from the code</span>; the consumer lanes from
+              <code>FileTree.ts</code>, <code>FileTreeView.tsx</code> and
+              <code>useFileTreeSelector.ts</code> (§10). "5 sync emits → 1
+              render" is a jsdom measurement in the research harness
+              (<code>viewlab/v3.mjs</code>, scratch, not archived) <span class="recon">measured here</span>;
+              the layout is a <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h3>The cap</h3>
+          <p>
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L108-L112"><code>FileTreeController.ts:108–112</code></a>
+            defines <code>INITIAL_PROJECTION_ROW_LIMIT = 512</code> and a
+            twin, <code>CONTEXT_VISIBLE_ROW_RANGE_LIMIT = 512</code>. The
+            comment above them says the first render mounts only a small
+            viewport slice, so the controller can cap its first projection and
+            defer "the full 494k-row metadata walk" until the user navigates
+            outside that window <span class="src">from the code</span>.
+            Commit <code>b58118cb</code> (#583, 2026-04-22) applied the cap to
+            expand and collapse; its body records
+            "<code>controller_toggle_p50_ms</code> 639.68ms → 0.134667ms (-99.98%)".
+          </p>
+          <p>
+            A capped projection is lazy, not wrong. A window of at most 512
+            rows past the prefix is served row by row from
+            <code>getVisibleRowContext</code>, which the store answers from
+            its subtree counts
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L532-L548"><code>FileTreeController.ts:532–548</code></a>).
+            Operations that need global order call
+            <code>#ensureFullProjection</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/trees/src/model/FileTreeController.ts#L2076-L2082"><code>2076–2082</code></a>):
+            End (<code>focusLastItem</code>), <code>focusPath</code>,
+            <code>scrollToPath</code>, range selection, select-all, and arrow
+            keys past the prefix <span class="src">from the code</span>.
+          </p>
+          <p>
+            The repository's own benchmark on AOSP (1,592,568 files, 1,828,625
+            visible rows) shows the effect. Controller toggle p50 was 0.65 ms
+            (654,927 ns over 4 ticks). Building the full projection plus its
+            index took 3,269 ms p50
+            <span class="recon">measured here</span>
+            (<code>e2-trees-benchmark-expansion-withlfs.json</code>). The
+            benchmark's note still says the toggle includes a "full projection
+            rebuild"; it predates #583.
+          </p>
+          <p>
+            The cap covers one case. Every add, remove, move, rename, reset
+            and batch still rebuilds the full projection, because the listener
+            never consults <code>projectionChanged</code> or
+            <code>visibleCountDelta</code>. An add into a collapsed folder,
+            flagged <code>false</code> and 0, still produced one emit
+            <span class="recon">measured here</span>. At linux-10x fully open
+            that is about 300 ms per add (§11). Trees 1.2.0 (2026-12-09)
+            lists "Keep row projection bounded during navigation, resets and
+            edits" in its changelog; that change is after the pin and not
+            measured here.
+          </p>

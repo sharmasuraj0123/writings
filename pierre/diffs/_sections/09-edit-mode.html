@@ -1,0 +1,293 @@
+          <h2 id="edit-mode"><span class="secnum">{{S}}</span>Edit mode: an editor inside the diff</h2>
+          <p class="lede">
+            Edit mode is not Monaco or CodeMirror laid over the diff. An
+            <code>Editor</code> from <code>@pierre/diffs/edit</code> attaches to
+            the component's existing shadow DOM, makes the content column
+            <code>contenteditable</code>, and turns every input into an edit on
+            its own text model. The rows you review are the rows you type in.
+            Every session ends in an explicit accept or reject.
+          </p>
+
+          <h3>Input: the browser proposes, the document decides</h3>
+          <p>
+            The editor makes the component's content column a
+            <code>role: 'textbox'</code>. It cancels every
+            <code>beforeinput</code> except IME (input method editor) composition and replays the
+            event as an edit
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/editor.ts#L2671-L2681"><code>editor.ts:2671–2681</code></a>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>addEventListener(contentEl, 'beforeinput', (e) =&gt; {
+  if (!targetIsContentElement(e)) {
+    return;
+  }
+  if (e.inputType === 'insertCompositionText') {
+    this.#cancelEditPrediction(true);
+    return;
+  }
+  e.preventDefault();
+  this.#handleInput(e.inputType, e.data);
+}),</code></pre>
+          <p>
+            Owning the model is the point. Had the browser mutated the DOM
+            itself, rows, gutter and highlight spans would drift apart. Here the
+            DOM is only a repaint of the document <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>The text model: a piece table with a bounded undo stack</h3>
+          <p>
+            A piece table never rewrites text. It keeps the original buffer and
+            an append-only buffer of insertions; the document is a list of
+            pieces pointing into either. Pierre stores those
+            pieces in a treap (a binary search tree kept balanced by random priorities), so an edit splits and merges one root-to-leaf path
+            in O(log P) for P pieces
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/pieceTable.ts#L68-L117"><code>pieceTable.ts:68–117</code></a>).
+            Each edit becomes an undo entry of inverse edits. When the line count
+            stays the same and the edit continues the previous one (an insert
+            starting where the last insert ended, or a delete or backspace
+            adjoining the last delete), it is merged into the previous entry
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/editStack.ts#L299-L395"><code>editStack.ts:299–395</code></a>).
+            Otherwise it is pushed
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/textDocument.ts#L284-L312"><code>textDocument.ts:284–312</code></a>).
+            The stack keeps 100 entries by default
+            (<code>DEFAULT_EDIT_STACK_MAX_ENTRIES</code>) <span class="src">from the code</span>.
+            The repo's bench (<code>diffs:benchmark-editor-piece-table</code>,
+            via <code>lab/scripts/e2-repo-benchmarks.sh</code>) builds a large
+            document in 0.91 ms (p50) and sustains 836,387 sequential typing
+            ops/s (5,000 ops in a 5.98 ms p50) and 203,407 scattered inserts/s
+            <span class="recon">measured here</span>.
+          </p>
+
+          <h3>Incremental tokenization: stop when the grammar state converges</h3>
+          <p>
+            Re-highlighting drives vscode-textmate with one cached
+            <code>StateStack</code> per line. Each step first saves the next
+            line's pre-edit state (<code>previousNextState</code>, lines
+            497–501). The loop stops once a line past the change reproduces it
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/tokenizer.ts#L506-L525"><code>tokenizer.ts:506–525</code></a>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>      const { resolvedTokens, state: nextState } = this.#tokenizeLineAt(
+        line,
+        state
+      );
+      state = nextState;
+
+      if (line &gt;= viewStart) {
+        dirtyLines.set(line, resolvedTokens);
+      } else {
+        offscreenDirtyLines?.set(line, resolvedTokens);
+      }
+
+      if (canCacheTokenizedStates) {
+        this.#stateStack[line + 1] = state;
+      }
+      settled =
+        line &gt;= currentChangedRangeEnd &amp;&amp;
+        (canReuseCachedStates || canReuseShiftedStates) &amp;&amp;
+        previousNextState !== undefined &amp;&amp;
+        state.equals(previousNextState);</code></pre>
+          <p>
+            Only the render range is tokenized in the foreground. Work past it
+            runs in background slices of about 1 ms. On a 100,000-line document
+            (<code>diffs:benchmark-editor-tokenizer</code>), a newline in the
+            visible range costs 0.05 ms median with 2 grammar calls when the
+            host realigns rows. Without realignment it costs 0.10 ms with 100
+            calls. The bench's "unbounded structural edit", a newline at line 0
+            after the whole state cache is populated, re-tokenized every line:
+            141 ms and 100,001 grammar calls
+            <span class="recon">measured here</span>. The edit tokenizer renders
+            only the active theme, so a light/dark flip clears the state cache
+            and re-tokenizes
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/tokenizer.ts#L227-L240"><code>tokenizer.ts:227–240</code></a>).
+            That is the opposite of <a href="#shiki-highlighting">§04</a>'s free flip. Highlights'
+            <code>LiveTokenizer</code> (<a href="#wat-highlighter">§06</a>) uses the same convergence idea
+            on interned lexer states: re-lex until a line's new state equals its old one.
+          </p>
+
+          <h3>What the editor does</h3>
+          <p>
+            Find and replace (Cmd/Ctrl+F) has case, whole-word and regex modes
+            and stops at 100,000 matches
+            (<code>MAX_FIND_MATCHES</code>, <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/pieceTable.ts#L5"><code>pieceTable.ts:5</code></a>).
+            The default keymap has 33 bindings. Multi-cursor and Alt-drag column
+            selection are built in. <code>setCarets</code> and
+            <code>renderCaret</code> draw other actors' cursors, render-only.
+            <code>setMarkers</code> draws diagnostics with a hover popover, and
+            a selection-action popover opens on user selections.
+            <code>applyEdits</code> takes LSP-style
+            <code>{range, newText}</code> edits. <code>applyEdits(edits, false)</code>
+            does not bypass undo. The flag only skips the caller's selection
+            snapshots
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/textDocument.ts#L267-L313"><code>textDocument.ts:267–313</code></a>)
+            <span class="src">from the code</span>. Their agent uses are <a href="#agents">§12</a>'s. Figure {{fig-shot-diffs-edit-find}} shows the find panel on the docs' edit demo.
+          </p>
+
+          <figure class="figure wide" id="fig-shot-diffs-edit-find">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">The editor's find panel on user.ts: query "User", match 1 of 12</p></div>
+            <div class="figure-body plain"><img src="assets/shots/diffs-edit-find.webp" width="1600" height="643" alt="The diffs.com Find and replace demo. A dark code panel shows user.ts, 16 lines of TypeScript. A search panel at the top right holds the query User, toggles for case, whole word and regex, the count 1 of 12 and up/down arrows. The first match on line 1 is selected in blue; the other matches, including lowercase user and users, are highlighted in orange." loading="lazy" decoding="async" style="display:block;width:100%;height:auto;border:1px solid #deded9;border-radius:6px;background:#f7f7f5" /></div>
+            <p class="figure-caption">The panel searches one document. With the case toggle off, "User" also matches <code>user</code> and <code>users</code>: 12 hits. <span class="src">screenshot</span> of <a href="https://diffs.com/edit#find">&lt;https://diffs.com/edit#find&gt;</a>, 16 October 2026.</p>
+          </figure>
+
+          <h3>Sessions inside CodeView</h3>
+          <p>
+            CodeView creates an editor lazily, the first time an item renders
+            with <code>edit: true</code> and is not collapsed. Scrolling the item
+            away recycles its DOM but keeps the editor, document and undo
+            history. Collapse suspends the session. Setting
+            <code>edit: false</code> or removing the item completes it. Figure
+            {{fig-edit-lifecycle}} draws the states. Completion builds the next
+            item and asks the host
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/components/CodeView.ts#L2452-L2463"><code>CodeView.ts:2452–2463</code></a>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>    const nextItem: CodeViewDiffItem&lt;LAnnotation&gt; = {
+      ...item,
+      fileDiff: event.fileDiff,
+      annotations: event.lineAnnotations,
+      edit: false,
+      version: (item.version ?? 0) + 1,
+    };
+    const decision =
+      this.options.onItemEditComplete?.(event, item, nextItem) ?? 'reject';
+    if (decision === 'reject') {
+      return 'reject';
+    }</code></pre>
+          <p>
+            A missing handler means reject. On <code>'accept'</code>, CodeView
+            calls <code>updateItem(nextItem)</code> if the id still exists
+            (lines 2464–2470). An <code>editStateKey</code> lets a
+            later editor resume a draft. <code>EditStateManager</code> allows one
+            active owner per key (a second owner throws) and keeps dormant drafts
+            in an LRU of 100 per namespace, in memory only
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/EditStateManager.ts#L60-L89"><code>EditStateManager.ts:60–89</code></a>).
+            <a href="#state">§10</a> places this singleton among the globals. The full
+            cycle ran here in a Vite React app with <code>EditProvider</code>:
+            typed character, one <code>onItemEditChange</code>, then
+            <code>onItemEditComplete</code> with <code>item.version</code> 1 and
+            <code>nextItem.version</code> 2. After <code>'accept'</code>,
+            <code>getItem</code> reported version 2 (lab/setup2)
+            <span class="recon">measured here</span>. A synthetic click placed
+            no caret; scripts should use <code>focus()</code> and
+            <code>setSelections</code>.
+          </p>
+
+          <figure class="figure wide" id="fig-edit-lifecycle">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">One CodeView item's editor: lazy attach, recycle, suspend, complete, then accept or reject</p></div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1120 570" role="img" aria-label="State machine for one CodeView item's editor. Idle moves to Attached on the first render with edit true. Attached and Recycled swap on scroll out and scroll in; Recycled keeps editor, document and history. Attached and Suspended swap on collapse and expand. Suspended or Recycled move to Completing on edit false or removal. Completing calls onItemEditComplete: accept installs nextItem with edit false and version plus one through updateItem; reject, or no handler, installs nothing. A dashed purple band, EditStateManager, receives released sessions into an LRU of 100 and feeds keyed drafts back to new editors. A side lane shows one keystroke: beforeinput cancelled, TextDocument piece-table edit, undo stack, tokenizer until the state stack converges, repaint and onItemEditChange.">
+                <defs>
+                  <marker id="fig-edit-lifecycle-black" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-edit-lifecycle-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-edit-lifecycle-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="34">CODEVIEW · ONE EDITOR RECORD PER EDIT ITEM (itemEditors)</text>
+
+                <rect x="20" y="70" width="140" height="60" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="34" y="96">Idle</text>
+                <text class="svg-sub" x="34" y="116">no editor yet</text>
+
+                <rect x="300" y="70" width="190" height="60" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="314" y="94">Attached</text>
+                <text class="svg-sub" x="314" y="114">contenteditable column</text>
+
+                <rect x="600" y="70" width="210" height="60" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="614" y="94">Recycled</text>
+                <text class="svg-sub" x="614" y="114">editor, doc, history kept</text>
+
+                <rect x="300" y="200" width="190" height="60" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="314" y="224">Suspended</text>
+                <text class="svg-sub" x="314" y="244">cleanUp('recycle')</text>
+
+                <rect x="600" y="200" width="210" height="60" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="614" y="224">Completing</text>
+                <text class="svg-sub" x="614" y="244">builds nextItem</text>
+
+                <text class="svg-sub" x="880" y="140">onItemEditComplete</text>
+                <rect x="880" y="150" width="220" height="60" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="894" y="172">'accept' → updateItem</text>
+                <text class="svg-sub" x="894" y="192">edit: false, version+1</text>
+                <rect x="880" y="236" width="220" height="60" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="894" y="258">'reject' or no handler</text>
+                <text class="svg-sub" x="894" y="278">nothing installed</text>
+
+                <line x1="160" y1="100" x2="296" y2="100" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+                <text class="svg-sub" x="172" y="90">first render</text>
+                <text class="svg-sub" x="172" y="120">edit: true</text>
+
+                <line x1="490" y1="90" x2="596" y2="90" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+                <text class="svg-sub" x="506" y="80">scroll out</text>
+                <line x1="600" y1="112" x2="494" y2="112" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+                <text class="svg-sub" x="510" y="130">scroll in</text>
+
+                <line x1="350" y1="130" x2="350" y2="196" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+                <text class="svg-sub" x="282" y="168">collapse</text>
+                <line x1="440" y1="200" x2="440" y2="134" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+                <text class="svg-sub" x="448" y="168">expand</text>
+
+                <line x1="490" y1="230" x2="596" y2="230" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+                <text class="svg-sub" x="500" y="220">edit: false</text>
+                <line x1="705" y1="130" x2="705" y2="196" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+                <text class="svg-sub" x="713" y="168">edit: false / removal</text>
+
+                <line x1="810" y1="218" x2="876" y2="186" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+                <line x1="810" y1="242" x2="876" y2="262" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-edit-lifecycle-black)"/>
+
+                <rect x="20" y="320" width="1080" height="70" rx="6" fill="#ece6f3" stroke="#765b98" stroke-dasharray="6 4"/>
+                <text class="svg-step" x="140" y="342">EditStateManager · module singleton · namespaces file | file-diff</text>
+                <text class="svg-sub" x="140" y="361">active: Map editStateKey → {owner, session}; a second owner throws</text>
+                <text class="svg-sub" x="140" y="379">dormant: LRUMap of 100 per namespace · memory only</text>
+                <line x1="90" y1="320" x2="90" y2="134" stroke="#765b98" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#fig-edit-lifecycle-purple)"/>
+                <text class="svg-sub" x="98" y="200">activate(key)</text>
+                <text class="svg-sub" x="98" y="218">resumes draft</text>
+                <line x1="760" y1="260" x2="760" y2="316" stroke="#765b98" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#fig-edit-lifecycle-purple)"/>
+                <text class="svg-sub" x="768" y="296">release → LRU</text>
+
+                <text class="svg-lane" x="20" y="424">SIDE LANE · ONE KEYSTROKE WHILE ATTACHED</text>
+                <rect x="20" y="436" width="192" height="76" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="32" y="460">beforeinput</text>
+                <text class="svg-sub" x="32" y="480">preventDefault()</text>
+                <text class="svg-sub" x="32" y="498">IME passes through</text>
+                <rect x="242" y="436" width="192" height="76" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="254" y="460">TextDocument edit</text>
+                <text class="svg-sub" x="254" y="480">piece-table treap</text>
+                <text class="svg-sub" x="254" y="498">split/merge O(log P)</text>
+                <rect x="464" y="436" width="192" height="76" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="476" y="460">Undo stack</text>
+                <text class="svg-sub" x="476" y="480">inverse edits</text>
+                <text class="svg-sub" x="476" y="498">coalesced · 100 max</text>
+                <rect x="686" y="436" width="192" height="76" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="698" y="460">Tokenizer</text>
+                <text class="svg-sub" x="698" y="480">from the dirty line</text>
+                <text class="svg-sub" x="698" y="498">until states equal</text>
+                <rect x="908" y="436" width="192" height="76" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="920" y="460">Repaint, publish</text>
+                <text class="svg-sub" x="920" y="480">dirty rows patched</text>
+                <text class="svg-sub" x="920" y="498">→ onItemEditChange</text>
+                <line x1="212" y1="474" x2="238" y2="474" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-edit-lifecycle-blue)"/>
+                <line x1="434" y1="474" x2="460" y2="474" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-edit-lifecycle-blue)"/>
+                <line x1="656" y1="474" x2="682" y2="474" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-edit-lifecycle-blue)"/>
+                <line x1="878" y1="474" x2="904" y2="474" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-edit-lifecycle-blue)"/>
+                <text class="svg-note" x="20" y="548">Attached can also complete directly; CodeView's reset() and cleanUp() end every session as a discard, so nothing is installed.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">The diff a reviewer sees is the diff being edited, and nothing leaves the editor without the host's accept. Read from the code at 3c763dc3: <code>editor.ts:2671–2681</code>, <code>textDocument.ts:284–312</code>, <code>tokenizer.ts:496–525</code>, <code>CodeView.ts:2442–2471</code>, <code>EditStateManager.ts:60–89</code>. State names are this post's labels for the code's paths <span class="recon">reconstruction</span>.</p>
+          </figure>
+
+          <p>
+            Editing arrived in 1.3.0, "the Edit release" (1 August 2026). 1.4.0
+            (4 September) moved session ownership into the component; 1.5.0
+            (24 September) throws on editing a partial diff without
+            <code>loadDiffFiles</code> <span class="src">from the docs</span>
+            (GitHub releases).
+          </p>
+          <p>
+            <strong>Since then.</strong> #1225 "Editing Architecture Refactor"
+            was committed on 22 November 2026. In 1.7.0 (22 November),
+            <code>edit()</code> throws until the component is ready,
+            <code>prepareForEditing()</code> and <code>isReadyToEdit()</code>
+            are public, and mutating inside <code>onChange</code> or
+            <code>onEditChange</code> throws. 1.7.0 also added Cmd/Ctrl+F
+            across all CodeView items <span class="src">from the docs</span>
+            (GitHub release diffs-v1.7.0). The internals above are pin-only.
+          </p>

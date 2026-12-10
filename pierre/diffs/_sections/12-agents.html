@@ -1,0 +1,321 @@
+          <h2 id="agents"><span class="secnum">{{S}}</span>How diffs helps agents, and what agent products use</h2>
+          <p class="lede">
+            diffs gives agent UIs four kinds of primitive: tolerant parsing of
+            model-written patches, pure review operations, an explicit commit
+            boundary for edits, and co-editing hooks, plus a skill and llms
+            files for coding agents. Ten agent products use a narrower slice:
+            comments as prompt text, per-tool-call approval, patch-first parsing.
+          </p>
+
+          <h3>Four primitives</h3>
+          <p>
+            <strong>Patches a model wrote still parse.</strong> Forgiving mode
+            skips stray lines "an AI generated diff might have" and repairs
+            miscounted hunks (<a href="#diff-model">§03</a>;
+            <a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/utils/parsePatchFiles.ts#L389-L407"><code>parsePatchFiles.ts:389–407</code></a>)
+            <span class="src">from the code</span>. One
+            trap: a plain, non-git patch with <code>--- /dev/null</code> parses
+            as <code>change</code>, not <code>new</code>.
+          </p>
+          <p>
+            <strong>Review is a pure function.</strong>
+            <code>diffAcceptRejectHunk(diff, hunkIndex, options)</code> takes
+            <code>'accept'</code>, <code>'reject'</code> or
+            <code>{type, changeIndex}</code> for one change block. It hands the
+            region to <code>resolveRegion</code>, which keeps additions on
+            accept and deletions on reject as context
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/utils/diffAcceptRejectHunk.ts#L24-L40"><code>diffAcceptRejectHunk.ts:24–40</code></a>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>  return resolveRegion(diff, {
+    resolution: normalizeDiffResolution(options),
+    hunkIndex,
+    ...(() =&gt; {
+      if (typeof options === 'object') {
+        return {
+          startContentIndex: options.changeIndex,
+          endContentIndex: options.changeIndex,
+        };
+      }
+      return {
+        startContentIndex: 0,
+        endContentIndex: Math.max(0, (hunk.hunkContent.length ?? 1) - 1),
+      };
+    })(),
+  });
+}</code></pre>
+          <p>
+            The result is a new <code>FileDiffMetadata</code>. The input is
+            untouched, and the <code>cacheKey</code> gains a suffix such as
+            <code>:a-0:0-2</code>
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/utils/resolveRegion.ts#L57-L68"><code>resolveRegion.ts:57–68</code></a>),
+            so worker caches never serve pre-review rows. Figure {{fig-shot-diffs-accept-reject}} shows the site's demo: Keep and Undo buttons rendered as a line annotation, the hunk's before state.
+          </p>
+
+          <figure class="figure wide" id="fig-shot-diffs-accept-reject">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">diffs.com's accept/reject demo: an index.html hunk, −2 +3, with Undo and Keep</p></div>
+            <div class="figure-body plain"><img src="assets/shots/diffs-accept-reject.webp" width="1600" height="742" alt="The Accept/Reject Changes section of diffs.com. A dark diff of index.html, header counters -2 +3, shows lines 5 to 15 between collapsed separators of 4 and 2 unmodified lines. Two red deleted lines (h1 Welcome, p Thanks for visiting) are followed by three green added lines (h1 Welcome to Our Site, p We're glad you're here, an About link). Below the hunk, at the right, sit an Undo button and a teal Keep button." loading="lazy" decoding="async" style="display:block;width:100%;height:auto;border:1px solid #deded9;border-radius:6px;background:#f7f7f5" /></div>
+            <p class="figure-caption">The buttons are a line annotation. After Keep, the same page folds the hunk into context and the counters read −0 +0. <span class="src">screenshot</span> of <a href="https://diffs.com/#accept-reject">&lt;https://diffs.com/#accept-reject&gt;</a>, 16 October 2026.</p>
+          </figure>
+
+          <p>
+            <strong>Edits end at a commit boundary.</strong> Every edit session
+            ends in <code>'accept'</code> or <code>'reject'</code>, and a
+            missing handler rejects. CodeView builds <code>nextItem</code> with
+            <code>version + 1</code> (<a href="#edit-mode">§09</a>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <strong>Co-editing hooks.</strong> <code>applyEdits</code> takes
+            LSP-style edits, does not steal focus and joins the undo timeline.
+            <code>setCarets</code> draws another actor's cursor.
+            <code>setMarkers</code> draws LSP-shaped diagnostics. Any token
+            callback switches on the token transformer, which adds
+            <code>data-char</code> offsets for LSP hover
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/utils/shouldUseTokenTransformer.ts#L15-L24"><code>shouldUseTokenTransformer.ts:15–24</code></a>).
+            The selection action opens only on user selections. It is the hook
+            behind "Add to chat" in the diffs.com demo <span class="src">from the code</span>.
+          </p>
+
+          <h3>Edit prediction: a next-edit client with a strict gate</h3>
+          <p>
+            <code>editorOptions.editPrediction</code> takes
+            <code>{provider: {predict}, mode, include, exclude}</code>, with
+            <code>mode</code> <code>'eager'</code> (default) or
+            <code>'subtle'</code> (Alt toggles)
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/editor.ts#L320-L347"><code>editor.ts:320–347</code></a>).
+            It shipped in 1.4.0. Figure {{fig-prediction-roundtrip}} traces one
+            round trip. The editor waits 300 ms and predicts only with one
+            collapsed caret. The request carries an excerpt, a half-open
+            editable range, the cursor offset and at most 10 coalesced
+            unified-diff history entries tagged <code>user</code> or
+            <code>prediction</code>, under 128 KiB
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/editPrediction.ts#L94-L102"><code>editPrediction.ts:94–102</code></a>).
+            A response of up to 256 edits survives only if nothing moved
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/packages/diffs/src/editor/editor.ts#L5222-L5236"><code>editor.ts:5222–5236</code></a>)
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>          if (
+            controller.signal.aborted ||
+            generation !== this.#editPredictionGeneration ||
+            this.#editPredictionAbortController !== controller ||
+            this.#editSession?.document !== document ||
+            document.version !== request.version ||
+            this.#selections?.length !== 1 ||
+            selection === undefined ||
+            !isCollapsedSelection(selection) ||
+            document.offsetAt(getCaretPosition(selection)) !== cursorOffset
+          ) {
+            return;
+          }</code></pre>
+          <p>
+            Every edit must then fall inside the editable range without overlap
+            (lines 5277–5286). The reference backend calls Codestral's fill-in-the-middle (FIM) endpoint with
+            <code>max_tokens: 128</code>, <code>temperature: 0</code> and a 15 s
+            timeout, behind GitHub sign-in
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/docs/app/(diffs)/edit/predict/route.ts#L145-L166"><code>predict/route.ts:145–166</code></a>).
+            The docs say to keep model credentials server-side
+            <span class="src">from the docs</span>. The
+            editor was refactored on 2026-11-22 for 1.7.0, so these
+            <code>editor.ts</code> lines hold at the pin only. The provider is any object with a <code>predict</code> method; Figure {{fig-shot-stub-edit-prediction-ghost}} drives the ghost text from an offline stub with no model at all.
+          </p>
+
+          <figure class="figure wide" id="fig-prediction-roundtrip">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">One edit-prediction round trip, and the pure review step beside it</p></div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1120 720" role="img" aria-label="Swimlane sequence across four lanes. User: a keystroke. Editor: debounce 300 ms with one collapsed caret, then build a request with excerpt, editable range, cursor offset, up to 10 history diffs tagged user or prediction, capped at 128 KiB. Host: predict(request, signal). Model route: Codestral FIM with prompt and suffix split at the cursor, max_tokens 128, temperature 0, 15 second timeout, GitHub sign-in. The response, edits and newCursor, returns to the editor's staleness gate: generation, abort controller, document version and caret must match, edits must sit inside the editable range without overlap, at most 256 edits. Passing responses become ghost text; the user accepts with Tab or dismisses with Esc. Failing responses are dropped. A bottom panel shows diffAcceptRejectHunk: a hunk with 2 deletions and 3 additions becomes, on accept, context made of the additions, or on reject, context made of the deletions; either way a new FileDiffMetadata with a suffixed cacheKey.">
+                <defs>
+                  <marker id="fig-prediction-roundtrip-black" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-prediction-roundtrip-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-prediction-roundtrip-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+
+                <line x1="20" y1="125" x2="1100" y2="125" stroke="#deded9"/>
+                <line x1="20" y1="305" x2="1100" y2="305" stroke="#deded9"/>
+                <line x1="20" y1="385" x2="1100" y2="385" stroke="#deded9"/>
+                <line x1="20" y1="490" x2="1100" y2="490" stroke="#b8b8b1"/>
+
+                <text class="svg-lane" x="24" y="90">USER</text>
+                <text class="svg-lane" x="24" y="220">EDITOR</text>
+                <text class="svg-lane" x="24" y="340">HOST</text>
+                <text class="svg-sub" x="24" y="358">predict()</text>
+                <text class="svg-lane" x="24" y="430">MODEL ROUTE</text>
+                <text class="svg-sub" x="24" y="448">reference only</text>
+
+                <rect x="160" y="62" width="160" height="46" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="172" y="82">keystroke</text>
+                <text class="svg-sub" x="172" y="99">or caret move</text>
+
+                <rect x="890" y="62" width="200" height="46" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="902" y="82">Tab accepts</text>
+                <text class="svg-sub" x="902" y="99">Esc dismisses</text>
+
+                <rect x="160" y="150" width="160" height="70" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="172" y="172">debounce 300 ms</text>
+                <text class="svg-sub" x="172" y="192">exactly 1 caret,</text>
+                <text class="svg-sub" x="172" y="208">collapsed</text>
+
+                <rect x="350" y="150" width="250" height="130" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="362" y="172">build request</text>
+                <text class="svg-sub" x="362" y="192">excerptText + editableRange</text>
+                <text class="svg-sub" x="362" y="210">cursorOffsetInExcerpt</text>
+                <text class="svg-sub" x="362" y="228">≤10 unified-diff history</text>
+                <text class="svg-sub" x="362" y="246">source: user | prediction</text>
+                <text class="svg-sub" x="362" y="264">≤128 KiB request</text>
+
+                <rect x="630" y="150" width="230" height="130" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="642" y="172">staleness gate</text>
+                <text class="svg-sub" x="642" y="192">generation, abort controller</text>
+                <text class="svg-sub" x="642" y="210">doc version, caret offset</text>
+                <text class="svg-sub" x="642" y="228">edits inside editable range</text>
+                <text class="svg-sub" x="642" y="246">no overlap</text>
+                <text class="svg-sub" x="642" y="264">≤256 edits</text>
+
+                <rect x="890" y="150" width="200" height="60" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="902" y="172">ghost text</text>
+                <text class="svg-sub" x="902" y="192">shown, not yet inserted</text>
+
+                <rect x="890" y="232" width="200" height="48" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="902" y="252">dropped</text>
+                <text class="svg-sub" x="902" y="269">any check fails</text>
+
+                <rect x="350" y="322" width="250" height="46" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="362" y="342">predict(request, {signal})</text>
+                <text class="svg-sub" x="362" y="359">your provider, any model</text>
+
+                <rect x="630" y="322" width="230" height="46" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="642" y="342">{edits, newCursor}</text>
+                <text class="svg-sub" x="642" y="359">absolute positions</text>
+
+                <text class="svg-note" x="160" y="340">signal aborts when</text>
+                <text class="svg-note" x="160" y="356">doc or caret changes</text>
+
+                <rect x="350" y="402" width="510" height="70" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="362" y="422">Codestral FIM · api.mistral.ai/v1/fim/completions</text>
+                <text class="svg-sub" x="362" y="442">prompt | suffix split at cursor · max_tokens 128 · temperature 0</text>
+                <text class="svg-sub" x="362" y="460">15 s timeout · GitHub sign-in · rate limit</text>
+
+                <line x1="240" y1="108" x2="240" y2="146" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-prediction-roundtrip-black)"/>
+                <line x1="320" y1="185" x2="346" y2="185" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-prediction-roundtrip-black)"/>
+                <line x1="475" y1="280" x2="475" y2="318" stroke="#3c6f97" stroke-width="1.6" marker-end="url(#fig-prediction-roundtrip-blue)"/>
+                <line x1="440" y1="368" x2="440" y2="398" stroke="#3c6f97" stroke-width="1.6" marker-end="url(#fig-prediction-roundtrip-blue)"/>
+                <line x1="745" y1="402" x2="745" y2="372" stroke="#3c6f97" stroke-width="1.6" marker-end="url(#fig-prediction-roundtrip-blue)"/>
+                <line x1="745" y1="322" x2="745" y2="284" stroke="#3c6f97" stroke-width="1.6" marker-end="url(#fig-prediction-roundtrip-blue)"/>
+                <line x1="860" y1="180" x2="886" y2="180" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-prediction-roundtrip-black)"/>
+                <line x1="860" y1="256" x2="886" y2="256" stroke="#765b98" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#fig-prediction-roundtrip-purple)"/>
+                <line x1="990" y1="150" x2="990" y2="112" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-prediction-roundtrip-black)"/>
+
+                <text class="svg-lane" x="24" y="520">SIDE PANEL · REVIEW · diffAcceptRejectHunk(diff, k, option)</text>
+
+                <rect x="160" y="540" width="260" height="130" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="172" y="562">before: hunk k</text>
+                <text class="svg-sub" x="172" y="582">context</text>
+                <text class="svg-sub" x="172" y="600" fill="#ad4b43">− 2 deletions</text>
+                <text class="svg-sub" x="172" y="618" fill="#367f59">+ 3 additions</text>
+                <text class="svg-sub" x="172" y="636">context</text>
+                <text class="svg-sub" x="172" y="656">cacheKey: key</text>
+
+                <rect x="560" y="540" width="250" height="60" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="572" y="562">'accept'</text>
+                <text class="svg-sub" x="572" y="582">+3 become context, −2 gone</text>
+
+                <rect x="560" y="610" width="250" height="60" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="572" y="632">'reject'</text>
+                <text class="svg-sub" x="572" y="652">−2 become context, +3 gone</text>
+
+                <rect x="850" y="540" width="240" height="130" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="862" y="562">new FileDiffMetadata</text>
+                <text class="svg-sub" x="862" y="582">input not mutated</text>
+                <text class="svg-sub" x="862" y="600">line counts rebuilt</text>
+                <text class="svg-sub" x="862" y="618">cacheKey: key:a-k:s-e</text>
+                <text class="svg-sub" x="862" y="636">(or key:d-k:s-e)</text>
+                <text class="svg-sub" x="862" y="656">host re-renders</text>
+
+                <line x1="420" y1="580" x2="556" y2="570" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-prediction-roundtrip-black)"/>
+                <line x1="420" y1="630" x2="556" y2="640" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-prediction-roundtrip-black)"/>
+                <line x1="810" y1="570" x2="846" y2="590" stroke="#3c6f97" stroke-width="1.6" marker-end="url(#fig-prediction-roundtrip-blue)"/>
+                <line x1="810" y1="640" x2="846" y2="620" stroke="#3c6f97" stroke-width="1.6" marker-end="url(#fig-prediction-roundtrip-blue)"/>
+
+                <text class="svg-note" x="160" y="698">{type, changeIndex} resolves one change block instead of the whole hunk</text>
+              </svg>
+            </div>
+            <p class="figure-caption">Every constant is read from the code at 3c763dc3: <code>editor.ts</code> lines 412–414 and 5149–5161 (debounce, caret, 256-edit cap), 5222–5236 and 5277–5286 (gate); <code>editPrediction.ts:4–46</code> and 94–102 (request shape and budgets); <code>predict/route.ts:11–17</code> and 145–166 (Codestral call); <code>diffAcceptRejectHunk.ts:13–40</code> and <code>resolveRegion.ts:57–68</code> (review). The lanes are a <span class="recon">reconstruction</span>. The gate means a slow model cannot overwrite text the user has since changed.</p>
+          </figure>
+
+          <figure class="figure wide" id="fig-shot-stub-edit-prediction-ghost">
+            <div class="figure-head"><span class="figure-label">Figure {{N}}</span><p class="figure-title">Ghost text on line 8 of cart.ts, after typing "return ", from an offline provider</p></div>
+            <div class="figure-body plain"><img src="assets/shots/stub-edit-prediction-ghost.webp" width="1600" height="526" alt="A light-themed @pierre/diffs editor showing cart.ts, ten lines. Line 8 is highlighted as the active line. After the typed keyword return and the caret, grey ghost text reads items.reduce((sum, item) =&gt; sum + item.price * item.quantity, 0); — a suggestion not yet inserted into the document." loading="lazy" decoding="async" style="display:block;width:100%;height:auto;border:1px solid #deded9;border-radius:6px;background:#f7f7f5" /></div>
+            <p class="figure-caption">The provider returns a fixed suggestion with no network call: anything that resolves <code>{edits, newCursor}</code> drives the ghost text. Captured 1.2 s after typing. <span class="src">screenshot</span> of a local stub page (<code>@pierre/diffs</code> 1.5.2, <code>http://127.0.0.1:8798/predict/</code>), 16 October 2026.</p>
+          </figure>
+
+          <h3>Docs written for coding agents</h3>
+          <p>
+            <code>skills/diffs/SKILL.md</code> is a 301-word router. Its
+            description begins "Use when an app uses @pierre/diffs to render or
+            edit code files, diffs, patches, merge conflicts, or CodeView review
+            surfaces" and it points at 8 API and 9 recipe references loaded on
+            demand
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/skills/diffs/SKILL.md#L1-L8"><code>SKILL.md:1–8</code></a>)
+            <span class="src">from the code</span>. It is not in the npm
+            tarball. Install it with:
+          </p>
+<pre><code>npx skills add pierrecomputer/pierre --skill diffs</code></pre>
+          <p>
+            Without <code>--skill</code> the CLI finds 10 skills, five of them
+            the maintainers' contributor skills <span class="recon">measured here</span>.
+            <code>llms.txt</code> and <code>llms-full.txt</code> are generated at
+            build from MDX and code-example constants, and a guard fails the
+            build when the section registries drift
+            (<a href="https://github.com/pierrecomputer/pierre/blob/3c763dc3b84943e30f13a665ef178499c2822b22/apps/docs/scripts/generate-llms-txt.ts#L575-L621"><code>generate-llms-txt.ts:575–621</code></a>).
+            Two gaps: the skill's editor table lists 17 of 18 option fields and
+            omits <code>editPrediction</code>, and its worker recipe is the
+            pattern esbuild breaks, with no caveat. The contributor tooling is in
+            <a href="../monorepo/">pierre/monorepo</a>.
+          </p>
+
+          <h3>Reality check: what ten agent products use</h3>
+          <p>
+            Across ten downstream codebases read on 16 October 2026 (the
+            call-site grep re-run on 10 December 2026 at the same commits), none calls
+            <code>diffAcceptRejectHunk</code>, <code>editPrediction</code>,
+            <code>setCarets</code>, <code>setMarkers</code>,
+            <code>FileStream</code>, <code>UnresolvedFile</code> or
+            <code>onItemEditComplete</code> <span class="recon">measured here</span>.
+            In six, a review comment on a diff line becomes prompt text. OpenCode
+            attaches it with <code>commentOrigin: "review"</code>
+            (opencode@ed772f50:<a href="https://github.com/anomalyco/opencode/blob/ed772f5009755b5262805a7ba07e66e1417f140a/packages/gui-extensions/src/review/model.ts#L417-L429"><code>…/review/model.ts:417–429</code></a>).
+            Approval is per tool call
+            (open-agents@cf865e94:<a href="https://github.com/vercel-labs/open-agents/blob/cf865e94de7729751c747171785b6ce57e7b178c/apps/web/components/tool-call/renderers/edit-renderer.tsx#L61-L72"><code>…/edit-renderer.tsx:61–72</code></a>).
+            OpenCode splits full-context patches linearly before
+            <code>processFile</code>
+            (opencode@ed772f50:<a href="https://github.com/anomalyco/opencode/blob/ed772f5009755b5262805a7ba07e66e1417f140a/packages/session-ui/src/components/session-diff.ts#L155-L165"><code>…/session-diff.ts:155–165</code></a>).
+            cmux streams per-file patches into CodeView without
+            <code>FileStream</code>
+            (cmux@6c237921:<a href="https://github.com/manaflow-ai/cmux/blob/6c23792198ce042b7ba2c018ca4e0b9d797a4235/webviews/src/diff-stream.ts#L273-L293"><code>…/diff-stream.ts:273–293</code></a>).
+            Six patch around worker-pool behaviour <span class="src">from the code</span>.
+            These products do not explain the ~3.6 M weekly npm downloads of
+            <a href="#what-diffs-is">§01</a>: the sampled agent CLIs do not depend on
+            <code>@pierre/diffs</code> through npm, so what drives the downloads is unproven.
+          </p>
+          <table>
+            <thead><tr><th>Product</th><th>Surface</th><th>Comment → prompt</th><th>Approval</th><th>Parsing</th></tr></thead>
+            <tbody>
+              <tr><td>OpenCode</td><td>vanilla <code>FileDiff</code> (SolidJS)</td><td>composer attachment</td><td>—</td><td>patch, linear split</td></tr>
+              <tr><td>OpenClaw</td><td>SSR → image or viewer URL</td><td>—</td><td>—</td><td>patch or before/after</td></tr>
+              <tr><td>open-agents</td><td>tool-call <code>MultiFileDiff</code></td><td>—</td><td>per tool call</td><td>strings, patch</td></tr>
+              <tr><td>t3code</td><td>CodeView, editor</td><td>schema + diff excerpt</td><td>—</td><td>patch + <code>cacheKey</code></td></tr>
+              <tr><td>Qwen Code</td><td>vanilla <code>VirtualizedFile</code></td><td>—</td><td>—</td><td>—</td></tr>
+              <tr><td>Open SWE</td><td>CodeView</td><td>ask about lines; batched per PR</td><td>—</td><td>strings + <code>loadDiffFiles</code></td></tr>
+              <tr><td>aider-desk</td><td><code>MultiFileDiff</code>, <code>PatchDiff</code></td><td>prompt template</td><td>—</td><td>patch or strings</td></tr>
+              <tr><td>Cherry Studio</td><td>tool-call <code>FileDiff</code></td><td>—</td><td>—</td><td>strings per edit</td></tr>
+              <tr><td>cmux</td><td>CodeView</td><td>text to terminal agent</td><td>—</td><td>streamed per file</td></tr>
+              <tr><td>Superset</td><td>CodeView, editor</td><td>to terminal agent</td><td>—</td><td>patch per segment</td></tr>
+            </tbody>
+          </table>
+
+          <h3>Advice for agent-UI builders</h3>
+          <ul>
+            <li>Ask the agent for a git patch and parse it. Do not diff two strings; the patch path stayed near-linear in the lab (<a href="#measured-and-limits">§13</a>) <span class="recon">reconstruction</span>.</li>
+            <li>Put <code>diffAcceptRejectHunk</code> behind per-hunk Keep/Undo and keep each returned object as history. Nobody downstream does yet <span class="recon">reconstruction</span>.</li>
+            <li>Carry a line comment into the prompt with its diff excerpt, file and side, as cmux and t3code do <span class="recon">reconstruction</span>.</li>
+            <li>Before shipping prediction, decide whether <code>editableRange</code> should stay the default window. The gate is in the library, but cost and latency are the host's <span class="recon">reconstruction</span>.</li>
+          </ul>
