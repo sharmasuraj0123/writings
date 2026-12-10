@@ -1,0 +1,1335 @@
+      <article>
+        <section class="prose">
+          <div class="callout" data-f="-">
+            <span class="k">How to read the badges</span>
+            <p>
+              Everything here is read at two pins: <code>hyperledger/fabric</code> <code>86c1172b</code> (v3.1.5) and
+              <code>hyperledger/fabric-ca</code> <code>991439f8</code> (v1.5.22). Paths are relative to those checkouts.
+            </p>
+            <p>
+              <span class="src">from the code</span> marks a fact read in the pinned source, cited as <code>repo@pin path:lines</code>.
+              <span class="src">from the docs</span> marks a fact read in the project's own documentation or sample configuration at the pin.
+              <span class="recon">measured here</span> marks a number or behaviour produced on this machine by a script named in Sources: observed on
+              native Fabric v3.1.5 and Fabric CA v1.5.22 binaries on a shared 2-vCPU, 8 GB container, with no Docker, no Kubernetes and no HSM,
+              or, in Part 5, counted from saved GitHub API responses and local clones; the numbers are relative, never capacity.
+              <span class="src">from the web</span> marks a page or repository read on the web, with its snapshot date.
+              <span class="recon">reconstruction</span> marks a judgement or a mechanism assembled from several sources that no single one states.
+            </p>
+            <p>
+              This is Part 2 of 5 of <a href="../">Hyperledger Fabric, taken apart</a>. <a href="../private-networks/">Part 1</a> builds a
+              private network from nothing; <a href="../privacy/">Part 3</a> is how private a network can be made;
+              <a href="../security/">Part 4</a> is the threat model, the defaults and a checklist; <a href="../in-production/">Part 5</a>
+              is where Fabric really runs, and ends with the findings register, where every finding named here as D<em>n</em> has its row
+              with its upstream status (main checked between 13 November and 9 December 2026). Nothing was reported upstream.
+            </p>
+            <p>
+              Each finding carries a class: <strong>A</strong> latent bug · <strong>B</strong> fixed upstream after the pin ·
+              <strong>C</strong> doc drift (the docs or a comment say one thing, the code does another) ·
+              <strong>D</strong> gotcha (works as designed, but surprises) · <strong>E</strong> behaviour change. Some numbers come from
+              <em>run 1</em>, the first of the two research runs behind this collection, at the same pins; they are marked so.
+            </p>
+          </div>
+          <div class="callout" data-f="-">
+            <span class="k">Terms used in this part</span>
+            <p>
+              <strong>MSP</strong>: an organisation's identity definition, its CA certificates and admins (Part 1).
+              <strong>Consenter</strong>: an orderer that takes part in a channel's consensus; others only follow.
+              <strong>Raft</strong> tolerates crashed orderers (CFT); <strong>SmartBFT</strong> also tolerates lying ones (BFT).
+              <strong>Anchor peer</strong>: an address in the channel config through which other organisations' peers are met.
+              <strong>External endpoint</strong>: the address a peer advertises outside its organisation.
+              <strong>Seek request</strong>: a signed "send me blocks from n" sent to an orderer.
+              <strong>Readers</strong>, <strong>Writers</strong>: channel policies saying who may read blocks and who may submit.
+              <strong>WAL</strong>: the consensus write-ahead log. <strong>Gateway</strong>: the client API built into the peer.
+            </p>
+          </div>
+
+          <h2 id="b-peer-process"><span class="secnum">01</span>A peer as a process</h2>
+          <p class="lede" data-f="node-anatomy:F1 node-anatomy:F109 node-anatomy:F111 node-anatomy:F19 node-anatomy:F113">
+            What does each Fabric node do as a process, how do nodes find, authenticate and feed each other, and what
+            happens when one dies, falls behind or comes back? A peer and an orderer are each one Go process that builds
+            its services in a fixed order. Under the shipped settings every peer pulls its own blocks from an orderer;
+            it meets other organisations' peers only through anchors, which in the lab took about 30 s after a join <span class="recon">measured here</span> (<a href="#b-membership">§04</a>).
+            Each link proves identity its own way, and each kind of failure recovers on its own clock.
+          </p>
+          <p data-f="node-anatomy:F114 node-anatomy:F115 gap-bft-network-lab:F8 gap-bft-network-lab:F12">
+            For someone choosing Fabric the news is mostly good: in the lab, failures that were loud recovered in
+            seconds and silent ones in tens of seconds. <a href="../private-networks/">Part 1</a> built the network;
+            this part takes its nodes apart, and <a href="#b-failure">§07</a> ends with a list of what to set.
+          </p>
+          <p data-f="node-anatomy:F1 node-anatomy:F109 node-anatomy:F111 gap-channel-capability-upgrade-lab:F32 gap-bft-network-lab:F3 gap-bft-network-lab:F28">
+            A peer is one Go process: <code>peer node start</code> runs <code>serve()</code>, which builds everything in a
+            fixed order. On the lab network the peer logged <code>Started peer</code> 170 ms after its first line and owned
+            three listening sockets <span class="recon">measured here</span> (<code>e1-anatomy.sh</code>). Every timing here comes from one 2-vCPU
+            container on loopback: relative, never capacity. BFT results come from a separate lab whose four orderers
+            shared one organisation.
+          </p>
+
+          <figure class="figure wide" id="fig-peer-process">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">One peer process: start order, three sockets, per-channel loops, data directory</p>
+            </div>
+            <div class="figure-body plain" data-f="node-anatomy:F1 node-anatomy:F5 node-anatomy:F7 node-anatomy:F8 node-anatomy:F9 node-anatomy:F10 node-anatomy:F14 node-anatomy:F15 node-anatomy:F18 node-anatomy:F58 node-anatomy:F109 node-anatomy:F110 node-anatomy:F111 r1:operations:F99">
+              <svg viewBox="0 0 900 588" style="min-width: 700px" role="img" aria-label="Top: the peer's start strip from 0 to 170 milliseconds after its first log line. serve() starts at 0, the ledger manager opens from 36 to 164 ms, Started peer with ID= is logged at 170 ms, and only after it are Endorser, Gateway and Snapshot registered and the server set serving. Middle: one peer process with three sockets: the main listener carrying Gossip, Deliver, Discovery, Endorser, Gateway and Snapshot in registration order, the chaincode listener on 7052 with a per-start CA when TLS is on, and the operations HTTP server, whose /healthz and /version need no client certificate. In run 1 the Gateway was ready up to 24 s after /healthz answered. Per channel the peer runs a gossip state provider, a delivery service and four config callbacks. The chaincode is a separate process; a chaincode the peer launches has its shim dial the chaincode listener. The chaincode's own socket is not one of the three. Bottom: the data directory after one channel, seven blocks and one package holds 92,962 bytes, most of it block store and state database.">
+                <defs>
+                  <marker id="fig-peer-process-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="24">START, MEASURED (MS AFTER THE FIRST LOG LINE)</text>
+                <path d="M40,70 L620,70" stroke="#b8b8b1" stroke-width="1.5"/>
+                <path d="M40,62 L40,78" stroke="#b8b8b1" stroke-width="1.5"/>
+                <text class="svg-sub" x="34" y="96">0</text>
+                <text class="svg-sub" x="34" y="112">serve()</text>
+                <path d="M163,62 L163,78" stroke="#b8b8b1" stroke-width="1.5"/>
+                <text class="svg-sub" x="150" y="96">36</text>
+                <rect x="163" y="52" width="436" height="12" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-sub" x="250" y="46">ledger manager opens: 128 ms</text>
+                <path d="M620,56 L620,84" stroke="#252525" stroke-width="2.5"/>
+                <text class="svg-num" x="604" y="98">170</text>
+                <text class="svg-sub" x="452" y="114">Started peer with ID=</text>
+                <path d="M40,124 L40,130 L163,130 L163,124" stroke="#6b6b66" stroke-width="1" fill="none"/>
+                <text class="svg-note" x="40" y="146">ops server · TLS · cert timers</text>
+                <path d="M599,124 L599,130 L620,130 L620,124" stroke="#6b6b66" stroke-width="1" fill="none"/>
+                <text class="svg-note" x="620" y="146" text-anchor="end">gossip · lifecycle cache · system chaincodes · discovery</text>
+                <rect x="644" y="30" width="246" height="106" rx="8" fill="#ffffff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="656" y="52">after the log line</text>
+                <text class="svg-sub" x="656" y="72">Endorser · Gateway · Snapshot</text>
+                <text class="svg-sub" x="656" y="90">then the server serves</text>
+                <text class="svg-sub" x="656" y="112" fill="#ad4b43">Gateway ready: up to 24 s</text>
+                <text class="svg-sub" x="656" y="128" fill="#ad4b43">after /healthz (run 1)</text>
+
+                <rect x="10" y="156" width="880" height="270" rx="10" fill="#f7f7f5" stroke="#deded9"/>
+                <text class="svg-lane" x="24" y="178">ONE PEER PROCESS · THREE SOCKETS</text>
+
+                <rect x="20" y="192" width="210" height="112" rx="8" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+                <text class="svg-step" x="32" y="212">main listener</text>
+                <text class="svg-sub" x="32" y="230">TLS, client cert asked,</text>
+                <text class="svg-sub" x="32" y="246">not required</text>
+                <text class="svg-sub" x="32" y="266">1 Gossip · 2 Deliver</text>
+                <text class="svg-sub" x="32" y="282">3 Discovery · 4 Endorser</text>
+                <text class="svg-sub" x="32" y="298">5 Gateway · 6 Snapshot</text>
+                <rect x="20" y="312" width="210" height="40" rx="8" fill="#f7e3c8" stroke="#d98226" stroke-width="1.5"/>
+                <text class="svg-step" x="32" y="330">chaincode listener</text>
+                <text class="svg-sub" x="32" y="346">7052 · per-start CA if TLS</text>
+                <rect x="20" y="360" width="210" height="58" rx="8" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="32" y="378">operations (HTTP)</text>
+                <text class="svg-sub" x="32" y="394">4 routes; /healthz and</text>
+                <text class="svg-sub" x="32" y="410">/version need no cert</text>
+
+                <text class="svg-lane" x="260" y="206">PER CHANNEL</text>
+                <rect x="260" y="216" width="300" height="56" rx="8" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text class="svg-step" x="272" y="236">gossip state provider</text>
+                <text class="svg-sub" x="272" y="254">commit loop · answers state requests</text>
+                <text class="svg-sub" x="272" y="268" fill="#6b6b66">anti-entropy only if state.enabled</text>
+                <rect x="260" y="280" width="300" height="50" rx="8" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text class="svg-step" x="272" y="300">delivery service</text>
+                <text class="svg-sub" x="272" y="318">static leader, election, or none</text>
+                <rect x="260" y="338" width="300" height="50" rx="8" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text class="svg-step" x="272" y="358">config callbacks × 4</text>
+                <text class="svg-sub" x="272" y="376">gossip · TLS roots · MSP · bundle</text>
+
+                <text class="svg-lane" x="590" y="206">SEPARATE PROCESS</text>
+                <rect x="590" y="216" width="280" height="56" rx="8" fill="#f7e3c8" stroke="#d98226" stroke-width="1.5"/>
+                <text class="svg-step" x="602" y="236">chaincode</text>
+                <text class="svg-sub" x="602" y="256">own process; not one of the three</text>
+                <path d="M730,272 L730,398 L244,398 L244,332 L234,332" stroke="#3c6f97" stroke-width="1.3" fill="none" marker-end="url(#fig-peer-process-data)"/>
+                <text class="svg-sub" x="740" y="300" fill="#3c6f97">launched shim dials in</text>
+
+                <text class="svg-lane" x="20" y="454">PEER.FILESYSTEMPATH AFTER 1 CHANNEL, 7 BLOCKS, 1 PACKAGE: 92,962 BYTES</text>
+                <rect x="20" y="466" width="380" height="110" rx="8" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+                <text class="svg-step" x="32" y="486">ledgersData</text>
+                <text class="svg-sub" x="32" y="506">block store 57,293 (one block file 54,757)</text>
+                <text class="svg-sub" x="32" y="524">state database 27,016</text>
+                <text class="svg-sub" x="32" y="542">private data 2,687 · history 1,139</text>
+                <text class="svg-sub" x="32" y="560">registry 521 · three more under 430 each</text>
+                <rect x="420" y="466" width="460" height="110" rx="8" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="432" y="486">beside it (368 KiB on disk in all)</text>
+                <text class="svg-sub" x="432" y="506">lifecycle/chaincodes: the 409-byte package</text>
+                <text class="svg-sub" x="432" y="524">transientstore · externalbuilder/builds</text>
+                <text class="svg-sub" x="432" y="542">chaincodes (legacy) and snapshots: empty</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Endorser and Gateway are registered after the line operators wait for. Times and bytes measured
+              <span class="recon">measured here</span>; service order as registered in the code
+              <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <h3 data-f="-">The start order</h3>
+          <p data-f="-">
+            The order matters to anyone writing a readiness probe: the signals an operator sees first come before the
+            services a client needs.
+          </p>
+          <p data-f="node-anatomy:F1 node-anatomy:F2">
+            <code>serve()</code> logs its version and configuration, then starts the operations HTTP server before any gRPC
+            listener exists <span class="src">from the code</span>. Of its four routes, <code>/healthz</code> and
+            <code>/version</code> never ask for a client certificate; <code>/metrics</code> and <code>/logspec</code> do
+            when operations TLS is on (<code>fabric@86c1172b internal/peer/node/start.go:193-201, :234-239</code>;
+            routes in <code>core/operations/system.go:132-141</code>).
+          </p>
+          <p data-f="node-anatomy:F5 node-anatomy:F6 node-anatomy:F111 node-anatomy:F7">
+            Next comes the ledger manager, which took 128 ms of the 170 <span class="recon">measured here</span> (<code>e1-startup-peer0.org1.log.txt</code>). Only then
+            does the peer create its single gRPC server. Gossip is the first service attached: it has no listener of its
+            own, and gets the peer's server, its TLS certificates, a crypto service built on the local MSP, and the
+            addresses in <code>peer.gossip.bootstrap</code> (<code>start.go:462-483</code>). The Deliver service, which
+            streams blocks and events to clients, comes next (<code>start.go:500-518</code>).
+          </p>
+          <p data-f="node-anatomy:F8 sec-infra:F14 node-anatomy:F10">
+            The chaincode listener is a second gRPC server, on port 7052 by default. With peer TLS on, it uses a throwaway
+            CA the peer generates at every start, and accepts only client certificates that CA signed, so nothing issued
+            by an organisation's CA can connect. With peer TLS off, it is plaintext and checks nobody
+            <span class="src">from the code</span> (<code>tlsgen.NewCA()</code>, <code>start.go:520-528, :1059-1089</code>).
+            It starts serving, and the system chaincodes are deployed, before any channel opens.
+          </p>
+          <p data-f="node-anatomy:F11 node-anatomy:F12 node-anatomy:F13">
+            Then channels come back from disk. For every ledger it finds, the peer opens it and starts the channel,
+            skipping one that fails to load; the channel's configuration is read from the ledger, not from the orderer.
+            Four config-update callbacks are registered in a fixed order: gossip, trusted TLS roots, MSP manager and the
+            channel's bundle (<code>core/peer/peer.go:297-303</code>). On every config update gossip re-checks every
+            identity it holds, a stand-in, says a code comment, for revocation awareness.
+          </p>
+          <p data-f="node-anatomy:F14 node-anatomy:F3">
+            Discovery is created only when <code>peer.discovery.enabled</code> is true. Then the peer logs
+            <code>Started peer with ID=</code>, and only after that line are the Endorser, Gateway and Snapshot services
+            registered and the server set serving (<code>start.go:825-843, :869, :897-932</code>). Open ports are not
+            ready ports either: a Fabric gRPC server binds its socket when built and answers RPCs only when started.
+          </p>
+          <div class="callout" data-f="node-anatomy:F14 node-anatomy:F111 r1:operations:F99">
+            <span class="k">Easy to get wrong</span>
+            <p>
+              Neither <code>Started peer</code> nor <code>/healthz</code> means the peer is ready. The log line comes
+              before the Endorser and Gateway exist. In run 1, <code>/healthz</code> was back in about 1 s or less while
+              the Gateway needed up to 24 s more <span class="recon">measured here</span> (run 1, <code>e1a.out</code>). Probe the Gateway itself
+              (<a href="../in-production/#D37">D37</a>, gotcha).
+            </p>
+          </div>
+
+          <h3 data-f="-">What the running peer owns</h3>
+          <p data-f="node-anatomy:F109 node-anatomy:F4">
+            Three sockets, each with its own rule for a caller with no certificate <span class="recon">measured here</span> (<code>e1-listeners.txt</code>):
+            the main listener completes TLS 1.3 regardless; the chaincode listener answers "certificate required"; the
+            operations listener in the lab was plain HTTP.
+          </p>
+          <p data-f="node-anatomy:F9 node-anatomy:F110 node-anatomy:F18 node-anatomy:F58">
+            Under <code>peer.fileSystemPath</code> sit the ledgers (<code>ledgersData</code>), the four areas
+            <code>serve()</code> names, and a <code>snapshots</code> directory. After one
+            channel, seven blocks and one installed package the whole directory held 92,962 bytes <span class="recon">measured here</span> (<code>e1-files-peer0.org1.txt</code>), most of it block store
+            and state database (Figure 1). For each channel the peer runs a gossip state provider, which
+            commits queued blocks in order and answers other peers' state requests, and a delivery service
+            (<a href="#b-roles">§03</a>, <a href="#b-blocks">§05</a>).
+          </p>
+          <p data-f="node-anatomy:F16 node-anatomy:F17">
+            <code>SIGINT</code> and <code>SIGTERM</code> stop chaincode containers with a 5 s grace and shut the peer down;
+            <code>SIGUSR1</code> dumps goroutines. After a ledger reset or rollback the peer starts normally but puts a
+            filter in front of the Endorser that rejects proposals, checks every 10 s whether each ledger has passed its
+            old height, and lifts the filter when it has (<code>start.go:871-895</code>).
+          </p>
+          <p data-f="node-anatomy:F14 node-anatomy:F111 node-anatomy:F109 node-anatomy:F110 r1:operations:F99">
+            Confidence: high. The start order was read in the code at the pin and matched by the measured log; sockets and
+            disk were measured on the lab network; the readiness gap is from run 1.
+          </p>
+
+          <h2 id="b-orderer-process"><span class="secnum">02</span>An orderer as a process</h2>
+          <p class="lede" data-f="node-anatomy:F64 node-anatomy:F79 node-anatomy:F67 node-anatomy:F69 node-anatomy:F66">
+            An orderer is also one process, started by <code>Main()</code>. With no channel it went from its first log line
+            to "Beginning to serve requests" in 37 ms <span class="recon">measured here</span> (<code>e1-startup-osn1.log.txt</code>). Two things in its start
+            surprise people: every orderer is a cluster node, and every orderer builds both consensus engines. One more
+            stops upgrades cold: a v2.5 setting that makes a v3 orderer panic at start.
+          </p>
+
+          <h3 data-f="-">From Main() to serving</h3>
+          <p data-f="node-anatomy:F64 node-anatomy:F65">
+            First, <code>Main()</code> loads the local configuration and takes the default signing identity from the local
+            MSP. Then it starts the operations server, panicking if that fails <span class="src">from the code</span>
+            (<code>fabric@86c1172b orderer/common/server/main.go:78-112</code>). Only then does it build the general gRPC
+            server, whose listener is bound long before it serves. Two keys set its security:
+            <code>General.TLS.Enabled</code> and <code>General.TLS.ClientAuthRequired</code>. Both are false in the sample
+            file (<code>sampleconfig/orderer.yaml:24-36</code>).
+          </p>
+          <p data-f="node-anatomy:F66 r1:ordering:F31">
+            There is one usable bootstrap method. <code>General.BootstrapMethod</code> must be <code>none</code>;
+            <code>file</code> panics ("system channel is no longer supported"), and so does any other value (<code>main.go:117-127</code>). Under <code>none</code>, the orderer
+            checks that no ledger and no pending join block holds a system channel. v3 has no system channel; channels
+            begin only through the admin API. <code>file</code> was the v2.5 sample value, so an upgraded configuration
+            that keeps it stops the orderer: set <code>none</code> before upgrading
+            (<a href="../in-production/#D48">D48</a>, behaviour change).
+          </p>
+
+          <h3 data-f="-">Every orderer is a cluster node</h3>
+          <p data-f="node-anatomy:F67">
+            Every v3 orderer is set up as a cluster node, whether or not it has a channel. By default, cluster traffic
+            between orderers shares the general gRPC server ("by default, cluster shares the same grpc server",
+            <code>main.go:129-146</code>), which then must have TLS on or the process panics. Only when four
+            <code>General.Cluster</code> listener properties are set does the cluster get its own listener. That listener
+            always requires client certificates.
+          </p>
+          <p data-f="node-anatomy:F67 node-anatomy:F68 node-anatomy:F78">
+            The sample file says that when no cluster client certificate is set, "the server General.TLS.Certificate is
+            re-used". In the code, that holds only on the shared-listener path. With a separate cluster listener, the
+            function returns early with empty security options (<code>main.go:401-422, :448-456</code>; <a href="../in-production/#D29">D29</a>, doc drift). The separate
+            listener was read, not run.
+          </p>
+          <p data-f="node-anatomy:F69 node-anatomy:F70">
+            Both consenter types, <code>etcdraft</code> and BFT, are built at every start. Each constructor registers its
+            own gRPC service on the cluster server as a side effect (<code>orderer/consensus/etcdraft/consenter.go:334-344</code>,
+            <code>smartbft/consenter.go:139-155</code>). So a Raft-only orderer also exposes the BFT
+            <code>ClusterNodeService</code>, and a BFT-only one exposes the Raft <code>Cluster</code> service
+            (<a href="../in-production/#D40">D40</a>, gotcha).
+          </p>
+          <p data-f="node-anatomy:F91 r1:ordering:F53">
+            A Raft orderer logs, as its first line, that it sets <code>General.Cluster.ReplicationPolicy</code> to
+            <code>consensus</code>, a setting Raft ignores (the sample file: "in etcdraft:
+            ignored"; <a href="../in-production/#D39">D39</a>, gotcha).
+          </p>
+
+          <h3 data-f="-">Channels, then the admin API, then clients</h3>
+          <p data-f="node-anatomy:F69 node-anatomy:F71 node-anatomy:F72">
+            One registrar owns every channel and restores them at start: it loads join blocks from
+            <code>pendingops/join</code> and lists the ledgers. For each channel it builds a consensus chain if this
+            node is in the consenter set of the last config block, or a follower chain if not. Then it starts them all (<code>orderer/common/multichannel/registrar.go:147-170</code>). An interrupted join survives a restart,
+            because its join block is still on disk.
+          </p>
+          <p data-f="node-anatomy:F73 r1:ordering:F26 node-anatomy:F74">
+            The admin HTTP server starts after the registrar. It carries one route family, the channel participation API
+            under <code>/participation/v1/channels</code>: list, join, update, remove and fetch-block. In the sample file it
+            listens on <code>127.0.0.1:9443</code> with TLS off. With TLS on it must require client certificates, or the
+            orderer panics. The client-facing <code>AtomicBroadcast</code> service, Broadcast and Deliver, is registered
+            last. <code>Main()</code> then blocks in the general server's <code>Start()</code>
+            (<code>main.go:218-239</code>).
+          </p>
+          <p data-f="node-anatomy:F75 node-anatomy:F80">
+            The orderer handles two signals. <code>SIGTERM</code> stops the gRPC servers; <code>SIGUSR1</code> writes all
+            goroutine stacks to the log. It has no <code>SIGINT</code> handler of its own, unlike the peer. Certificate
+            expiry is watched by timers set once at start, not by a loop. The orderer logs when its enrolment, server TLS
+            and cluster client TLS certificates expire, and schedules one warning a week before each
+            (<code>common/crypto/expiration.go:50-100</code>).
+          </p>
+          <p data-f="node-anatomy:F78 node-anatomy:F79">
+            A lab orderer joined the channel through the admin API 0.9 s after it started serving, and knew a Raft
+            leader 1.1 s after that <span class="recon">measured here</span> (<code>e1-startup-osn1.log.txt</code>); its sockets are in Figure 2.
+          </p>
+
+          <h3 data-f="-">What the orderer keeps on disk</h3>
+          <p data-f="node-anatomy:F76 node-anatomy:F77 gap-bft-network-lab:F4">
+            Disk has three roots: <code>FileLedger.Location</code> for block files, and <code>Consensus.WALDir</code> and
+            <code>Consensus.SnapDir</code>, each with one sub-directory per channel; BFT uses <code>WALDir</code> too. The two engines fill the WAL directory very differently
+            (Figure 2). Raft preallocates two write-ahead log files of 64,000,000 bytes each. A SmartBFT
+            orderer's WAL was two files, of 24 KB and 242 KB <span class="recon">measured here</span> (<code>e1-files-osn1.txt</code>, <code>e4-disk.txt</code>). Since the files sit in a
+            per-channel directory, ten Raft channels would hold about 1.28 GB of log on each orderer
+            <span class="recon">reconstruction</span>.
+          </p>
+
+          <figure class="figure" id="fig-orderer-disk">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">A Raft orderer and a SmartBFT orderer, as measured</p>
+            </div>
+            <div class="figure-body" data-f="node-anatomy:F76 node-anatomy:F77 node-anatomy:F78 node-anatomy:F79 node-anatomy:F70 gap-bft-network-lab:F1 gap-bft-network-lab:F4">
+              <table>
+                <thead><tr><th></th><th>Raft (node-anatomy lab)</th><th>SmartBFT (BFT lab, one organisation)</th></tr></thead>
+                <tbody>
+                  <tr data-f="node-anatomy:F78"><td><strong>Listening sockets</strong></td><td>3: general, admin, operations; no cluster port</td><td>— (not recorded in the BFT lab)</td></tr>
+                  <tr data-f="node-anatomy:F70 node-anatomy:F67 node-anatomy:F78"><td><strong>Cluster services exposed</strong></td><td>both, on the general port</td><td>both (from the code)</td></tr>
+                  <tr data-f="node-anatomy:F77 gap-bft-network-lab:F4"><td><strong>WAL per channel</strong></td><td>2 × 64 MB, preallocated</td><td>2 files: 0.02 MB and 0.24 MB</td></tr>
+                  <tr data-f="node-anatomy:F77 gap-bft-network-lab:F4"><td><strong>Disk per node</strong></td><td>about 128 MB (125,128 KiB) after 7 blocks</td><td>5.5 MB for the whole four-orderer lab after 69 blocks (about 1.4 MB a node on average)</td></tr>
+                  <tr data-f="node-anatomy:F79 gap-bft-network-lab:F1"><td><strong>Start</strong></td><td>37 ms to serving, no channel</td><td>four-consenter channel up in about 3 s</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              A Raft orderer preallocates 128 MB of log per channel; a SmartBFT one does not. Sizes in decimal MB; from
+              <code>e1-files-osn1.txt</code>, <code>e1-listeners.txt</code>, <code>e1-startup-osn1.log.txt</code> and the BFT lab's <code>e4-disk.txt</code>
+              <span class="recon">measured here</span>; the two start rows measure different things.
+            </p>
+          </figure>
+
+          <div class="callout" data-f="r1:ordering:F30 node-anatomy:F76 uc-ecosystem:F100">
+            <span class="k">Fixed on main, not released</span>
+            <p>
+              Removing a channel through the admin API deletes its ledger, but at v3.1.5 the channel's WAL and snapshot
+              sub-directories stay on disk. Upstream fixed this in <code>4806ebd33</code> on 2026-10-01
+              (<a href="../in-production/#D25">D25</a>, fixed after the pin). Fabric had no release after v3.1.5 of
+              18 June 2026 up to 2026-12-09, so no release carries the fix <span class="src">from the web</span>
+              (GitHub releases, fetched 2026-12-09). A re-join over the leftover WAL was not tried, so no
+              workaround is tested here.
+            </p>
+          </div>
+          <p data-f="node-anatomy:F64 node-anatomy:F79 gap-bft-network-lab:F4">
+            Confidence: high. Start-up was read in the code and measured on Raft; the BFT disk figures come from the BFT lab.
+          </p>
+
+          <h2 id="b-roles"><span class="secnum">03</span>Roles and the switches behind them</h2>
+          <p class="lede" data-f="node-anatomy:F102 node-anatomy:F104">
+            Fabric's docs speak of committing peers, endorsing peers, leader peers and anchor peers. Only one of these is a
+            peer setting. Figure 3 says what gives each role, and what
+            happened in the lab when the one real switch was changed.
+          </p>
+          <p data-f="node-anatomy:F102">
+            <strong>Committer and endorser are not switches.</strong> Every channel a peer joins gets a ledger committer and
+            a validation router <span class="src">from the code</span> (<code>fabric@86c1172b core/peer/peer.go:310-360</code>).
+            The Endorser service is registered on every peer. What makes a peer a usable endorser for one chaincode is
+            having that chaincode installed. The peer advertises its installed chaincodes, and discovery filters on them.
+          </p>
+          <p data-f="node-anatomy:F104 node-anatomy:F18 node-anatomy:F19 node-anatomy:F112">
+            A <strong>leader</strong> is the peer that pulls blocks from the ordering service. Two booleans decide it:
+            <code>peer.gossip.useLeaderElection</code> and <code>peer.gossip.orgLeader</code>. The sample
+            <code>core.yaml</code> sets election off and static leader on (<code>sampleconfig/core.yaml:103-122</code>), so
+            every peer is its own leader; the docs say so since v2.2 <span class="src">from the docs</span>. On the lab
+            network all four peers held their own connection to the orderer <span class="recon">measured here</span> (<code>e1-connections.txt</code>). Both
+            false is "stand-by": the peer never connects to the ordering service. Both true is a deliberate panic
+            (<code>gossip/service/gossip_service.go:394-432</code>).
+          </p>
+          <p data-f="node-anatomy:F56 node-anatomy:F57 node-anatomy:F20 node-anatomy:F38 node-anatomy:F25 node-anatomy:F26">
+            With election on, a peer that knows of no leader proposes itself and waits 5 s. It becomes leader unless a
+            declaration arrives first or a peer with a lower PKI-ID (its gossip name, <a href="#b-membership">§04</a>)
+            proposes. A leader declares itself again every 5 s; a follower waits 10 s per round
+            (<code>gossip/election/election.go:132-137</code>). Becoming leader starts the channel's delivery client, and
+            losing it stops the client. An elected leader whose puller has failed to reach any orderer for its one-hour
+            retry budget (<a href="#b-blocks">§05</a>) yields, and stands again only once another peer declares itself
+            leader or 60 s pass.
+          </p>
+          <p data-f="node-anatomy:F20 uc-ecosystem:F100">
+            That start-and-stop is where one crash lived. Starting and stopping the delivery service at once, which is what
+            leader election drives, could call <code>DeliverBlocks</code> on nil and crash the peer
+            (<a href="../in-production/#D28">D28</a>, fixed after the pin by <code>174c0760e</code>, in no release as of 2026-12-09 <span class="src">from the web</span>).
+          </p>
+          <p data-f="node-anatomy:F103">
+            <strong>Anchor</strong> is not a peer setting. It is an address list per organisation in the channel config,
+            which every member reads at join and at each config change. The docs ask for at least one in the channel and
+            recommend a set per organisation (<code>docs/source/gossip.rst:157-161</code>). What the peer itself needs is an
+            external endpoint. Without one it is not announced to other organisations or listed by discovery.
+          </p>
+          <p data-f="node-anatomy:F15 node-anatomy:F105">
+            <strong>Gateway</strong> needs two switches, <code>peer.gateway.enabled</code> and
+            <code>peer.discovery.enabled</code>. Both are on in the sample file. With discovery off, the peer starts with a
+            warning, "Discovery service must be enabled for embedded gateway", and no Gateway. The sample file <span class="src">from the docs</span> (<code>sampleconfig/core.yaml:48-60, :474-479, :490-502</code>) gives the
+            Gateway 30 s for endorsements, 30 s for the orderer and 2 minutes for a dial, and caps concurrent requests at
+            500 for the Gateway and 2,500 each for endorser and deliver; whether the code defaults match was not checked.
+          </p>
+
+          <figure class="figure wide" id="fig-peer-roles">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">Peer roles and what turns each on</p>
+            </div>
+            <div class="figure-body" data-f="node-anatomy:F15 node-anatomy:F19 node-anatomy:F102 node-anatomy:F103 node-anatomy:F104 node-anatomy:F105 node-anatomy:F106 node-anatomy:F107 node-anatomy:F108">
+              <table>
+                <thead><tr><th>Role</th><th>What gives it</th><th>Sample value</th><th>Measured when changed</th></tr></thead>
+                <tbody>
+                  <tr data-f="node-anatomy:F102"><td><strong>Committer</strong></td><td>joining a channel</td><td>always</td><td>not a switch</td></tr>
+                  <tr data-f="node-anatomy:F102"><td><strong>Endorser</strong></td><td>chaincode installed</td><td>service always registered</td><td>not a switch</td></tr>
+                  <tr data-f="node-anatomy:F19 node-anatomy:F104 node-anatomy:F106 node-anatomy:F107 node-anatomy:F108"><td><strong>Leader</strong></td><td><code>orgLeader</code>, <code>useLeaderElection</code></td><td>true, false</td><td>election alone: follower starved; leader killed: replaced in 16.1 s; static: no stand-in</td></tr>
+                  <tr data-f="node-anatomy:F103"><td><strong>Anchor</strong></td><td>channel config list + external endpoint</td><td>set per channel</td><td>see <a href="#b-membership">§04</a></td></tr>
+                  <tr data-f="node-anatomy:F15 node-anatomy:F105"><td><strong>Gateway</strong></td><td><code>gateway.enabled</code> + <code>discovery.enabled</code></td><td>both on</td><td>discovery off: no Gateway</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Of the four roles the docs name, only "leader" is a peer switch, and changing it alone leaves a peer with no blocks;
+              the Gateway, a client-facing service, has two switches of its own. Measured column from
+              <code>e4-election.txt</code> on the lab network, two organisations with two peers each
+              <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <h3 data-f="-">What the switch did in the lab</h3>
+          <p data-f="node-anatomy:F106 node-anatomy:F23 node-anatomy:F58">
+            Switching one organisation to election, with nothing else changed, starved one peer <span class="recon">measured here</span> (<code>e4-election.sh</code>). One peer was elected 6.2 s after both restarted and alone connected
+            to the orderer. After two transactions the other was still at height 4 while the rest were at 6. Under the
+            sample settings nothing forwards blocks inside an organisation (<a href="#b-blocks">§05</a>); the sample file's
+            own comment on <code>state.enabled</code> warns that such a peer "will never catch up".
+          </p>
+          <p data-f="node-anatomy:F107">
+            With election plus block gossip and state transfer on, the follower had every block. When the elected leader
+            was killed, the follower declared itself leader and opened its own orderer connection 16.1 s later <span class="recon">measured here</span>. That fits the 10 s alive threshold plus the 5 s election <span class="recon">reconstruction</span>. The old leader, restarted, found a leader present after 5.1 s
+            and stayed a follower.
+          </p>
+          <p data-f="node-anatomy:F108">
+            A static leader has no stand-in. With one peer as its organisation's only puller, killing it left the other peer
+            at height 11 while the channel moved to 13. It caught up 12.9 s after the puller restarted <span class="recon">measured here</span> (<code>e4-election.txt</code>).
+          </p>
+          <p data-f="node-anatomy:F19 node-anatomy:F104 node-anatomy:F106">
+            Confidence: high. Read in the code and the sample file, and measured on the lab network.
+          </p>
+
+          <h2 id="b-membership"><span class="secnum">04</span>How peers find each other</h2>
+          <p class="lede" data-f="node-anatomy:F113 r1:lab-net:F41">
+            Peers find each other through gossip. Inside one organisation, membership formed within about 5 s of start.
+            Across organisations it took 30 to 35 s after a channel join in most lab joins (five of six fresh channels in
+            run 1), and without anchor peers it had not formed by the end of the run <span class="recon">measured here</span> (<code>e2-membership.sh</code>; run 1).
+            The 30 s is a race, not a fixed delay; this section explains it.
+          </p>
+
+          <h3 data-f="-">One service, many kinds of message</h3>
+          <p data-f="node-anatomy:F33 node-anatomy:F34 node-anatomy:F35">
+            Gossip is one gRPC service on the peer's main listener, with two RPCs: a two-way stream of signed envelopes and
+            a <code>Ping</code> <span class="src">from the code</span> (<code>fabric-protos gossip/message.proto:15-33</code>).
+            Each message carries one of 21 kinds of content, such as membership, a block, channel state, leadership or
+            private data. Each also carries one of six routing tags, and each kind has exactly one legal tag. Blocks and
+            leadership must stay inside one channel and one organisation (<code>CHAN_AND_ORG</code>). The tag is checked on every message received, and a peer that tries to send a wrong
+            one panics (<code>fabric@86c1172b gossip/protoext/message.go:129-186</code>).
+          </p>
+          <p data-f="node-anatomy:F38 node-anatomy:F39">
+            A peer's gossip name, its PKI-ID, is the SHA-256 of its MSP ID followed by its identity
+            (<code>internal/peer/gossip/mcs.go:87-123</code>). So the name follows the certificate, not the address. A peer
+            that comes back at a known address with a new certificate is logged as having "changed its PKI-ID", and its old
+            entry is purged. Expired certificates are refused, and an identity unused for an hour is dropped along with its
+            connection.
+          </p>
+
+          <h3 data-f="-">How membership starts and stays alive</h3>
+          <p data-f="node-anatomy:F47">
+            Membership in a peer's own organisation starts from <code>peer.gossip.bootstrap</code>. The peer tries each
+            address up to 120 times, 25 s apart <span class="src">from the code</span> (<code>gossip/discovery/discovery_impl.go:144-188, :27-34</code>). Each try is a full handshake, and it fails unless the remote peer is in the
+            same organisation: "isn't in our organization, cannot be a bootstrap peer".
+          </p>
+          <p data-f="node-anatomy:F48 node-anatomy:F103">
+            Other organisations are found only through anchor peers. The peer reads them from the channel config when the
+            channel is set up, and again when a config update changes an organisation's anchor list
+            (<code>gossip/service/eventer.go:55-76</code>). For each anchor it handshakes and sends a membership request. It
+            skips foreign anchors if it has no external endpoint of its own.
+          </p>
+          <p data-f="node-anatomy:F41 node-anatomy:F46">
+            Two loops keep the view fresh. Every 5 s a peer sends a signed alive message naming itself, stamped with its
+            start time and a counter so newer messages win. Every 4 s it pulls membership from up to three random members <span class="src">from the code</span> (<code>gossip/discovery/discovery_impl.go:27-34, :754-802</code>, <code>gossip/gossip/config.go:127-131</code>).
+          </p>
+          <p data-f="node-anatomy:F49 node-anatomy:F51 node-anatomy:F62">
+            The external endpoint decides what crosses an organisation's border. An alive message about a peer reaches
+            another organisation only when the peers involved advertise an external endpoint. The internal address travels
+            in a sealed part, the "secret envelope", that is stripped for outsiders
+            (<code>gossip/gossip/gossip_impl.go:1254-1296</code>). Channel state and certificates follow the same rule. A peer
+            started without an external endpoint logs "External endpoint is empty, peer will not be accessible outside of
+            its organization".
+          </p>
+          <p data-f="node-anatomy:F50 node-anatomy:F52">
+            "The peers of a channel" is a derived list. Per channel, each peer publishes a StateInfo message (its state in that channel) with its ledger height and
+            installed chaincodes. Instead of the channel name it carries what the code calls a MAC: a plain SHA-256 over its PKI-ID and the channel ID.
+            Every consumer above gossip, including election, state transfer, discovery and the Gateway, sees the alive
+            members that have an accepted StateInfo for the channel.
+          </p>
+
+          <h3 data-f="-">The join, measured</h3>
+
+          <figure class="figure wide" id="fig-membership-join">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">Peers known by each peer after a channel join, with and without anchors</p>
+            </div>
+            <div class="figure-body plain" data-f="node-anatomy:F47 node-anatomy:F113 r1:lab-net:F39 r1:lab-net:F40 r1:lab-net:F41">
+              <svg viewBox="0 0 900 300" style="min-width: 700px" role="img" aria-label="Timeline from 0 to 60 seconds after four peers joined a channel. With anchors for both organisations, each peer knows only its own organisation's other peer from about 5 seconds; the first anchor probe fails locally 10 to 90 milliseconds after the join, the peer sleeps the 25 second reconnect interval and retries at about 25 seconds, and from 29.9 seconds peers know all three others, every peer by 35 seconds. With no anchors, each peer knows only its own organisation's peer, still at 50 seconds and at the end of the run.">
+                <defs>
+                  <marker id="fig-membership-join-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <path d="M160,250 L880,250" stroke="#b8b8b1" stroke-width="1.5"/>
+                <g stroke="#b8b8b1" stroke-width="1">
+                  <path d="M160,246 L160,254"/><path d="M280,246 L280,254"/><path d="M400,246 L400,254"/>
+                  <path d="M520,246 L520,254"/><path d="M640,246 L640,254"/><path d="M760,246 L760,254"/><path d="M880,246 L880,254"/>
+                </g>
+                <text class="svg-sub" x="154" y="270">0 s</text>
+                <text class="svg-sub" x="274" y="270">10</text>
+                <text class="svg-sub" x="394" y="270">20</text>
+                <text class="svg-sub" x="514" y="270">30</text>
+                <text class="svg-sub" x="634" y="270">40</text>
+                <text class="svg-sub" x="754" y="270">50</text>
+                <text class="svg-sub" x="866" y="270">60</text>
+                <text class="svg-note" x="160" y="292">seconds after the four peers joined the channel</text>
+
+                <text class="svg-lane" x="20" y="30">ANCHORS FOR BOTH ORGANISATIONS</text>
+                <text class="svg-step" x="20" y="73">each peer</text>
+                <rect x="160" y="56" width="58" height="24" rx="3" fill="#f7f7f5" stroke="#deded9"/>
+                <rect x="218" y="56" width="301" height="24" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="230" y="73">own organisation only: 1 other</text>
+                <rect x="519" y="56" width="61" height="24" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="590" y="73">all 3 others: from 29.9 s, every peer by 35.0 s</text>
+                <text class="svg-num" x="204" y="100">4.7–5.1</text>
+                <text class="svg-num" x="500" y="100">29.9</text>
+                <path d="M160,112 L160,132" stroke="#ad4b43" stroke-width="2"/>
+                <text class="svg-sub" x="168" y="126" fill="#ad4b43">first anchor probe fails locally, 10–90 ms after the join (run 1)</text>
+                <path d="M162,146 L456,146" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-membership-join-ctl)"/>
+                <path d="M460,138 L460,154" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-sub" x="186" y="166">sleeps reconnectInterval, 25 s</text>
+                <text class="svg-sub" x="470" y="166">retry; view forms 30–35 s</text>
+
+                <text class="svg-lane" x="20" y="196">NO ANCHORS</text>
+                <text class="svg-step" x="20" y="227">each peer</text>
+                <rect x="160" y="210" width="58" height="24" rx="3" fill="#f7f7f5" stroke="#deded9"/>
+                <rect x="218" y="210" width="542" height="24" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="230" y="227">own organisation only, still at +50 s and at the end of the run</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Cross-organisation membership waits on one failed probe and one 25 s sleep, not on the network. From
+              <code>e2-membership-*.txt</code>, watched to +50 s <span class="recon">measured here</span>; the probe failure
+              and the wait from run 1 and the code <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <p data-f="node-anatomy:F113 r1:lab-net:F38 r1:lab-net:F39 r1:lab-net:F40 r1:lab-net:F41">
+            Figure 4 shows the two runs; with anchors for only one organisation the view also formed
+            by +35 s. Why 30 s? Anchors are read while the channel is still being built, before the peer has registered it.
+            A first probe that lands in that window fails on the peer's own side: it asks for the channel's policy manager
+            and gets nothing ("Could not acquire policy manager for channel"). The failed connect then sleeps 25 s before
+            the next try. Over six fresh channels in run 1, four first probes failed this way and one on a handshake
+            timeout; in the sixth no probe failed and the view formed in 5 s <span class="recon">measured here</span> (run 1, <code>first-probe.sh</code>).
+          </p>
+          <div class="callout" data-f="node-anatomy:F12 node-anatomy:F113 r1:lab-net:F41">
+            <span class="k">Easy to get wrong</span>
+            <p>
+              Until the cross-organisation view forms, the Gateway rejects endorsements with <code>FailedPrecondition</code>.
+              A script that endorses right after a channel join can fail for about 30 s with nothing wrong
+              (<a href="../in-production/#D32">D32</a>, gotcha). Rather than sleeping 30 s, poll each peer's membership or
+              a discovery query until every expected peer is listed.
+            </p>
+          </div>
+          <p data-f="node-anatomy:F63 node-anatomy:F112">
+            Two peers keep one two-way stream; the lab's four peers held six gossip connections
+            <span class="recon">measured here</span>. Each connection has a send queue. When
+            <code>peer.gossip.sendBuffSize</code> is absent the queue holds 20 messages, but the sample file sets 200
+            (<code>gossip/comm/comm_impl.go:32-38</code>, <code>sampleconfig/core.yaml:160-163</code>;
+            <a href="../in-production/#D35">D35</a>, gotcha). A send to a full queue is counted in a buffer-overflow
+            metric and dropped, so a hand-written <code>core.yaml</code> without the key has a queue ten times smaller:
+            set it explicitly. Messages to forward are batched for at most 10 ms or 10 messages.
+          </p>
+          <p data-f="node-anatomy:F47 node-anatomy:F48 node-anatomy:F113">
+            Confidence: high. Read in the code and measured on four peers on loopback; how these timings scale with more
+            peers or real latency is not known.
+          </p>
+
+          <h2 id="b-blocks"><span class="secnum">05</span>Three ways a block reaches a peer</h2>
+          <p class="lede" data-f="node-anatomy:F18 node-anatomy:F22 node-anatomy:F23 node-anatomy:F58">
+            A block can reach a peer by three routes: its own pull from an orderer, gossip from another peer of its
+            organisation, or state transfer, asking any channel peer for missing blocks. Under the shipped settings only the first route is on (Figure 5).
+          </p>
+
+          <figure class="figure wide" id="fig-block-routes">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">Three routes to a committed block, and the stand-by peer with none</p>
+            </div>
+            <div class="figure-body plain" data-f="node-anatomy:F19 node-anatomy:F24 node-anatomy:F25 node-anatomy:F23 node-anatomy:F53 node-anatomy:F58 node-anatomy:F59 node-anatomy:F116 node-anatomy:F117 node-anatomy:F118 node-anatomy:F119 node-anatomy:F120">
+              <svg viewBox="0 0 900 340" style="min-width: 700px" role="img" aria-label="Left, a block cut by an orderer, and below it another peer that already has the block by route 1; right, committed, verified first. Routes 2 and 3 start from that other peer. Route 1, the peer's own puller, switch orgLeader, sample value true: a signed seek to a random orderer; measured, three missed blocks in 0.2 seconds; a static leader retries for ever. Route 2, block gossip, blockGossipEnabled, false in the sample and true in code, own organisation only: measured 9 to 13 milliseconds behind the puller, but a peer 12 or more blocks behind is stuck because only 11 blocks are kept. Route 3, state transfer, state.enabled, false in code and sample, from any channel peer: caught up 10.2 seconds after start, then one check every 10 seconds. A stand-by peer with orgLeader false and election off has no route under the shipped settings and received nothing in the 40 seconds watched. Routes 2 and 3 are drawn pale because the sample core.yaml turns them off.">
+                <defs>
+                  <marker id="fig-block-routes-feed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-block-routes-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <rect x="20" y="44" width="120" height="56" rx="8" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+                <text class="svg-step" x="32" y="68">block cut</text>
+                <text class="svg-sub" x="32" y="86">by an orderer</text>
+                <path d="M80,100 L80,116" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-block-routes-feed)"/>
+                <rect x="20" y="120" width="120" height="96" rx="8" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text class="svg-step" x="32" y="150">another peer</text>
+                <text class="svg-sub" x="32" y="168">that already has</text>
+                <text class="svg-sub" x="32" y="186">it by route 1</text>
+                <rect x="775" y="40" width="110" height="250" rx="8" fill="#ece6f3" stroke="#765b98" stroke-width="1.5"/>
+                <text class="svg-step" x="787" y="160">committed</text>
+                <text class="svg-sub" x="787" y="178">verified first</text>
+
+                <text class="svg-lane" x="170" y="30">ROUTE · SWITCH · SAMPLE VALUE</text>
+                <text class="svg-lane" x="530" y="30">MEASURED · LIMIT</text>
+
+                <path d="M140,72 L771,72" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-block-routes-data)"/>
+                <rect x="160" y="50" width="600" height="44" rx="6" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text class="svg-step" x="170" y="68">1 own puller · orgLeader · true</text>
+                <text class="svg-sub" x="530" y="68">3 missed blocks: 0.2 s</text>
+                <text class="svg-sub" x="170" y="86">signed seek to a random orderer</text>
+                <text class="svg-sub" x="530" y="86">static leader retries for ever</text>
+
+                <path d="M140,132 L771,132" stroke="#3c6f97" stroke-width="1.3" stroke-opacity="0.45" marker-end="url(#fig-block-routes-data)"/>
+                <rect x="160" y="110" width="600" height="44" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="170" y="128">2 block gossip · false in sample</text>
+                <text class="svg-sub" x="530" y="128">9–13 ms behind the puller</text>
+                <text class="svg-sub" x="170" y="146">blockGossipEnabled · own org · code: true</text>
+                <text class="svg-sub" x="530" y="146" fill="#ad4b43">12 or more behind: stuck</text>
+
+                <path d="M140,192 L771,192" stroke="#3c6f97" stroke-width="1.3" stroke-opacity="0.45" marker-end="url(#fig-block-routes-data)"/>
+                <rect x="160" y="170" width="600" height="44" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="170" y="188">3 state transfer · state.enabled · false</text>
+                <text class="svg-sub" x="530" y="188">caught up 10.2 s after start</text>
+                <text class="svg-sub" x="170" y="206">any channel peer; off in code, sample</text>
+                <text class="svg-sub" x="530" y="206">then one check every 10 s</text>
+
+                <rect x="160" y="236" width="600" height="44" rx="6" fill="#ffffff" stroke="#deded9" stroke-dasharray="4 3"/>
+                <text class="svg-step" x="170" y="254" fill="#6b6b66">stand-by · orgLeader false, no election</text>
+                <text class="svg-sub" x="530" y="254" fill="#ad4b43">nothing in the 40 s watched</text>
+                <text class="svg-sub" x="170" y="272" fill="#6b6b66">no route on under shipped settings</text>
+                <text class="svg-note" x="160" y="320">Routes 2 and 3 are drawn pale because the sample core.yaml turns them off.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Under the shipped settings a peer either pulls its own blocks or gets none. Delays measured with one route on
+              at a time <span class="recon">measured here</span>; switches from the code and sample
+              <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <h3 data-f="-">Route 1: the peer's own puller</h3>
+          <p data-f="node-anatomy:F24">
+            The crash-fault-tolerant (CFT) puller picks a random orderer for every connection attempt
+            <span class="src">from the code</span> (<code>fabric@86c1172b common/deliverclient/blocksprovider/deliverer.go:166-190</code>).
+            It sends a signed seek request from the ledger's current height onwards and waits for new blocks.
+          </p>
+          <p data-f="node-anatomy:F24 node-anatomy:F26 uc-ecosystem:F100">
+            At the pin that puller ignored <code>peer.maxRecvMsgSize</code> and <code>maxSendMsgSize</code> and used the
+            100 MiB defaults, the sample's values too (<a href="../in-production/#D26">D26</a>, fixed after the pin by
+            <code>d9c5f76b9</code>, in no release as of 2026-12-09 <span class="src">from the web</span>).
+          </p>
+          <p data-f="node-anatomy:F25 node-anatomy:F26 node-anatomy:F28">
+            After a failure the puller backs off, with a cap and a total budget of one hour each; then an elected leader
+            yields, while a static leader retries for ever. When a config block changes the
+            orderer addresses or their TLS roots, the puller drops its stream and reconnects to a random orderer, even if
+            its own orderer did not change.
+          </p>
+          <p data-f="node-anatomy:F27 node-anatomy:F54 node-anatomy:F60">
+            Every block is verified, whichever route it came by. Its number must follow the last one, its previous-hash and
+            data hash must match, and its signatures must satisfy the channel's block validation policy
+            (<code>common/deliverclient/block_verification.go:243-273</code>). A bad block ends an orderer stream. A gossip block
+            has its sequence number, data hash and signatures checked, and a state-transfer block its signatures, before use.
+          </p>
+
+          <h3 data-f="-">Routes 2 and 3, and what they cost</h3>
+          <p data-f="node-anatomy:F22 node-anatomy:F23 node-anatomy:F53 r1:events-sdk:F54">
+            A pulled block goes first into the peer's commit queue. Only if
+            <code>peer.deliveryclient.blockGossipEnabled</code> is true is it then pushed to at most three peers of the same
+            organisation. An absent key means true in the code, but the shipped <code>core.yaml</code> sets false
+            (<code>core/deliverservice/config.go:133-138</code>, <code>sampleconfig/core.yaml:373-377</code>). v2.5.16 shipped
+            it on (<a href="../in-production/#D47">D47</a>, behaviour change).
+          </p>
+          <p data-f="node-anatomy:F53 node-anatomy:F119">
+            Gossip never carries a block across an organisation's border, in push or in pull. The gossip doc says blocks are disseminated
+            "across all peers on a channel" (<a href="../in-production/#D30">D30</a>, doc drift).
+          </p>
+          <p data-f="node-anatomy:F58 node-anatomy:F59 node-anatomy:F61 node-anatomy:F116">
+            State transfer, gossip's anti-entropy (catching up by asking), is off in the code default and in the sample. A default peer answers other peers' state requests
+            but never asks (<code>gossip/state/state.go:258-273</code>). When on, it wakes every 10 s, finds the highest
+            height in the channel view, and asks one random peer that covers the gap, from any organisation, in batches of
+            ten.
+          </p>
+          <p data-f="node-anatomy:F116 node-anatomy:F117 node-anatomy:F118 node-anatomy:F119 node-anatomy:F120">
+            The lab tried each route alone <span class="recon">measured here</span> (<code>e3-catchup.sh</code>). With the shipped settings, a restarted
+            peer had its three missed blocks 0.2 s later, from its own puller. A stand-by peer received nothing in 40 s,
+            though gossip had told it the others' heights. With state transfer on, it caught up at its first check, 10.2 s
+            after start, and then each new block waited for the next check. With block gossip on, a non-puller committed
+            each block 9 to 13 ms after the puller, but a peer twelve blocks behind committed nothing for 45 s (below).
+          </p>
+          <p data-f="node-anatomy:F118">
+            The state-transfer debug line prints an inclusive range half-open, <code>[7...9)</code>
+            (<a href="../in-production/#D41">D41</a>, gotcha).
+          </p>
+          <div class="callout" data-f="node-anatomy:F19 node-anatomy:F23 node-anatomy:F58 node-anatomy:F117 node-anatomy:F120">
+            <span class="k">Easy to get wrong</span>
+            <p>
+              Under the shipped settings, a peer that does not pull from the orderer gets no blocks, and the docs' note on
+              stand-by mode does not say so (<a href="../in-production/#D33">D33</a>, gotcha). If you turn on election or
+              stand-by, turn on state transfer too: block gossip alone leaves a peer twelve or more blocks behind stuck
+              (<a href="../in-production/#D34">D34</a>, gotcha). The sender keeps a block while it is within
+              <code>maxBlockCountToStore</code> (10) of the newest, a distance of exactly 10 included, so 11 blocks.
+              In the lab <span class="recon">measured here</span> (<code>e3-catchup-b.txt</code>) the channel was at 22 and the peer at 10, needing block 10 next; the newest was 21, so the store
+              held 11 to 21 and block 10 never came.
+            </p>
+          </div>
+
+          <h3 data-f="-">Under SmartBFT</h3>
+          <p data-f="node-anatomy:F21 node-anatomy:F30 gap-bft-network-lab:F5 node-anatomy:F23 gap-bft-network-lab:F3 gap-bft-network-lab:F28">
+            On a BFT channel, under the default <code>peer.deliveryclient.policy</code> of <code>cluster</code>, the peer
+            builds a different puller. It fetches full blocks from one orderer in a shuffled list, and asks every other
+            orderer for a stream of signed block headers without the data (<code>HEADER_WITH_SIG</code>). Block gossip is hard-wired off. In the BFT
+            lab, whose four orderers belonged to one organisation, the peer said it would not pass blocks on
+            <span class="recon">measured here</span>.
+          </p>
+          <p data-f="node-anatomy:F30 node-anatomy:F31 gap-bft-network-lab:F7 gap-bft-network-lab:F8 gap-bft-network-lab:F9">
+            The headers feed a censorship monitor. A header ahead of the last block opens a suspicion. If no block arrives
+            within <code>blockCensorshipTimeoutKey</code>, 30 s by default, the puller moves on
+            (<code>common/deliverclient/blocksprovider/bft_censorship_monitor.go:218-230</code>). The lab froze the block
+            source with <code>SIGSTOP</code>, keeping its connections open. The transaction sent next was ordered at once
+            into block 4, but the client's submit, which waits for the peer to commit, returned only 30.5 s later, when the
+            peer finally received the block from its new source (Figure 6); the next two took 0.15 s
+            and 0.12 s. Raft peers have no such monitor (<a href="../in-production/#D14">D14</a>, behaviour change).
+          </p>
+
+          <figure class="figure wide" id="fig-bft-censorship">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">A frozen block source against a stopped one, as the peer saw them</p>
+            </div>
+            <div class="figure-body plain" data-f="gap-bft-network-lab:F7 gap-bft-network-lab:F8 gap-bft-network-lab:F10">
+              <svg viewBox="0 0 900 246" style="min-width: 700px" role="img" aria-label="Both rows share one axis from 0 to 31 seconds. Top row, frozen source: at 0 seconds the block source is frozen with SIGSTOP and its connections stay open; at plus 0.15 seconds the peer sees the next header from the other orderers and opens a suspicion; the 30 second censorship timeout runs; at plus 30.4 seconds censorship is declared; at 30.5 seconds the puller has switched to another orderer and the submit returns, once the peer has the block. Bottom row, clean stop: a sliver at the start of the axis; the orderer hangs up, the peer sees the close 44 milliseconds after the stop, the puller retries after 100 milliseconds and has switched 107 milliseconds after the close.">
+                <text class="svg-lane" x="20" y="24">FROZEN SOURCE (SIGSTOP, CONNECTIONS OPEN)</text>
+                <path d="M60,62 L680,62" stroke="#deded9" stroke-width="1"/>
+                <path d="M60,50 L60,74" stroke="#252525" stroke-width="2.5"/>
+                <rect x="63" y="56" width="605" height="12" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="64" y="46">+0.15 s: header seen, suspicion opened</text>
+                <text class="svg-sub" x="290" y="88">censorship timeout, 30 s</text>
+                <path d="M668,50 L668,74" stroke="#252525" stroke-width="2.5"/>
+                <text class="svg-sub" x="684" y="58">+30.4 s: censorship declared</text>
+                <text class="svg-sub" x="684" y="76">+30.5 s: switched; submit returns</text>
+
+                <text class="svg-lane" x="20" y="124">CLEAN STOP (SIGTERM, SOCKET CLOSED)</text>
+                <path d="M60,138 L60,162" stroke="#252525" stroke-width="2.5"/>
+                <rect x="60" y="144" width="3" height="12" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="72" y="154">+0.15 s: hung up, retried after 100 ms, switched (107 ms after the close)</text>
+
+                <path d="M60,190 L680,190" stroke="#b8b8b1" stroke-width="1.5"/>
+                <g stroke="#b8b8b1" stroke-width="1">
+                  <path d="M60,186 L60,194"/><path d="M160,186 L160,194"/><path d="M260,186 L260,194"/><path d="M360,186 L360,194"/>
+                  <path d="M460,186 L460,194"/><path d="M560,186 L560,194"/><path d="M660,186 L660,194"/>
+                </g>
+                <text class="svg-sub" x="54" y="208">0 s</text>
+                <text class="svg-sub" x="156" y="208">5</text>
+                <text class="svg-sub" x="252" y="208">10</text>
+                <text class="svg-sub" x="352" y="208">15</text>
+                <text class="svg-sub" x="452" y="208">20</text>
+                <text class="svg-sub" x="552" y="208">25</text>
+                <text class="svg-sub" x="652" y="208">30</text>
+                <text class="svg-note" x="60" y="232">seconds after the block source stopped; both rows on this axis</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Silence costs a client the whole censorship timeout; a closed socket, a tenth of a second
+              <span class="recon">measured here</span>, in the BFT lab (<code>e3-puller.txt</code>).
+            </p>
+          </figure>
+
+          <p data-f="gap-bft-network-lab:F10 node-anatomy:F26 gap-bft-network-lab:F6">
+            A cleanly stopped source costs almost nothing <span class="recon">measured here</span> (<code>e3-puller.sh</code>): the puller retried after 100 ms, the minimal reconnect interval,
+            and switched 107 ms after the connection closed. Ordering is not blocked either way: under BFT the Gateway sends
+            each transaction to all orderers and returns once a quorum accepted it; the 30.5 s was the wait for commit
+            status from the stalled peer (<code>internal/pkg/gateway/submit.go:64-69</code>).
+          </p>
+          <p data-f="gap-bft-network-lab:F42 node-anatomy:F21">
+            The puller type is chosen once, when delivery for the channel starts. A running peer whose channel migrated from
+            Raft to BFT kept its CFT puller until restarted <span class="recon">measured here</span> (<code>e7c-peer.sh</code>)
+            (<a href="../in-production/#D45">D45</a>, gotcha).
+          </p>
+          <p data-f="node-anatomy:F116 node-anatomy:F117 node-anatomy:F118 node-anatomy:F119 gap-bft-network-lab:F7 gap-bft-network-lab:F9">
+            Confidence: high. Routes read in the code and each measured alone; BFT measured in a one-organisation lab, with
+            the censorship timeout only at its 30 s default.
+          </p>
+
+          <h2 id="b-identity"><span class="secnum">06</span>Who proves what, per connection</h2>
+          <p class="lede" data-f="node-anatomy:F4 node-anatomy:F109">
+            A common picture is that Fabric nodes simply use mutual TLS. They do not. With TLS on, a peer's main listener
+            asks for a client certificate but does not require one, and the handshake completes without it
+            <span class="recon">measured here</span>; only <code>RequireClientCert</code> turns it into verified mutual TLS
+            (<code>fabric@86c1172b internal/pkg/comm/server.go:89-117</code>). Each kind of connection proves identity its
+            own way, mostly with signatures on top of TLS (Figure 7).
+          </p>
+
+          <figure class="figure wide" id="fig-who-dials-whom">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">Who dials whom on the lab network, and what proves identity on each kind of link</p>
+            </div>
+            <div class="figure-body plain" data-f="node-anatomy:F36 node-anatomy:F82 node-anatomy:F84 node-anatomy:F90 node-anatomy:F92 node-anatomy:F101 node-anatomy:F112">
+              <svg viewBox="0 0 900 520" style="min-width: 700px" role="img" aria-label="Three orderers, osn1, osn2 and osn3, joined by a full mesh: six connections, each orderer dialling each other once. Below, two organisations with two peers each: peer0.org1 and peer1.org1, peer0.org2 and peer1.org2. Each peer has one block-puller connection to a randomly picked orderer. The four peers hold six gossip pairs, a full mesh, drawn as one bracket. The legend, each line with its line style: orderer to orderer under Raft is proved by the TLS client certificate, matched by public key to a consenter, and outbound connections are pinned the same way; peer to orderer is one seek request signed by the peer's identity and checked against /Channel/Readers; peer to peer gossip is a signed ConnEstablish binding the MSP identity to the hash of the peer's own TLS certificate; not drawn, a used Gateway dials every peer and orderer with its peer's own server TLS pair.">
+                <defs>
+                  <marker id="fig-who-dials-whom-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-who-dials-whom-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="24">ORDERING SERVICE (RAFT)</text>
+                <text class="svg-sub" x="330" y="34">6 connections: each orderer dials each other once</text>
+                <path d="M250,78 C300,40 680,40 730,78" stroke="#252525" stroke-width="2.5" fill="none" marker-start="url(#fig-who-dials-whom-ctl)" marker-end="url(#fig-who-dials-whom-ctl)"/>
+                <rect x="180" y="80" width="140" height="44" rx="8" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+                <text class="svg-step" x="230" y="107">osn1</text>
+                <rect x="420" y="80" width="140" height="44" rx="8" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+                <text class="svg-step" x="470" y="107">osn2</text>
+                <rect x="660" y="80" width="140" height="44" rx="8" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.5"/>
+                <text class="svg-step" x="710" y="107">osn3</text>
+                <path d="M324,102 L416,102" stroke="#252525" stroke-width="2.5" marker-start="url(#fig-who-dials-whom-ctl)" marker-end="url(#fig-who-dials-whom-ctl)"/>
+                <path d="M564,102 L656,102" stroke="#252525" stroke-width="2.5" marker-start="url(#fig-who-dials-whom-ctl)" marker-end="url(#fig-who-dials-whom-ctl)"/>
+
+                <g stroke="#3c6f97" stroke-width="1.3" fill="none">
+                  <path d="M150,252 L700,128" marker-end="url(#fig-who-dials-whom-data)"/>
+                  <path d="M325,252 L262,128" marker-end="url(#fig-who-dials-whom-data)"/>
+                  <path d="M590,252 L722,128" marker-end="url(#fig-who-dials-whom-data)"/>
+                  <path d="M765,252 L522,128" marker-end="url(#fig-who-dials-whom-data)"/>
+                </g>
+                <text class="svg-sub" x="40" y="190" fill="#3c6f97">one block puller per peer</text>
+
+                <rect x="40" y="246" width="380" height="80" rx="10" fill="#f7f7f5" stroke="#deded9"/>
+                <text class="svg-lane" x="52" y="240">ORG1</text>
+                <rect x="480" y="246" width="380" height="80" rx="10" fill="#f7f7f5" stroke="#deded9"/>
+                <text class="svg-lane" x="492" y="240">ORG2</text>
+                <rect x="60" y="262" width="150" height="44" rx="8" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text class="svg-step" x="80" y="289">peer0.org1</text>
+                <rect x="250" y="262" width="150" height="44" rx="8" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text class="svg-step" x="270" y="289">peer1.org1</text>
+                <rect x="500" y="262" width="150" height="44" rx="8" fill="#f7e3c8" stroke="#d98226" stroke-width="1.5"/>
+                <text class="svg-step" x="520" y="289">peer0.org2</text>
+                <rect x="690" y="262" width="150" height="44" rx="8" fill="#f7e3c8" stroke="#d98226" stroke-width="1.5"/>
+                <text class="svg-step" x="710" y="289">peer1.org2</text>
+
+                <g stroke="#3c6f97" stroke-width="1.3" fill="none">
+                  <path d="M135,306 L135,350 M325,306 L325,350 M575,306 L575,350 M765,306 L765,350"/>
+                  <path d="M135,350 L765,350"/>
+                </g>
+                <text class="svg-sub" x="290" y="372" fill="#3c6f97">gossip: 6 pairs, a full mesh among the four peers</text>
+
+                <rect x="20" y="398" width="860" height="114" rx="8" fill="#ffffff" stroke="#b8b8b1"/>
+                <path d="M34,416 L64,416" stroke="#252525" stroke-width="2.5"/>
+                <text class="svg-sub" x="74" y="420">orderer ↔ orderer (Raft): TLS client cert matched by public key to a consenter; outbound pinned</text>
+                <path d="M34,442 L64,442" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-who-dials-whom-data)"/>
+                <text class="svg-sub" x="74" y="446">peer → orderer: one seek request signed by the peer's identity, checked against /Channel/Readers</text>
+                <path d="M34,462 L34,470 L64,470 L64,462" stroke="#3c6f97" stroke-width="1.3" fill="none"/>
+                <text class="svg-sub" x="74" y="472">peer ↔ peer (gossip): signed ConnEstablish binding MSP identity to the hash of its own TLS cert</text>
+                <text class="svg-sub" x="74" y="498">not drawn: a used Gateway dials every peer and orderer with its peer's own server TLS pair</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Three kinds of link, three kinds of proof. Connections measured in <code>e1-connections.txt</code>
+              <span class="recon">measured here</span>; pullers' orderers picked at random; green is Org1, orange Org2.
+            </p>
+          </figure>
+
+          <h3 data-f="-">Peer to peer: gossip</h3>
+          <p data-f="node-anatomy:F36 node-anatomy:F37">
+            Gossip adds its own handshake on top of TLS <span class="src">from the code</span>
+            (<code>gossip/comm/comm_impl.go:409-502</code>). Each side sends a signed <code>ConnEstablish</code> holding its
+            PKI-ID (its gossip identifier), its MSP identity and the SHA-256 of its own TLS certificate. The other side drops the connection
+            unless it accepts the identity, the hash matches the certificate actually seen in the TLS handshake, and the
+            signature verifies. So gossip needs a certificate from both ends even though the listener only asks for one.
+          </p>
+          <p data-f="node-anatomy:F40 node-anatomy:F60">
+            An identity is checked against the peer's local MSP first, then against the MSPs of each channel it has joined.
+            A signature from another organisation must also satisfy that channel's application <code>Readers</code> policy
+            (<code>internal/peer/gossip/mcs.go:223-273</code>). State requests pass the same check at the moment they arrive.
+          </p>
+
+          <h3 data-f="-">Peer to orderer, and orderer to orderer</h3>
+          <p data-f="node-anatomy:F92">
+            A peer pulling blocks proves itself with a signature, not its TLS certificate. It sends one seek request signed
+            by its own identity, and the orderer admits the stream when the signature satisfies <code>/Channel/Readers</code>
+            (<code>orderer/common/server/server.go:195-203</code>).
+          </p>
+          <p data-f="node-anatomy:F81 node-anatomy:F82 node-anatomy:F83 node-anatomy:F84 node-anatomy:F90">
+            Raft orderers do the opposite: the TLS client certificate is the whole proof. A message on the
+            <code>Step</code> stream is accepted only if the certificate's public key matches a consenter of that message's
+            channel (<code>orderer/common/cluster/comm.go:87-114</code>); the sender's node ID comes from that match, not
+            from the message. Outbound, each connection is pinned to the public key in the channel config. Three orderers
+            held a full mesh of six connections <span class="recon">measured here</span> (<code>e1-connections.txt</code>). Because each new pinned connection
+            starts empty, every orderer logs "TLS certificate change" for every consenter at channel start
+            (<a href="../in-production/#D38">D38</a>, gotcha).
+          </p>
+          <p data-f="node-anatomy:F87">
+            Which client certificates an orderer accepts is recomputed on every channel config change, from the TLS roots of
+            every organisation of every channel it serves.
+          </p>
+          <p data-f="node-anatomy:F85 r1:ordering:F51 gap-bft-network-lab:F19 gap-bft-network-lab:F20 gap-bft-network-lab:F21">
+            BFT orderers authenticate each stream with a first message signed by their enrolment identity, bound to the TLS
+            session (<code>orderer/common/cluster/clusterservice.go:69-99</code>), so every consenter's signing key is a
+            consensus key, and needs the custody of one (<a href="../security/#d-identities">Part 4</a> covers key storage). The BFT lab, with all four orderers in one organisation, tested this <span class="recon">measured here</span> (<code>e5-auth.sh</code>). An orderer restarted with a valid certificate of its organisation that
+            was not its own consenter entry was not refused. It came back as a follower, then refused the consenters'
+            streams with "channel mychannel not found in config", and the channel ran one consenter short. The demotion
+            itself was logged only at debug level (<a href="../in-production/#D42">D42</a>, gotcha).
+          </p>
+          <div class="callout" data-f="gap-bft-network-lab:F22 gap-bft-network-lab:F31">
+            <span class="k">Unexplained</span>
+            <p>
+              An orderer given another node's TLS certificates but its own enrolment identity logged no authentication
+              error in the logs inspected, yet fell behind: 12 s later it stood at height 71 against 73 <span class="recon">measured here</span> (<code>e5-osn4-variantB.txt</code>); a restart with its
+              own certificate brought it back. Restored, it later rejected a proposal with "Got wrong digest"; whether that
+              follows from the episode is unknown. It shows neither that a foreign certificate is accepted nor that it is refused; its impact is unknown.
+            </p>
+          </div>
+
+          <h3 data-f="-">Discovery, Gateway and chaincode</h3>
+          <p data-f="node-anatomy:F93 node-anatomy:F94 node-anatomy:F95 node-anatomy:F98 node-anatomy:F99">
+            Service discovery is one signed call, <code>Discover</code>, on the main listener. It passes four gates
+            (Figure 8). Only the first, a shape check, answers with a gRPC error. That check requires a
+            client TLS certificate whose hash is inside the signed request, so discovery needs one even where TLS does not
+            (<code>discovery/service.go:233-259</code>). The answers come from gossip state alone.
+          </p>
+
+          <figure class="figure wide" id="fig-discovery-gates">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">The four gates of a discovery query, and where the lab's identities stopped</p>
+            </div>
+            <div class="figure-body plain" data-f="node-anatomy:F93 node-anatomy:F94 node-anatomy:F95 node-anatomy:F96 node-anatomy:F97 node-anatomy:F98 node-anatomy:F99">
+              <svg viewBox="0 0 900 250" style="min-width: 700px" role="img" aria-label="Four gates in a row. Gate 1, shape: identity present and TLS certificate hash matches; failing it returns a gRPC error. Gate 2, channel known on this peer; failing it returns access denied inside a gRPC OK reply. Gate 3, eligible and memoised: Writers for a channel query, an admin of the peer's own organisation for a query with no channel; failing it also returns access denied in an OK reply. Stopped there in the lab: an Org1 peer identity, an orderer admin, a user outside the channel, and an Org1 user asking with no channel. Gate 4, answer: the alive view filtered by the channel view. Passed: client users of both organisations, and the Org1 admin with no channel.">
+                <defs>
+                  <marker id="fig-discovery-gates-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-discovery-gates-deny" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <rect x="20" y="30" width="190" height="70" rx="8" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="32" y="52">1</text>
+                <text class="svg-step" x="48" y="52">shape</text>
+                <text class="svg-sub" x="32" y="72">identity present; TLS</text>
+                <text class="svg-sub" x="32" y="90">cert hash matches</text>
+                <rect x="245" y="30" width="190" height="70" rx="8" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="257" y="52">2</text>
+                <text class="svg-step" x="273" y="52">channel known</text>
+                <text class="svg-sub" x="257" y="72">on this peer</text>
+                <rect x="470" y="30" width="190" height="70" rx="8" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="482" y="52">3</text>
+                <text class="svg-step" x="498" y="52">eligible, memoised</text>
+                <text class="svg-sub" x="482" y="72">with channel: Writers</text>
+                <text class="svg-sub" x="482" y="90">none: own-org admin</text>
+                <rect x="695" y="30" width="185" height="70" rx="8" fill="#dfede5" stroke="#367f59" stroke-width="1.5"/>
+                <text class="svg-num" x="707" y="52">4</text>
+                <text class="svg-step" x="723" y="52">answer</text>
+                <text class="svg-sub" x="707" y="72">alive view, filtered</text>
+                <text class="svg-sub" x="707" y="90">by channel view</text>
+                <g stroke="#252525" stroke-width="2.5">
+                  <path d="M212,65 L241,65" marker-end="url(#fig-discovery-gates-ctl)"/>
+                  <path d="M437,65 L466,65" marker-end="url(#fig-discovery-gates-ctl)"/>
+                  <path d="M662,65 L691,65" marker-end="url(#fig-discovery-gates-ctl)"/>
+                </g>
+                <g stroke="#ad4b43" stroke-width="1.5">
+                  <path d="M115,102 L115,136" marker-end="url(#fig-discovery-gates-deny)"/>
+                  <path d="M340,102 L340,136" marker-end="url(#fig-discovery-gates-deny)"/>
+                  <path d="M565,102 L565,136" marker-end="url(#fig-discovery-gates-deny)"/>
+                </g>
+                <text class="svg-sub" x="40" y="156" fill="#ad4b43">gRPC error</text>
+                <text class="svg-sub" x="262" y="156" fill="#ad4b43">"access denied"</text>
+                <text class="svg-sub" x="262" y="174" fill="#ad4b43">in a gRPC OK reply</text>
+                <text class="svg-sub" x="487" y="156" fill="#ad4b43">"access denied"</text>
+                <text class="svg-sub" x="487" y="174" fill="#ad4b43">in a gRPC OK reply</text>
+                <text class="svg-sub" x="487" y="198">stopped: Org1 peer identity,</text>
+                <text class="svg-sub" x="487" y="214">orderer admin, outside user;</text>
+                <text class="svg-sub" x="487" y="230">Org1 user without a channel</text>
+                <text class="svg-sub" x="707" y="156">passed: client users of</text>
+                <text class="svg-sub" x="707" y="174">both orgs;</text>
+                <text class="svg-sub" x="707" y="192">Org1 admin, no channel</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Past the first gate, every refusal looks like success on the wire. Gates <span class="src">from the code</span>;
+              14 calls, seven refused, all gRPC OK <span class="recon">measured here</span> on the lab network.
+            </p>
+          </figure>
+
+          <p data-f="node-anatomy:F96 node-anatomy:F97 node-anatomy:F98">
+            Past the shape check, a refusal is a successful call carrying "access denied". An unknown channel and an
+            ineligible signer look the same, and the reason is only in the peer's log <span class="recon">measured here</span> (<code>e5-discovery.txt</code>).
+            Denials are memoised like approvals, keyed on the SHA-256 of the whole signed request, until the channel config
+            changes (<a href="../in-production/#D36">D36</a>, gotcha). A query with no
+            channel was answered only for an admin of the peer's own organisation, because
+            <code>peer.discovery.orgMembersAllowedAccess</code> is false in the sample. That answer listed all four peers of
+            both organisations, without heights or chaincodes.
+          </p>
+          <p data-f="node-anatomy:F101">
+            The Gateway uses discovery inside the peer and dials every channel peer it needs, presenting the peer's own
+            server TLS pair as its client certificate.
+          </p>
+          <p data-f="node-anatomy:F8 sec-app:F40 sec-app:F41">
+            The chaincode listener uses mutual TLS under the peer's per-start CA when peer TLS is on. Each launch then gets a
+            fresh client certificate tied to that chaincode's name for ten minutes <span class="src">from the code</span> (<code>core/chaincode/accesscontrol/access.go:40-44, :60-91</code>). With peer TLS off, as in the sample, the
+            listener checks nothing at the TLS layer.
+          </p>
+          <p data-f="node-anatomy:F36 node-anatomy:F82 node-anatomy:F90 gap-bft-network-lab:F22">
+            Confidence: medium. The peer side and Raft are high, read and measured; the BFT part stays medium because the
+            foreign-TLS case is unexplained.
+          </p>
+
+          <h2 id="b-failure"><span class="secnum">07</span>When nodes die, lag or come back</h2>
+          <p class="lede" data-f="node-anatomy:F114 node-anatomy:F115">
+            A dead peer and a hung peer look different to the rest of the network: other peers dropped a killed one within
+            about 4 s and a frozen one only after about 25 s <span class="recon">measured here</span>
+            (Figure 9 has every measured recovery).
+          </p>
+
+          <figure class="figure wide" id="fig-recovery-times">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">Measured recovery intervals, in seconds, on one 2-vCPU box</p>
+            </div>
+            <div class="figure-body plain" data-f="node-anatomy:F107 node-anatomy:F114 node-anatomy:F115 node-anatomy:F116 node-anatomy:F118 gap-bft-network-lab:F8 gap-bft-network-lab:F12 gap-bft-network-lab:F15">
+              <svg viewBox="0 0 900 370" style="min-width: 700px" role="img" aria-label="Horizontal bars of measured recovery intervals in seconds. Peer lab, two organisations on Raft: own-puller catch-up 0.2; killed peer dropped 1.1 to 4.2; restarted peer relisted 1.5 to 6.2; state transfer catch-up 10.2, one run; gossip leader peer replaced 16.1, one run; frozen peer dropped 24.8 to 27.0, one run on two peers. BFT lab, one organisation: follower 30 blocks behind caught up in 5.6, one run; leader lost, 21.8 to 22.4; frozen block source cost a submit 30.5, one run. Own-puller catch-up 0.2 is one run.">
+                <rect x="240" y="12" width="14" height="12" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="260" y="22">peer lab (two organisations, Raft)</text>
+                <rect x="500" y="12" width="14" height="12" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-sub" x="520" y="22">BFT lab (one organisation)</text>
+                <rect x="720" y="12" width="14" height="12" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="740" y="22">range, runs or peers</text>
+
+                <path d="M240,40 L240,340" stroke="#b8b8b1" stroke-width="1.5"/>
+                <path d="M240,340 L840,340" stroke="#b8b8b1" stroke-width="1.5"/>
+                <g stroke="#b8b8b1" stroke-width="1">
+                  <path d="M335,336 L335,344"/><path d="M430,336 L430,344"/><path d="M525,336 L525,344"/>
+                  <path d="M620,336 L620,344"/><path d="M715,336 L715,344"/><path d="M810,336 L810,344"/>
+                </g>
+                <text class="svg-sub" x="236" y="358">0</text>
+                <text class="svg-sub" x="331" y="358">5</text>
+                <text class="svg-sub" x="423" y="358">10</text>
+                <text class="svg-sub" x="518" y="358">15</text>
+                <text class="svg-sub" x="613" y="358">20</text>
+                <text class="svg-sub" x="708" y="358">25</text>
+                <text class="svg-sub" x="803" y="358">30</text>
+
+                <text class="svg-sub" x="20" y="62">own-puller catch-up</text>
+                <rect x="240" y="50" width="4" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="252" y="63">0.2 (1 run)</text>
+
+                <text class="svg-sub" x="20" y="94">SIGKILL peer dropped</text>
+                <rect x="240" y="82" width="21" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="261" y="82" width="59" height="16" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="328" y="95">1.1–4.2</text>
+
+                <text class="svg-sub" x="20" y="126">restarted peer relisted</text>
+                <rect x="240" y="114" width="28" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="268" y="114" width="90" height="16" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="366" y="127">1.5–6.2</text>
+
+                <text class="svg-sub" x="20" y="158">BFT follower 30 behind</text>
+                <rect x="240" y="146" width="106" height="16" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-sub" x="354" y="159">5.6 (1 run)</text>
+
+                <text class="svg-sub" x="20" y="190">state transfer catch-up</text>
+                <rect x="240" y="178" width="194" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="442" y="191">10.2 (1 run)</text>
+
+                <text class="svg-sub" x="20" y="222">gossip leader peer replaced</text>
+                <rect x="240" y="210" width="306" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="554" y="223">16.1 (1 run)</text>
+
+                <text class="svg-sub" x="20" y="254">BFT leader lost</text>
+                <rect x="240" y="242" width="414" height="16" fill="#ece6f3" stroke="#765b98"/>
+                <rect x="654" y="242" width="11" height="16" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="673" y="255">21.8–22.4</text>
+
+                <text class="svg-sub" x="20" y="286">SIGSTOP peer dropped</text>
+                <rect x="240" y="274" width="471" height="16" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="711" y="274" width="42" height="16" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="761" y="287">24.8–27.0 (1 run)</text>
+
+                <text class="svg-sub" x="20" y="318">BFT frozen block source</text>
+                <rect x="240" y="306" width="580" height="16" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-sub" x="812" y="319" text-anchor="end">30.5 (1 run)</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Recovery is fast when something fails loudly and slow when a node merely goes quiet: then a timer decides.
+              Values from the peer and BFT labs and the verifiers' re-runs <span class="recon">measured here</span> (scripts in Sources); grey
+              extends a bar to the largest value seen; "1 run" marks a single measurement. Loopback on two cores, relative only.
+            </p>
+          </figure>
+
+          <h3 data-f="-">Peers: dead, hung, back</h3>
+          <p data-f="node-anatomy:F42 node-anatomy:F43">
+            Gossip has two ways to decide a member is gone <span class="src">from the code</span>. The slow way: no alive
+            message for more than 25 s, checked every 2.5 s (<code>fabric@86c1172b gossip/discovery/discovery_impl.go:692-752</code>).
+            The fast way: when a connection cannot be made or a send fails, the comm layer reports the member "presumed
+            dead" and it is expired at once.
+          </p>
+          <p data-f="node-anatomy:F114 node-anatomy:F115">
+            A killed peer closes its sockets, so the next send to it fails. Every other peer dropped it within about 4 s <span class="recon">measured here</span> (<code>e2-membership.sh</code>): 1.1 s, 4.0 s and 4.2 s in one run, 3.6 to 3.9 s in the verifier's
+            re-run, depending on who had dialled whom. A peer frozen with <code>SIGSTOP</code> keeps its connections open, so
+            nothing fails. It was dropped only when its alive messages aged out, at 24.8 s and 27.0 s on the two peers logged.
+          </p>
+          <p data-f="node-anatomy:F44 node-anatomy:F45">
+            Dead members are pinged every 25 s <span class="src">from the code</span> (<code>gossip/discovery/discovery_impl.go:621-644, :1042-1075</code>) and come back with a newer alive message. A dead member is
+            forgotten after 500 s, except bootstrap and anchor peers, which are retried for good.
+          </p>
+          <p data-f="node-anatomy:F42 node-anatomy:F45">
+            A membership purge racing an alive message could dereference a nil member and crash the peer (<a href="../in-production/#D27">D27</a>, fixed after the pin by
+            <code>98dc3b24f</code>, in no release as of 2026-12-09 <span class="src">from the web</span>).
+          </p>
+          <p data-f="node-anatomy:F115">
+            A peer restarted after 12.4 s down was listed again within 1.5 to 6.2 s and had the full view after 5 to 10 s,
+            far quicker than first formation <span class="recon">measured here</span>.
+          </p>
+
+          <h3 data-f="-">Raft orderers that fall behind</h3>
+          <p data-f="node-anatomy:F88 node-anatomy:F89 r1:ordering:F14">
+            An orderer on a channel without being a consenter runs a follower chain that only pulls blocks from other
+            orderers (<code>orderer/common/follower/follower_chain.go:73-95</code>). The follower checks whether the last
+            config block makes it a consenter, asks the others for their height, and pulls up to it; with nothing new it
+            polls again after 500 ms. When it becomes a consenter it is swapped for a consensus chain. Read in
+            the code only. Raft orderer failover is not measured in this part; by its defaults, 5 to 10 s of leader silence precede an election <span class="src">from the code</span> (500 ms tick × <code>ElectionTick</code> 10, randomised up to twice that, <code>vendor/go.etcd.io/raft/v3/raft.go:2050</code>; run 1).
+          </p>
+
+          <h3 data-f="-">SmartBFT orderers</h3>
+          <p data-f="gap-bft-network-lab:F11 gap-bft-network-lab:F12 r1:ordering:F47 r1:ordering:F14 gap-bft-network-lab:F3 gap-bft-network-lab:F28">
+            The BFT lab had all four orderers in one organisation. Stopping the leader stalled ordering for about 22 s <span class="recon">measured here</span> (<code>e3-osn2-viewchange.txt</code>). A follower forwarded the pending request after 2 s and complained 20 s
+            later; then a view change, the BFT vote that replaces a leader, chose a new one. Those are <code>RequestForwardTimeout</code> and
+            <code>RequestComplainTimeout</code>, set per channel in the SmartBFT options of <code>configtx.yaml</code>; the
+            lab used the fabric-samples values. The first submit returned 22.4 s after the stop, and 21.8 s in a
+            leader-only re-run. A silent leader with no pending request is noticed only after the 1-minute heartbeat timeout,
+            against Raft's 5 to 10 s.
+          </p>
+          <p data-f="gap-bft-network-lab:F13 gap-bft-network-lab:F14 network-build:F4">
+            A restarted former leader came back believing it still led the old view, and stayed so for 14 s <span class="recon">measured here</span> (<code>e3-osn1-restart.txt</code>). Heartbeat
+            answers with a higher view from f+1 nodes, where f is the number of faulty orderers tolerated (one, with four),
+            then made it sync. It then fetched its two missing blocks in 33 ms.
+          </p>
+          <p data-f="gap-bft-network-lab:F15 gap-bft-network-lab:F16">
+            A follower restarted 30 blocks behind answered <code>/healthz</code> in 188 ms <span class="recon">measured here</span> (<code>e4-catchup.sh</code>) but started syncing about 5 s
+            later. It pulled the 30 blocks in 165 ms and matched the cluster 5,570 ms after start. Most of that was waiting
+            for the leader's heartbeat, sent every 6 s in the sample (1 minute / 10).
+          </p>
+          <p data-f="gap-bft-network-lab:F24">
+            A fifth orderer joined with the channel's config block started as a follower and reached the cluster's height
+            about 0.5 s after the join <span class="recon">measured here</span> (<code>e6-membership.sh</code>) (<a href="../private-networks/#a-day-two">Part 1</a> has who signs it).
+          </p>
+          <p data-f="gap-bft-network-lab:F17 gap-bft-network-lab:F23 gap-bft-network-lab:F32">
+            BFT metrics lag the ledger. After a sync, <code>committed_block_number</code> stayed stale (38 against a ledger at 68 <span class="recon">measured here</span>, <code>e4-catchup.txt</code>), because only consensus updates it. <code>cluster_size</code> is set once and never follows reconfiguration.
+            Watch ledger height, not these gauges (<a href="../in-production/#D43">D43</a>, gotcha).
+          </p>
+          <p data-f="gap-bft-network-lab:F41">
+            After restarting all orderers at once, the first update stalled for about 80 s <span class="recon">measured here</span> (<code>e7g-wait.sh</code>). The new leader proposed it before
+            the others were reachable and gave up at the 20 s complain timeout; the cluster moved on when the 1-minute
+            heartbeat timeout expired (<a href="../in-production/#D46">D46</a>, gotcha); seen once, and a rolling
+            restart was not tried.
+          </p>
+          <p data-f="node-anatomy:F114 node-anatomy:F115 gap-bft-network-lab:F12 node-anatomy:F89">
+            Confidence: medium. Peer and BFT behaviour are high, measured and re-run by verifiers; Raft follower catch-up
+            was read in the code only in this run.
+          </p>
+
+          <div class="callout" data-f="node-anatomy:F14 r1:operations:F99 r1:lab-net:F41 node-anatomy:F48 node-anatomy:F49 node-anatomy:F23 node-anatomy:F58 node-anatomy:F120 node-anatomy:F63 node-anatomy:F66 node-anatomy:F4">
+            <span class="k">What to set and check, from this part</span>
+            <ul>
+              <li>Probe readiness through the Gateway, not <code>Started peer</code> or <code>/healthz</code> (<a href="#b-peer-process">§01</a>).</li>
+              <li>After a channel join, poll until every peer lists the others rather than sleeping (<a href="#b-membership">§04</a>).</li>
+              <li>Give every peer an external endpoint and every organisation anchor peers (<a href="#b-membership">§04</a>).</li>
+              <li>With election or stand-by peers, turn on state transfer too (<a href="#b-blocks">§05</a>).</li>
+              <li>Set <code>peer.gossip.sendBuffSize</code> explicitly (<a href="#b-membership">§04</a>).</li>
+              <li>Set <code>General.BootstrapMethod: none</code> before an upgrade to v3 (<a href="#b-orderer-process">§02</a>).</li>
+              <li>Set <code>RequireClientCert</code> where mutual TLS is meant (<a href="#b-identity">§06</a>).</li>
+            </ul>
+          </div>
+
+          <h2 id="b-other-nodes"><span class="secnum">08</span>The CA and the chaincode process</h2>
+          <p class="lede" data-f="network-build:F6 node-anatomy:F10 r1:chaincode:F21">
+            Two more kinds of process sit in every network. The Fabric CA issues identities and then steps aside. The
+            chaincode runs as a process of its own, which the peer launches or, run as a service, dials.
+          </p>
+
+          <h3 data-f="-">The Fabric CA</h3>
+          <p data-f="network-build:F6">
+            A Fabric CA takes no part in the running network. Once the lab's MSP folders were assembled, all six CAs were
+            stopped. The orderers, peers, chaincode and first transaction all worked with no CA running <span class="recon">measured here</span> (<code>01-build.sh</code>). A CA matters when identities are issued, renewed or revoked, not when
+            blocks move.
+          </p>
+          <p data-f="network-build:F9 network-build:F13">
+            How an organisation's identity and TLS CAs are laid out, which starts first, and why the bootstrap identity is
+            the CA's root credential are told in <a href="../private-networks/#a-identities">Part 1</a>.
+          </p>
+          <p data-f="network-build:F7 sec-infra:F29 network-build:F19">
+            A CA talks to whoever enrols or asks, and what it serves, it serves to anyone who can reach it.
+            <code>/cainfo</code> answered every lab CA's name, version and certificate chain without credentials <span class="recon">measured here</span> (<code>01-build.txt</code>). The server mounts thirteen endpoints, each twice, at
+            <code>/&lt;path&gt;</code> and <code>/api/v1/&lt;path&gt;</code>; with no address set it listens on all
+            interfaces, on port 7054 (<code>lib/server.go:548-571</code>, <code>lib/serverconfig.go:14-20</code>). Every lab
+            CA logged <code>0.0.0.0</code> (<a href="../in-production/#D2">D2</a>, gotcha). <a href="../security/#d-identities">Part 4</a> covers these defaults and how
+            to close them.
+          </p>
+          <p data-f="network-build:F8">
+            Its default store is a local SQLite file, which its own config template says cannot back a clustered CA. A
+            highly available CA needs PostgreSQL or MySQL.
+          </p>
+
+          <h3 data-f="-">The chaincode process</h3>
+          <p data-f="node-anatomy:F10 r1:chaincode:F18">
+            A chaincode is a separate process. By default the peer builds and launches it under Docker, after trying any
+            external builders in order <span class="src">from the docs</span>. A peer with neither a Docker endpoint nor an
+            external builder refuses to start.
+          </p>
+          <p data-f="r1:chaincode:F21 sec-app:F42">
+            With chaincode as a service, the direction reverses. The peer dials the address in the package's
+            <code>connection.json</code> and holds one long gRPC stream (<code>core/chaincode/extcc/extcc_handler.go:45-60</code>).
+            It must be reachable from every peer that uses it.
+          </p>
+          <p data-f="sec-app:F45 sec-app:F47">
+            What the process gets is small <span class="src">from the code</span>. A Docker-launched chaincode is handed its
+            package ID, the peer's MSP ID and address, and with TLS a per-launch key pair, but no organisation signing key
+            (<code>core/container/dockercontroller/dockercontroller.go:193-272</code>). It may send only a fixed set of
+            messages, each inside a transaction the peer opened.
+          </p>
+          <div class="callout" data-f="sec-app:F43 sec-app:F42 r1:chaincode:F21">
+            <span class="k">Easy to get wrong</span>
+            <p>
+              Under the service model, the package ID proves nothing about the process. The peer opens a stream to whatever
+              answers at the address in <code>connection.json</code> and uses TLS only if the package says so
+              <span class="src">from the code</span>; so control of that address is control of the organisation's
+              endorsements for that chaincode, unless the package demands TLS with a root certificate
+              <span class="recon">reconstruction</span>. <a href="../security/#d-chaincode">Part 4</a> sets out the trust boundary.
+            </p>
+          </div>
+          <p data-f="network-build:F6 network-build:F7 sec-app:F45">
+            Confidence: medium. The CA half is high, read and
+            measured; the chaincode half rests on code reading, and chaincode isolation under Docker was not run: the lab
+            ran with no container runtime.
+          </p>
+
+          <h2 id="b-sources"><span class="secnum">09</span>Sources</h2>
+          <p data-f="-">
+            This part rests on the code at its pins and on native networks run on this machine. Every paragraph above names
+            the facts it rests on; the lists below say where they came from.
+          </p>
+          <h3>The code at its pins</h3>
+          <ul>
+            <li data-f="-"><code>hyperledger/fabric</code> at <code>86c1172b</code> (v3.1.5): the peer's
+              <code>internal/peer/node/start.go</code>, <code>core/peer</code>, <code>gossip/</code> (comm, discovery,
+              election, state, channel), <code>core/deliverservice</code> and <code>common/deliverclient</code>; the orderer's
+              <code>orderer/common/server</code>, <code>multichannel</code>, <code>cluster</code>, <code>follower</code> and
+              both consenters; <code>discovery/</code>; <code>internal/pkg/gateway</code>; the vendored SmartBFT library;
+              <code>sampleconfig/core.yaml</code> and <code>orderer.yaml</code>; <code>docs/source/gossip.rst</code>.
+              v2.5.16's sample files were read with <code>git show</code> for the behaviour changes.</li>
+            <li data-f="-"><code>hyperledger/fabric-protos</code> at the version the pin vendors, for
+              <code>gossip/message.proto</code>.</li>
+            <li data-f="-"><code>hyperledger/fabric-ca</code> at <code>991439f8</code> (v1.5.22): <code>lib/server.go</code>,
+              <code>lib/serverconfig.go</code>, <code>cmd/fabric-ca-server/config.go</code> and the deployment guide.</li>
+            <li data-f="-"><code>hyperledger/fabric-chaincode-go</code>, for the chaincode server's side of chaincode as a
+              service; <code>hyperledger/fabric-samples</code>' <code>test-network/bft-config/configtx.yaml</code> for the BFT
+              timeouts.</li>
+          </ul>
+          <h3>Measured here</h3>
+          <ul>
+            <li data-f="node-anatomy:F109 node-anatomy:F110 node-anatomy:F111 node-anatomy:F77 node-anatomy:F78 node-anatomy:F79 node-anatomy:F90 node-anatomy:F112">
+              Start order, sockets, disk and the connection map: <code>e1-anatomy.sh</code>, with
+              <code>e1-startup-peer0.org1.log.txt</code>, <code>e1-startup-osn1.log.txt</code>, <code>e1-listeners.txt</code>,
+              <code>e1-tls-identities.txt</code>, <code>e1-files-*.txt</code>, <code>e1-connections.txt</code> and
+              <code>e1-procstats.txt</code>.</li>
+            <li data-f="node-anatomy:F113 node-anatomy:F114 node-anatomy:F115">Membership, kill, freeze and restart:
+              <code>e2-membership.sh</code>, with <code>e2-membership-both.txt</code>, <code>e2-membership-org1only.txt</code>
+              and <code>e2-membership-none.txt</code>; re-run in <code>lab/results/r2-verify-node-anatomy/</code>.</li>
+            <li data-f="node-anatomy:F116 node-anatomy:F117 node-anatomy:F118 node-anatomy:F119 node-anatomy:F120">Block
+              routes: <code>e3-catchup.sh</code>, with <code>e3-catchup-a.txt</code> and <code>e3-catchup-b.txt</code>.</li>
+            <li data-f="node-anatomy:F106 node-anatomy:F107 node-anatomy:F108">Election and stand-by:
+              <code>e4-election.sh</code>, with <code>e4-election.txt</code>.</li>
+            <li data-f="node-anatomy:F96 node-anatomy:F97">Discovery gates: <code>e5-discovery.txt</code> (driven by
+              <code>e1-anatomy.sh</code>).</li>
+            <li data-f="gap-bft-network-lab:F1 gap-bft-network-lab:F4 gap-bft-network-lab:F7 gap-bft-network-lab:F12 gap-bft-network-lab:F15 gap-bft-network-lab:F19 gap-bft-network-lab:F42">
+              SmartBFT, four orderers in one organisation: <code>bftnet.sh</code> (bring-up,
+              <code>01-up.txt</code>, <code>02-verify-bft.txt</code>), <code>e3-puller.sh</code> (<code>e3-puller.txt</code>,
+              <code>e3-osn2-viewchange.txt</code>, <code>e3-osn1-restart.txt</code>), <code>e4-catchup.sh</code>
+              (<code>e4-catchup.txt</code>, <code>e4-disk.txt</code>), <code>e5-auth.sh</code> (<code>e5-auth.txt</code>,
+              <code>e5-osn4-variantB.txt</code>), <code>e6-membership.sh</code> and the migration scripts
+              <code>e7*.sh</code>; leader-only re-run in <code>lab/results/r2-verify-gap-bft-network-lab/v3b-leader.txt</code>.</li>
+            <li data-f="network-build:F6 network-build:F7 network-build:F19">The CA network and its shutdown:
+              <code>01-build.sh</code>, output <code>01-build.txt</code>.</li>
+            <li data-f="r1:operations:F99 r1:lab-net:F41">Run 1 (same pin): <code>lab/results/operations/e1a.out</code> for
+              <code>/healthz</code> against Gateway readiness, and <code>lab/results/lab-net/first-probe.sh</code> with
+              <code>first-probe.txt</code> for the failed first anchor probe.</li>
+          </ul>
+          <h3>From the web</h3>
+          <ul>
+            <li data-f="uc-ecosystem:F100">GitHub REST API, releases of <code>hyperledger/fabric</code> and
+              <code>hyperledger/fabric-ca</code>, fetched 2026-12-09: no Fabric release after v3.1.5 (18 June 2026); Fabric
+              CA v1.5.23 on 7 December 2026.</li>
+            <li data-f="-">Upstream <code>main</code> of <code>hyperledger/fabric</code>, snapshotted 2026-11-13/14 for the
+              node findings and re-read at <code>4cfcc3276</code> on 2026-12-09 for the BFT ones; the fixing commits named
+              above (<code>4806ebd33</code>, <code>d9c5f76b9</code>, <code>98dc3b24f</code>, <code>174c0760e</code>) are on
+              main only.</li>
+          </ul>
+          <p class="footnote" data-f="-">
+            <strong>Provenance.</strong> This part is ported from the second research run's report on Hyperledger Fabric.
+            Two research runs produced the facts; an adversarial verification pass checked 631 of them (566 confirmed, 49
+            overstated, 11 wrong, 4 with wrong lines, 1 unverifiable), and every one found wanting was corrected before
+            writing. A trace checker and a reviewer then checked every block of the report against the facts it names, and
+            each block here still carries them. The code reading, the measurements and the confidence grades are the run's;
+            the plain-language framing and the redrawn figures are this port's. Every measured number above names its script or result file beside its badge. Nothing was reported upstream: no issue, pull request or mailing-list post was filed for any finding. Not verified here, or left open: Raft follower onboarding and catch-up were read in code here, and only run 1 measured Raft recovery; BFT
+            ran with all four consenters in one organisation, so multi-organisation BFT is unmeasured; why an orderer with a
+            foreign TLS certificate fell behind without an authentication error is unexplained, and whether its later "Got
+            wrong digest" follows from it is unknown; the separate cluster listener was read, not run (D29); what a v3.1.5
+            orderer does when a removed channel is re-joined with its old WAL on disk was not exercised (D25); no network
+            changed <code>peer.maxRecvMsgSize</code>, so D26 has no measured effect; timings come from four peers and three or
+            four orderers on loopback on two cores and say nothing about scale or real latency; restart relisting rests on
+            few runs; the 80 s stall after an all-at-once BFT restart was seen once and a rolling restart was not tried; the
+            censorship timeout was measured only at its 30 s default; whether the Gateway's 30 s / 30 s / 2 min waits are
+            code defaults or only sample values was not checked; the chaincode half rests on code reading, with no container
+            runtime on this box; and upstream-main status for the node findings dates from 2026-11-13/14, with later commits
+            to cited files not re-read line by line.
+          </p>
+        </section>
+      </article>
