@@ -1,0 +1,300 @@
+          <h2 id="p2-terraform"><span class="secnum">{{S}}</span>Shelling out to Terraform: env, state, plan, apply</h2>
+          <p>
+            Inside the session, the Terraform provisioner does what a person at a shell would do. It runs the
+            <code>terraform</code> binary with ordinary flags in the scratch directory. There is no Terraform Cloud, no remote
+            backend and no Coder fork of Terraform. What is unusual is what goes into the directory and the environment, and
+            where the state comes from and goes back to.
+          </p>
+          <h3>Which terraform</h3>
+          <p>
+            The provisioner uses a <code>terraform</code> from the system if it is at least 1.1.0. A newer one than the
+            tested range is used anyway, with a "you may experience bugs" warning; only a too-old or missing one triggers a
+            download of the pinned version, 1.16.7, under a file lock polled every 100 ms
+            (<code>coder/provisioner/terraform/install.go:25-51</code>; <code>serve.go:98-126</code>)
+            <span class="src">from the code</span>. <code>Install</code> takes a <code>wantVersion</code> argument but always
+            asks the HashiCorp installer for the package constant; the argument only decides whether an existing binary is
+            reused. That is harmless while the only caller passes the same value
+            (<a href="../ai-and-project/#D46">D46</a>, class A, minor). The bundled version moved to 1.16.6 in v2.37.5 and to
+            1.16.7 in v2.37.7, two days before the pin (<code>git blame</code> on the pinned tree). <strong>Since the pin</strong>, from the release notes: the 2.37 line bundles 1.17.1
+            (v2.37.10, 3 November 2026) and then 1.17.2 (v2.37.12, 16 November), and v2.40.1 (8 December) verifies the
+            bundled binary against a checksum file.
+          </p>
+          <p>
+            All <code>terraform</code> commands under one Terraform provisioner server share one mutex
+            (<code>coder/provisioner/terraform/serve.go:137</code>, <code>executor.go:222-223</code>). That does not
+            serialise the built-in daemons. coderd's loop calls <code>newProvisionerDaemon</code> once per daemon, and each
+            call starts its own <code>terraform.Serve</code> with its own mutex (<code>coder/cli/server.go:1269-1276</code>,
+            <code>:1725-1748</code>) <span class="src">from the code</span>. So a default install can run three
+            <code>terraform</code> processes at once, inside coderd's container and against its CPU and memory. The plugin
+            cache, <code>TF_PLUGIN_CACHE_DIR</code>, is enabled only on Linux, and the comment admits nobody knows why other
+            systems fail; cached plugins unused for 30 days are swept at each Init (<code>executor.go:50-55</code>;
+            <code>provision.go:28</code>).
+          </p>
+          <h3>Plain commands</h3>
+          <p>
+            The command lines are fixed: <code>init -no-color -input=false</code>, then plan, then
+            <code>apply -no-color -auto-approve -input=false -json &lt;planfile&gt;</code>, then <code>show -json</code> and
+            <code>graph</code> (<code>coder/provisioner/terraform/executor.go:242-567</code>). The plan arguments are
+            <code>coder/provisioner/terraform/executor.go:301-312</code>:
+          </p>
+<pre><code>	args := []string{
+		"plan",
+		"-no-color",
+		"-input=false",
+		"-json",
+		"-refresh=true",
+		"-out=" + planfilePath,
+	}
+	destroy := metadata.GetWorkspaceTransition() == proto.WorkspaceTransition_DESTROY
+	if destroy {
+		args = append(args, "-destroy")
+	}</code></pre>
+          <p>
+            A delete is not <code>terraform destroy</code>. It is a plan with <code>-destroy</code> followed by an apply of
+            that plan file, which has the same effect. Apply sends no plan over
+            the wire; the plan file waits in the session directory between the two calls
+            (<code>coder/provisionersdk/proto/provisioner.proto:451-452</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>coderd is the backend</h3>
+          <p>
+            Before plan, the provisioner writes the state bytes from the envelope to <code>terraform.tfstate</code> in the
+            session directory, mode 0600. After apply it reads the file back from disk and returns the bytes
+            (<code>coder/provisioner/terraform/provision.go:197-203</code>; <code>executor.go:552-556</code>). Figure
+            {{fig-p2-state-journey}} follows one state from row to row. The failure branches matter. A failed plan returns no
+            state, and <code>FailJob</code> overwrites the build's state only when the failure carries some, so the new build
+            keeps the copy wsbuilder made. A failed apply re-reads whatever state file exists and returns it with the error,
+            because Terraform may have created resources before failing; coderd stores that partial state. And a destroy with
+            no state at all short-circuits at both Plan and Apply with "there is nothing to do", so a workspace with broken
+            parameters and no state can still be deleted (<code>provision.go:186-195</code>, <code>:300-331</code>;
+            <code>coder/coderd/provisionerdserver/provisionerdserver.go:1417-1425</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-state-journey">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Where the Terraform state lives during one build, and what each failure leaves behind</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 300" style="min-width: 700px" role="img" aria-label="Six boxes left to right joined by dashed state arrows: build N row with provisioner_state bytea; build N+1 row, a byte copy made by wsbuilder; AcquiredJob.state, raw bytes over dRPC; the session directory's terraform.tfstate at mode 0600; plan then apply with terraform.tfplan, read back after apply; CompleteJob writing the state to build N+1's row. Below the session directory, before plan, a branch: destroy with no state file, nothing to do, plan and apply skipped. Below the plan-and-apply box two branches: plan fails, no state returned, build N+1 keeps the copy; apply fails, partial state returned and stored by FailJob.">
+                <defs>
+                  <marker id="fig-p2-state-journey-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p2-state-journey-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">POSTGRES</text>
+                <text x="392" y="26" class="svg-lane">WIRE</text>
+                <text x="578" y="26" class="svg-lane">PROVISIONER DISK</text>
+                <text x="950" y="26" class="svg-lane">POSTGRES</text>
+                <rect x="20" y="40" width="130" height="64" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="30" y="64" class="svg-step">build N row</text>
+                <text x="30" y="84" class="svg-sub">provisioner_state</text>
+                <text x="30" y="98" class="svg-sub">bytea</text>
+                <rect x="206" y="40" width="130" height="64" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="216" y="64" class="svg-step">build N+1 row</text>
+                <text x="216" y="84" class="svg-sub">wsbuilder copies</text>
+                <text x="216" y="98" class="svg-sub">the bytes</text>
+                <rect x="392" y="40" width="130" height="64" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="402" y="64" class="svg-step">AcquiredJob.state</text>
+                <text x="402" y="84" class="svg-sub">raw bytes, dRPC</text>
+                <text x="402" y="98" class="svg-sub">4 MiB message cap</text>
+                <rect x="578" y="40" width="130" height="64" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="588" y="64" class="svg-step">Session&lt;uuid&gt;/</text>
+                <text x="588" y="84" class="svg-sub">terraform.tfstate</text>
+                <text x="588" y="98" class="svg-sub">mode 0600</text>
+                <rect x="764" y="40" width="130" height="64" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="774" y="64" class="svg-step">plan, then apply</text>
+                <text x="774" y="84" class="svg-sub">terraform.tfplan</text>
+                <text x="774" y="98" class="svg-sub">read back from disk</text>
+                <rect x="950" y="40" width="130" height="64" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="960" y="64" class="svg-step">CompleteJob</text>
+                <text x="960" y="84" class="svg-sub">new state into</text>
+                <text x="960" y="98" class="svg-sub">build N+1 row</text>
+                <path d="M150,72 L202,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M336,72 L388,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M522,72 L574,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M708,72 L760,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M894,72 L946,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M643,104 L643,130 L520,130 L520,176" stroke="#252525" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-state-journey-ctl)"/>
+                <text x="530" y="150" class="svg-note">before plan</text>
+                <rect x="420" y="180" width="200" height="64" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="432" y="202" class="svg-step">destroy, no state</text>
+                <text x="432" y="220" class="svg-sub">"nothing to do":</text>
+                <text x="432" y="236" class="svg-sub">plan and apply skipped</text>
+                <path d="M829,104 L829,130 L760,130 L760,176" stroke="#252525" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-state-journey-ctl)"/>
+                <path d="M829,130 L975,130 L975,176" stroke="#252525" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-state-journey-ctl)"/>
+                <rect x="660" y="180" width="200" height="64" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="672" y="202" class="svg-step">plan fails</text>
+                <text x="672" y="220" class="svg-sub">no state returned;</text>
+                <text x="672" y="236" class="svg-sub">N+1 keeps the copy</text>
+                <rect x="880" y="180" width="200" height="64" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="892" y="202" class="svg-step">apply fails</text>
+                <text x="892" y="220" class="svg-sub">partial state returned,</text>
+                <text x="892" y="236" class="svg-sub">FailJob stores it</text>
+                <text x="20" y="282" class="svg-note">Dashed purple: the state bytes. Black: control branches. There is no Terraform backend block; coderd is the store.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The state leaves Postgres as bytes, lives for one session as a 0600 file and comes back as bytes. Every
+              failure path is decided by whether the provisioner returns state, not by Terraform's own locking.
+              <span class="src">from the code</span>: <code>wsbuilder.go</code>, <code>provision.go</code>,
+              <code>provisionerdserver.go</code>.
+            </p>
+          </figure>
+
+          <h3>Around the commands</h3>
+          <p>
+            Several small behaviours sit around those five commands. Init hashes <code>.terraform.lock.hcl</code> with
+            CRC32 before and after, and if Terraform rewrote it, warns that missing platform hashes should be fixed with
+            <code>terraform providers lock</code> for five platforms (<code>executor.go:226-277</code>). For template imports, Init tars <code>.terraform/modules</code>, remote modules only, up to 20 MB, skipping
+            modules that do not fit; that tar is the module cache <a href="#p2-template">§02</a> and
+            <a href="#p2-envelope-session">§04</a> rely on (<code>coder/provisioner/terraform/modules.go:30</code>,
+            <code>:131-140</code>). Its sort comment says "descending so that we skip the largest"; the comparator sorts
+            ascending (<a href="../ai-and-project/#D51">D51</a>).
+          </p>
+          <p>
+            Plan also records which resources would be replaced, with the attribute paths that force it. On a prebuild
+            claim any replacement is logged in full, because it defeats the point of the prebuild
+            (<code>executor.go:341-375</code>). And one comment concedes a gap: if neither cancel nor completion closes the
+            context, provisioner shutdown does not wait for a running <code>terraform</code> process
+            (<code>provision.go:48-50</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>The environment</h3>
+          <p>
+            Terraform inherits the provisioner's environment, filtered. <code>safeEnviron</code> drops every variable whose
+            name starts with <code>CODER_</code>, to keep secrets such as the Postgres connection string out of Terraform
+            (issue #4635). As a second check, the package sets a canary, <code>CODER_DONT_PASS=true</code>, in its own
+            process at init, and refuses to run Terraform if the canary survives the filter
+            (<code>coder/provisioner/terraform/safeenv.go:8-23</code>; <code>executor.go:85-87</code>). The name parser
+            both checks use is <code>coder/provisioner/terraform/safeenv.go:25-31</code>:
+          </p>
+<pre><code>func envName(env string) string {
+	parts := strings.SplitN(env, "=", 1)
+	if len(parts) &gt; 0 {
+		return parts[0]
+	}
+	return ""
+}</code></pre>
+          <p>
+            <code>strings.SplitN(s, "=", 1)</code> returns at most one substring, the whole input. So <code>envName</code>
+            returns <code>KEY=VALUE</code>, and <code>envName(e) == "CODER_DONT_PASS"</code> is never true. The canary can
+            never fire. The strip still works, because it tests <code>HasPrefix(name, "CODER_")</code>, which a whole
+            <code>KEY=VALUE</code> string also satisfies. The line dates from 19 October 2022, so the second check has been
+            inert for four years (<a href="../ai-and-project/#D41">D41</a>, class A, still on main).
+          </p>
+          <p>
+            The prefix is the only filter. Everything else in the provisioner's environment reaches Terraform:
+            <code>PATH</code>, <code>HOME</code>, <code>AWS_*</code>, <code>GOOGLE_*</code>, <code>KUBECONFIG</code>, any
+            cloud credential <span class="src">from the code</span>. With built-in daemons that is coderd's own environment,
+            so whatever cloud identity coderd holds is available to every template's providers and
+            <code>data "external"</code> programs. To keep those apart, run external provisioner daemons with their own,
+            narrower credentials and tag templates onto them <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            Then the provisioner adds its own variables. The excerpt is
+            <code>coder/provisioner/terraform/provision.go:362-384</code>:
+          </p>
+<pre><code>	env = append(env,
+		"CODER_AGENT_URL="+metadata.GetCoderUrl(),
+		"CODER_WORKSPACE_TRANSITION="+strings.ToLower(metadata.GetWorkspaceTransition().String()),
+		"CODER_WORKSPACE_NAME="+metadata.GetWorkspaceName(),
+		"CODER_WORKSPACE_OWNER="+metadata.GetWorkspaceOwner(),
+		"CODER_WORKSPACE_OWNER_EMAIL="+metadata.GetWorkspaceOwnerEmail(),
+		"CODER_WORKSPACE_OWNER_NAME="+metadata.GetWorkspaceOwnerName(),
+		"CODER_WORKSPACE_OWNER_OIDC_ACCESS_TOKEN="+metadata.GetWorkspaceOwnerOidcAccessToken(),
+		"CODER_WORKSPACE_OWNER_GROUPS="+string(ownerGroups),
+		"CODER_WORKSPACE_OWNER_SSH_PUBLIC_KEY="+metadata.GetWorkspaceOwnerSshPublicKey(),
+		"CODER_WORKSPACE_OWNER_SSH_PRIVATE_KEY="+metadata.GetWorkspaceOwnerSshPrivateKey(),
+		"CODER_WORKSPACE_OWNER_LOGIN_TYPE="+metadata.GetWorkspaceOwnerLoginType(),
+		"CODER_WORKSPACE_OWNER_RBAC_ROLES="+string(ownerRbacRoles),
+		"CODER_WORKSPACE_ID="+metadata.GetWorkspaceId(),
+		"CODER_WORKSPACE_OWNER_ID="+metadata.GetWorkspaceOwnerId(),
+		"CODER_WORKSPACE_OWNER_SESSION_TOKEN="+metadata.GetWorkspaceOwnerSessionToken(),
+		"CODER_WORKSPACE_TEMPLATE_ID="+metadata.GetTemplateId(),
+		"CODER_WORKSPACE_TEMPLATE_NAME="+metadata.GetTemplateName(),
+		"CODER_WORKSPACE_TEMPLATE_VERSION="+metadata.GetTemplateVersion(),
+		"CODER_WORKSPACE_BUILD_ID="+metadata.GetWorkspaceBuildId(),
+		"CODER_TASK_ID="+metadata.GetTaskId(),
+		"CODER_TASK_PROMPT="+metadata.GetTaskPrompt(),
+		awsSDKUserAgentEnv(safeEnvironValue(env, awsSDKUserAgentEnvKey)),</code></pre>
+          <p>
+            That is 21 fixed <code>CODER_*</code> variables, one per line at <code>provision.go:363-383</code>
+            <span class="src">from the code</span>. Three are live owner credentials: the OIDC access token, the SSH
+            private key and the session token minted for this build. After them come the seven
+            <code>CODER_AGENT_SCRIPT_&lt;os&gt;_&lt;arch&gt;</code> bootstrap scripts, the parameter variables (current and
+            previous), every external-auth token under two names, prebuild flags, a reused agent token on a claim, and
+            <code>TF_LOG=JSON</code> when a log level is set (<code>:386-422</code>) <span class="src">from the code</span>.
+            Figure {{fig-p2-env-sieve}} draws the result.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-env-sieve">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">What Terraform's environment holds: a strip that works, a canary that cannot fire, and the owner's secrets</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 330" style="min-width: 700px" role="img" aria-label="Left, the provisioner process environment: PATH, HOME, TF_ variables and any cloud credentials, which pass through, and CODER_ variables such as the Postgres URL and the canary CODER_DONT_PASS. A filter strips every CODER_ variable by prefix; below it a canary sensor is drawn as one that never trips. Then six groups are added: 21 fixed CODER variables, of which the session token, OIDC access token and SSH private key are highlighted; parameter variables; external-auth tokens; seven agent bootstrap scripts; prebuild flags, a running agent token and TF_LOG. All flow into terraform plan. terraform apply gets the same environment minus the parameter variables and the external-auth tokens.">
+                <defs>
+                  <marker id="fig-p2-env-sieve-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">PROVISIONER PROCESS</text>
+                <rect x="20" y="40" width="220" height="120" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="32" y="58" class="svg-sub">PATH, HOME, TF_*, cloud</text>
+                <text x="32" y="74" class="svg-sub">creds: passed through</text>
+                <text x="32" y="94" class="svg-sub">CODER_* settings,</text>
+                <text x="32" y="110" class="svg-sub">e.g. the Postgres URL</text>
+                <text x="32" y="130" class="svg-sub">CODER_DONT_PASS=true</text>
+                <text x="32" y="150" class="svg-note">the canary, set at init</text>
+                <path d="M240,100 L272,100" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-env-sieve-data)"/>
+                <rect x="276" y="40" width="34" height="120" rx="3" fill="#f7e3c8" stroke="#d98226" stroke-dasharray="6 4"/>
+                <text x="250" y="182" class="svg-sub">strip CODER_*</text>
+                <text x="250" y="198" class="svg-sub">by prefix</text>
+                <circle cx="293" cy="226" r="11" fill="#ffffff" stroke="#b8b8b1" stroke-width="2"/>
+                <line x1="285" y1="218" x2="301" y2="234" stroke="#ad4b43" stroke-width="2"/>
+                <text x="250" y="258" class="svg-sub">canary check</text>
+                <text x="250" y="274" class="svg-sub">never trips</text>
+                <text x="250" y="290" class="svg-sub">(D41)</text>
+                <path d="M310,100 L360,100" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-env-sieve-data)"/>
+                <text x="372" y="26" class="svg-lane">ADDED BY PROVISIONENV</text>
+                <rect x="372" y="40" width="400" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="384" y="58" class="svg-sub">21 fixed CODER_*: URL, transition, owner, IDs</text>
+                <rect x="392" y="72" width="380" height="28" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="404" y="90" class="svg-sub">of which: session token, OIDC token, SSH key</text>
+                <rect x="372" y="108" width="400" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="384" y="126" class="svg-sub">7 × CODER_AGENT_SCRIPT_&lt;os&gt;_&lt;arch&gt;</text>
+                <rect x="372" y="144" width="400" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-dasharray="5 3"/>
+                <text x="384" y="162" class="svg-sub">CODER_PARAMETER_&lt;sha256&gt;, _PREVIOUS_</text>
+                <rect x="372" y="180" width="400" height="28" rx="4" fill="#f3dfdc" stroke="#ad4b43" stroke-dasharray="5 3"/>
+                <text x="384" y="198" class="svg-sub">external-auth tokens, two names each</text>
+                <rect x="372" y="216" width="400" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="384" y="234" class="svg-sub">prebuild flags, agent token, TF_LOG=JSON</text>
+                <text x="372" y="270" class="svg-note">dashed: plan only. Red: credentials.</text>
+                <line x1="790" y1="54" x2="790" y2="230" stroke="#3c6f97" stroke-width="1.5"/>
+                <line x1="772" y1="54" x2="790" y2="54" stroke="#3c6f97" stroke-width="1.5"/>
+                <line x1="772" y1="230" x2="790" y2="230" stroke="#3c6f97" stroke-width="1.5"/>
+                <path d="M790,100 L846,100" stroke="#3c6f97" stroke-width="3" marker-end="url(#fig-p2-env-sieve-data)"/>
+                <rect x="850" y="66" width="230" height="70" rx="6" fill="#f7e3c8" stroke="#d98226" stroke-width="1.5"/>
+                <text x="864" y="94" class="svg-step">terraform plan</text>
+                <text x="864" y="114" class="svg-sub">every group</text>
+                <path d="M790,210 L846,210" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-env-sieve-data)"/>
+                <rect x="850" y="186" width="230" height="50" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="864" y="207" class="svg-step">terraform apply</text>
+                <text x="864" y="226" class="svg-sub">no parameters, no ext-auth</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Any provider or <code>external</code> data source in a template runs inside this environment and can read
+              every value in it. Marking an attribute <code>Sensitive</code> hides it from CLI output, not from the process.
+              <span class="src">from the code</span>: <code>safeenv.go</code>, <code>provision.go:347-425</code>.
+            </p>
+          </figure>
+
+          <p>
+            Writing a template is a privileged role. That is the author's conclusion from what follows. Every provider and
+            every <code>data "external"</code> program in a template can read the building owner's session token, OIDC
+            token and SSH private key during plan (<a href="../ai-and-project/#D54">D54</a>, class D, by design). Whoever
+            may push a template version, the owner and template-admin roles and their organization-level counterparts
+            (<a href="../control-plane/#p1-authz">Part 1</a>), can therefore act as any user who builds from it. Apply
+            runs with <code>provisionEnv(…, nil, nil, nil)</code>: the same base without parameters or external-auth
+            tokens, since parameter values are already frozen into the plan file (<code>provision.go:314</code>). Each command also logs the names of the provisioner's <code>TF_*</code> variables at WARN, with values
+            redacted except for a ten-name allowlist (<code>provision.go:428-462</code>).
+          </p>

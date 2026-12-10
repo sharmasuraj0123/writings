@@ -1,0 +1,206 @@
+          <h2 id="p5-tokens"><span class="secnum">{{S}}</span>One object: the API key</h2>
+          <p class="lede">
+            Every human credential in Coder is one row in one table, <code>api_keys</code>, plus a string the client holds. The
+            browser session, the key <code>coder login</code> saves, a token made with <code>coder tokens create</code> and the
+            access token Coder hands an OAuth2 client are all the same object, and one column, the login type, decides how each
+            ages. Scale has an equally plain shape: running Coder big means more copies of one binary against one Postgres, with
+            a licence switching the shared parts on, so Postgres is the thing you size. This part takes identity first: which
+            user and which key <code>coder create my-ws --template docker</code> and <code>coder ssh my-ws</code> run as, what the
+            browser holds for VS Code in the browser, and what answers git inside <code>my-ws</code>. Then it takes scale: what
+            changes when coderd runs as several replicas, and where the autostop at lunch and the SSH session are written down.
+            The halves meet in the database, where every login, key, replica and log entry is a row.
+          </p>
+          <p>
+            <a href="../control-plane/">Part 1</a> showed how a request becomes an <code>rbac.Subject</code> and how dbauthz, the
+            authorization wrapper around every database call, asks a Rego (Open Policy Agent) policy about each query. This part
+            stops before that. It says only which roles and scopes a key carries into the subject that the API-key middleware
+            builds with <code>UserRBACSubject</code>. Upstream status below means releases and advisories as of 10 December 2026
+            and, where it says "on main", upstream main as fetched on 30 October 2026.
+          </p>
+
+          <h3>What the row says</h3>
+          <p>
+            The <code>api_keys</code> table stores the ID, <code>hashed_secret</code>, the login type, a lifetime (default 86,400
+            seconds), the creator's IP, a token name, scopes and an allow-list. A CHECK keeps the allow-list non-empty. A schema
+            comment warns that the hash doubles as key material for app-proxy encryption
+            (<code>coder/coderd/database/dump.sql:1799-1816</code>) <span class="src">from the code</span>. New keys record the
+            creator's remote address as a /32 or /128, fall back to <code>0.0.0.0</code>, and start with <code>last_used</code>
+            at the Unix epoch (<code>apikey/apikey.go:71-76</code>, <code>:109-116</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The login type has six values: <code>password</code>, <code>github</code>, <code>oidc</code>, <code>token</code>,
+            <code>none</code> and <code>oauth2_provider_app</code>. The <code>api_key_scope</code> enum has 248 values. Nine are
+            high-level <code>coder:*</code> composites such as <code>coder:all</code>, <code>coder:workspaces.operate</code> and
+            <code>coder:apikeys.manage_self</code>, and the rest are resource:action pairs
+            (<code>count.py</code> → <code>~/coder-ref/lab/results/identity-auth/count.out</code>) <span class="recon">measured here</span>.
+            A key minted with no scopes is <code>coder:all</code>, and an empty allow-list becomes the wildcard <code>*:*</code>.
+            The legacy strings <code>all</code> and <code>application_connect</code> are rewritten to their <code>coder:</code>
+            names (<code>apikey/apikey.go:67-96</code>). Expiry resolves in order: an explicit <code>ExpiresAt</code>, else
+            <code>LifetimeSeconds</code>, else the caller's default (<code>:131-145</code>) <span class="src">from the code</span>.
+            The keys in the running example carry no scopes, so they are full-power.
+          </p>
+
+          <h3>A key minted from a key can only narrow</h3>
+          <p>
+            A key can ask for another key. <code>createAPIKey</code> then runs <code>InheritWithinCaller</code>. Requested scopes
+            and allow-list entries must be covered by the caller's own, and it refuses rather than trims; the handler answers
+            with <code>writeExceedsCaller</code> (<code>coder/coderd/apikey/apikey.go:169-203</code>,
+            <code>coder/coderd/apikey.go:583-589</code>). If the caller is not full-power, the child's expiry is capped at the
+            parent's and its type is forced to <code>token</code>, so it can never slide past the parent
+            (<code>coder/coderd/apikey/apikey.go:205-215</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/apikey/apikey.go:205-215-->
+<pre><code>	if !caller.Scopes.Has(database.ApiKeyScopeCoderAll) || !slices.Contains(caller.AllowList, rbac.AllowListAll()) {
+		params.ExpiresAt, params.LifetimeSeconds = params.expiry()
+		if params.ExpiresAt.After(caller.ExpiresAt) {
+			params.ExpiresAt = caller.ExpiresAt
+			params.LifetimeSeconds = int64(time.Until(caller.ExpiresAt).Seconds())
+		}
+		params.LoginType = database.LoginTypeToken
+		if params.TokenName == "" {
+			params.TokenName = namesgenerator.NameDigitWith("_")
+		}
+	}</code></pre>
+          <p>
+            This rule is a recent fix. GHSA-x3gf-xv6p-56hf (medium, published 2026-10-29), "Scoped API keys and OAuth tokens can
+            create API keys broader than themselves", lists 2.37.8 as patched. So the pin already carries the refusal
+            (<a href="../ai-and-project/#D167">D167</a>, class B; fixed in v2.37.8). The OAuth2 provider applies the same idea
+            from the other side: it refuses to authorize an app when the user's own session is not full-power, so a scoped token
+            cannot be turned into an unrestricted grant (<code>coder/coderd/oauth2provider/authorize.go:39-47</code>).
+          </p>
+
+          <h3>Ten characters, a hyphen, twenty-two characters</h3>
+          <p>
+            The string itself is minted in one function. <code>coder/coderd/apikey/apikey.go:54-60</code> <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/apikey/apikey.go:54-60-->
+<pre><code>	keyID, err := cryptorand.String(10)
+	if err != nil {
+		return database.InsertAPIKeyParams{}, "", xerrors.Errorf("generate API key ID: %w", err)
+	}
+
+	// Length of an API Key secret.
+	keySecret, hashedSecret, err := GenerateSecret(22)</code></pre>
+          <p>
+            Both halves are base62 (<code>coder/cryptorand/strings.go:25-26</code>); the client receives <code>ID-SECRET</code>,
+            33 characters, and the secret carries about 131 bits (22 × log2(62), arithmetic, not a constant in the source). The
+            server keeps one SHA-256 of the secret, no salt, no iterations, compared in constant time
+            (<code>coder/coderd/apikey/apikey.go:157-166</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/apikey/apikey.go:157-166-->
+<pre><code>func ValidateHash(hashedSecret []byte, secret string) bool {
+	hash := HashSecret(secret)
+	return subtle.ConstantTimeCompare(hashedSecret, hash) == 1
+}
+
+// HashSecret is the single function used to hash API key secrets.
+// Use this to ensure a consistent hashing algorithm.
+func HashSecret(secret string) []byte {
+	hash := sha256.Sum256([]byte(secret))
+	return hash[:]</code></pre>
+          <p>
+            For a password that would be wrong; for 131 random bits nobody chose, a salt and a slow hash add nothing. The ID half is
+            not secret; it is the primary key. <code>SplitAPIToken</code> rejects anything but 10 + 22 before any database lookup,
+            then the middleware loads the row as the system actor, coderd's internal identity rather than any user, and checks the
+            hash. Unknown ID and wrong secret are both 401 (<code>coder/coderd/httpmw/apikey.go:978-997</code>,
+            <code>:532-563</code>) <span class="src">from the code</span>.
+            Figure {{fig-p5-token-anatomy}} draws one key three ways: the string the client holds, the row coderd keeps, and the places a request may carry it.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-token-anatomy">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One API key: the string the client holds, the row coderd keeps, and where a request may carry it</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 430" style="min-width: 700px" role="img" aria-label="An API key string is a 10-character ID, a hyphen and a 22-character secret, both base62. The ID is the primary key of the api_keys row. The secret goes through one unsalted SHA-256 into hashed_secret. The row also holds login type, lifetime, expiry, scopes, allow-list, IP and token name. Below, the five places a token is read in priority order: the coder_session_token cookie, which wins, then the coder_session_token query parameter, the Coder-Session-Token header, an Authorization Bearer header, and the access_token query parameter.">
+                <defs>
+                  <marker id="fig-p5-token-anatomy-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p5-token-anatomy-ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="30">The string the client holds</text>
+                <rect x="20" y="44" width="150" height="40" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="95" y="69" text-anchor="middle">10 chars: ID</text>
+                <text class="svg-step" x="182" y="71" text-anchor="middle">-</text>
+                <rect x="194" y="44" width="300" height="40" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="344" y="69" text-anchor="middle">22 chars: secret, ≈131 bits</text>
+                <text class="svg-note" x="20" y="236">base62 from cryptorand Default; 33 characters in all</text>
+
+                <rect x="194" y="140" width="300" height="40" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="344" y="165" text-anchor="middle">sha256.Sum256(secret)</text>
+                <text class="svg-note" x="344" y="198" text-anchor="middle">one hash, no salt, no iterations</text>
+                <line x1="344" y1="84" x2="344" y2="136" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-token-anatomy-ab)"/>
+
+                <text class="svg-lane" x="620" y="30">The api_keys row</text>
+                <rect x="620" y="44" width="440" height="230" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="636" y="70">id               (the 10-char ID)</text>
+                <text class="svg-sub" x="636" y="94">hashed_secret    (32 bytes)</text>
+                <text class="svg-sub" x="636" y="118">login_type       password | github | oidc |</text>
+                <text class="svg-sub" x="636" y="138">                 token | none | oauth2_provider_app</text>
+                <text class="svg-sub" x="636" y="162">lifetime_seconds (default 86400), expires_at</text>
+                <text class="svg-sub" x="636" y="186">scopes  (empty → coder:all)</text>
+                <text class="svg-sub" x="636" y="210">allow_list (empty → *:*)</text>
+                <text class="svg-sub" x="636" y="234">ip_address (/32), token_name, last_used</text>
+                <text class="svg-note" x="636" y="260">login_type decides how the key ages (§02)</text>
+                <path d="M95,84 L95,124 L580,124 L580,70 L612,70" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p5-token-anatomy-ab)"/>
+                <path d="M494,160 L560,160 L560,94 L612,94" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p5-token-anatomy-ab)"/>
+
+                <text class="svg-lane" x="20" y="316">Where a request may carry it, in the order APITokenFromRequest looks</text>
+                <rect x="20" y="332" width="190" height="52" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-num" x="34" y="354">1</text>
+                <text class="svg-sub" x="50" y="354">cookie</text>
+                <text class="svg-sub" x="34" y="374">coder_session_token</text>
+                <rect x="232" y="332" width="190" height="52" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="246" y="354">2</text>
+                <text class="svg-sub" x="262" y="354">query parameter</text>
+                <text class="svg-sub" x="246" y="374">coder_session_token</text>
+                <rect x="444" y="332" width="190" height="52" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="458" y="354">3</text>
+                <text class="svg-sub" x="474" y="354">header</text>
+                <text class="svg-sub" x="458" y="374">Coder-Session-Token</text>
+                <rect x="656" y="332" width="190" height="52" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="670" y="354">4</text>
+                <text class="svg-sub" x="686" y="354">header</text>
+                <text class="svg-sub" x="670" y="374">Authorization: Bearer</text>
+                <rect x="868" y="332" width="190" height="52" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="882" y="354">5</text>
+                <text class="svg-sub" x="898" y="354">query parameter</text>
+                <text class="svg-sub" x="882" y="374">access_token</text>
+                <line x1="210" y1="358" x2="228" y2="358" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-token-anatomy-ak)"/>
+                <line x1="422" y1="358" x2="440" y2="358" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-token-anatomy-ak)"/>
+                <line x1="634" y1="358" x2="652" y2="358" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-token-anatomy-ak)"/>
+                <line x1="846" y1="358" x2="864" y2="358" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-token-anatomy-ak)"/>
+                <text class="svg-note" x="20" y="412">The first non-empty value wins. A stale cookie beats a valid Bearer header.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The client holds the only copy of the secret; the row holds its hash and every property that matters. The order of
+              the five places is fixed, and the cookie comes first. <span class="src">from the code</span>:
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/apikey/apikey.go:54-166</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/httpmw/apikey.go:938-970</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/database/dump.sql:1799-1816</code>.
+            </p>
+          </figure>
+
+          <h3>Five places to look, and the cookie wins</h3>
+          <p>
+            <code>APITokenFromRequest</code> searches five places in a fixed order: the <code>coder_session_token</code> cookie,
+            a <code>coder_session_token</code> query parameter, the <code>Coder-Session-Token</code> header, an
+            <code>Authorization: Bearer</code> header, and an <code>access_token</code> query parameter. The comments call the
+            last two "fallback methods" for RFC 6750 (<code>coder/coderd/httpmw/apikey.go:938-970</code>)
+            <span class="src">from the code</span>. The first non-empty value is the token. A browser that holds a stale cookie
+            and also sends a valid Bearer header is judged by the cookie, not the header <span class="recon">reconstruction</span>.
+            The CLI sends <code>Coder-Session-Token</code>, so in the running example <code>coder create</code> is place 3 and the
+            browser is place 1. On a 401 or 403 the middleware sets an RFC 6750 / RFC 9728 <code>WWW-Authenticate</code> header
+            (<code>httpmw/apikey.go:590</code>, <code>:839-840</code>).
+          </p>
+          <p>
+            Two more checks ride on the key. Tokens of type <code>oauth2_provider_app</code> must match the request's RFC 8707
+            audience, the resource the token was issued for, and a mismatch is a 403 with no detail
+            (<code>httpmw/apikey.go:662-670</code>). A dormant user, a status an enterprise job sets on accounts inactive past a
+            dormancy period (<code>coder/enterprise/coderd/dormancy/</code>), is re-activated by their next authenticated request,
+            because the main API-key middleware carries an <code>ActivateDormantUser</code> hook
+            (<code>coder/coderd/coderd.go:1087</code>); any other non-active status is a 401 (<code>httpmw/apikey.go:673-693</code>)
+            <span class="src">from the code</span>. Validation can run once in an outer <code>PrecheckAPIKey</code> and be reused
+            by the route's <code>ExtractAPIKey</code> (<code>:611-634</code>). The next question is time: when does a key stop
+            working?
+          </p>

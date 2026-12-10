@@ -1,0 +1,121 @@
+          <h2 id="p6-chats"><span class="secnum">{{S}}</span>Coder Agents: the loop in the control plane</h2>
+          <p>
+            For the operator, Coder Agents mean that the agent loop and the model keys now live in coderd. Every coderd replica runs
+            model calls and tool calls for any chat, so coderd's load and its blast radius grow with AI use, and chats exist only
+            while the gateway is enabled. The package behind it is chatd, about 50.7k non-test Go lines, roughly four times the
+            12.9k-line aibridge library <span class="recon">measured here</span> (<code>wc -l</code> over non-test files; no result file kept). It calls models through the in-process gateway
+            under a synthetic per-user key whose secret is thrown away, and reaches <code>my-ws</code> through the tailnet.
+          </p>
+
+          <h3>Four pieces, one of them in every replica</h3>
+          <p>
+            chatd's own architecture note names four pieces (<code>coder/coderd/x/chatd/ARCHITECTURE.md:3-8</code>)
+            <span class="src">from the docs</span>. A <strong>core state machine</strong> defines the valid states and transitions
+            of a chat's committed data. The <strong>API surface</strong> is the browser's HTTP endpoints for chats, messages, the queue, interrupts and tool results. The <strong>chat worker</strong>
+            "lives inside every coderd replica": it acquires chats, calls the LLM, runs tools and commits outcomes through the state
+            machine. The <strong>stream loop</strong> powers the WebSocket the UI reads. It merges committed messages with the
+            parts a worker is still streaming, wakes on pubsub, and connects to whichever replica owns the chat to relay the live
+            parts. The state machine has 13 execution states over three flags: status, queue and archived
+            (<code>ARCHITECTURE.md:56</code>).
+          </p>
+          <p>
+            This is the pattern of the whole collection, again. The chat is rows in Postgres. Pubsub rings the
+            doorbell (<a href="../control-plane/#p1-database">Part 1</a>). Any replica can pick the work up.
+          </p>
+
+          <h3>Calling the model: a key with no secret</h3>
+          <p>
+            chatd does not call Anthropic directly. Its LLM layer is <code>charm.land/fantasy</code>, replaced in
+            <code>go.mod</code> by a Coder fork that carries seven fork-only patches, among them computer use, Responses replay
+            safety, Bedrock region and usage reporting (<code>coder/go.mod:79-105</code>) <span class="src">from the code</span>. The provider client is pointed at an
+            in-process gateway transport with a base URL that does not resolve and a key that is not a key
+            (<code>coder/coderd/x/chatd/model_routing_aibridge.go:25-31</code>):
+          </p>
+          <pre><code>const (
+	aibridgeLocalBaseURL = "http://coder-aibridge"
+	// aibridgePlaceholderAPIKey satisfies fantasy clients that require a
+	// non-empty API key before aibridged resolves the real credential.
+	aibridgePlaceholderAPIKey   = "coder-aibridge"
+	aibridgeDelegatedBYOKMarker = "delegated"
+)</code></pre>
+          <p>
+            aibridged swaps the placeholder for the real credential. This is the "delegated" row of
+            Figure {{fig-p6-headers}}: no header token, an API key ID passed through the request context instead
+            (<code>coder/coderd/aibridged/http.go:60-94</code>), and the same strip-authorize-budget-record path as a request from
+            Claude Code. To attribute the spend, chatd uses one synthetic API key per user, found in <code>api_keys</code> by the
+            name <code>chatd_&lt;owner_id&gt;_session_token</code>, excluding <code>login_type = 'token'</code> rows so it can never
+            pick up a real token a user named the same way. "The generated token is discarded, so the stored key cannot be used as
+            a bearer credential" (<code>ARCHITECTURE.md:12-14</code>). The keys expire after 30 days and are extended in place,
+            under a per-user advisory lock, when less than 24 hours remain (<code>ARCHITECTURE.md:14</code> <span class="src">from the docs</span>; <code>synthetickey.go:51</code>). <a href="../identity-and-scale/#p5-tokens">Part 5</a>
+            explains the <code>api_keys</code> row this reuses.
+          </p>
+
+          <h3>Reaching my-ws: execute over tailnet</h3>
+          <p>
+            The dashboard chat asks to run the tests in <code>my-ws</code>. The model answers with a tool call, and chatd runs it.
+            The built-in tools cover files (<code>read_file</code>, <code>write_file</code>, <code>edit_files</code>), workspaces
+            (<code>create_workspace</code>, <code>start_workspace</code>, <code>stop_workspace</code>), templates, plans, questions
+            and <code>computer</code>. <code>execute</code> describes itself to the model like this
+            (<code>coder/coderd/x/chatd/chattool/execute.go:118-128</code>):
+          </p>
+          <pre><code>
+// ExecuteToolName is the registered name of the execute tool.
+const ExecuteToolName = "execute"
+
+// Execute returns an AgentTool that runs a shell command in the
+// workspace via the agent HTTP API.
+func Execute(options ExecuteOptions) fantasy.AgentTool {
+	return fantasy.NewAgentTool(
+		ExecuteToolName,
+		"Execute a shell command in the workspace. Runs under \"sh -c\" (POSIX). Waits for completion up to the timeout (default 10s, override with the timeout parameter e.g. '30s', '5m'). If the command exceeds the timeout, the response includes a background_process_id; use process_output with that ID to re-attach and wait for the result. Use run_in_background=true for persistent processes (dev servers, file watchers) or when you want to continue other work while the command runs. Never use shell '&amp;' for backgrounding.",
+		func(ctx context.Context, args ExecuteArgs, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {</code></pre>
+          <p>
+            So <code>go test ./...</code> runs under <code>sh -c</code> in <code>my-ws</code>, waits up to ten seconds by default,
+            and otherwise hands back a <code>background_process_id</code> to re-attach to. The call goes from the worker's replica
+            over the tailnet to the agent's HTTP API, the same tunnel the developer's IDE uses
+            (<a href="../agent-and-network/#p3-surface">Part 3</a> has the agent's listeners). Inside the workspace,
+            <code>agent/agentchat</code> tags the agent's logs with the originating chat ID, and ancestor chat IDs for subagents,
+            read from request headers (<code>coder/agent/agentchat/headers.go:12-35</code>). <code>agent/x/agentmcp</code> proxies the
+            tools of a workspace <code>.mcp.json</code> for chats (<code>coder/agent/x/agentmcp/api.go:14-17</code>)
+            <span class="src">from the code</span>. None of this ran or could be observed here.
+          </p>
+          <p>
+            Who a tool call acts as was not traced end to end. chatd reads and writes its own rows as a dedicated system actor,
+            <code>dbauthz.AsChatd</code> (<code>coder/coderd/x/chatd/context_hydration.go:46</code>), while the template and workspace
+            start, stop and create tools switch to the chat owner's RBAC subject (<code>chattool/listtemplates.go:436-443</code>,
+            called from <code>startworkspace.go:144</code>). Whether the dial into
+            <code>my-ws</code> is checked against the owner's permissions was not established here.
+          </p>
+          <p>
+             Community licences allow "up to five concurrently active agents deployment-wide", and
+            AI Premium meters "Agent Time", the cumulative duration of model invocations
+            (<code>coder/docs/ai-coder/agents/licensing-usage.md:9</code>, <code>:22</code>) <span class="src">from the docs</span>. Where the five-agent limit is
+            enforced in code was not found.
+          </p>
+
+          <h3>Coder as an MCP server, and the routes twice</h3>
+          <p>
+             coderd exposes itself as an MCP server named "Coder" over Streamable HTTP at
+            <code>/api/experimental/mcp/http</code>, gated by the <code>oauth2</code> and <code>mcp-server-http</code> experiments
+            (<code>coder/coderd/mcp/mcp.go:19-20</code>; <code>coder/coderd/coderd.go:1395-1402</code>). It is stateless: no
+            <code>Mcp-Session-Id</code>, 405 for GET and DELETE, and plain JSON instead of SSE "because Coder tools emit no
+            notifications" (<code>mcp.go:48-56</code>) <span class="src">from the code</span>. The endpoint dates from 2025-07-03 (v2.25.0; <span class="recon">measured here</span>, <code>git log</code>). Among its tools is
+            <code>coder_report_task</code> (<code>coder/codersdk/toolsdk/toolsdk.go:28</code>), the route by which an agent
+            reports status links back to the dashboard. Those links are the subject of an app-link advisory, kept with
+            Part 4's (<a href="#D139">D139</a>).
+          </p>
+          <p>
+            The chat API itself is registered twice, under <code>/api/experimental</code> and under <code>/api/v2</code>
+            (<code>coder/coderd/coderd.go:1393</code>, <code>:1449</code>) (<a href="#D179">D179</a>, class E;
+            <a href="../control-plane/#p1-request">Part 1</a> has the two API trees). The aibridge README still calls a separate
+            gateway process "planned for the future" and links a line number that has moved. Meanwhile the pinned docs describe
+            standalone gateway replicas that connect back over <code>/ai-gateway/serve</code> (<a href="#D169">D169</a>, class C).
+          </p>
+          <p>
+            <strong>Since the pin.</strong> Three dated changes, from release notes and advisories, not re-read in code. v2.37.9 (2026-10-30) confined
+            <code>read_skill_file</code> to the skill directory: at the pin the tool could follow symlinks out of it
+            (GHSA-hm3r-4cg2-22xx, low; <a href="#D180">D180</a>, class B; advisory, not reproduced). v2.38.0 removed the
+            <code>/api/experimental</code> chat mounts (#29548). It also requires <code>--mcp-allowed-private-cidrs</code> before
+            chats can use MCP servers on internal networks (#28242). v2.40.0 (2026-12-01) added queued messages and steering, and
+            computer use as an experiment.
+          </p>

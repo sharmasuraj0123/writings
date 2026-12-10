@@ -1,0 +1,252 @@
+          <h2 id="p6-mitm-firewall"><span class="secnum">{{S}}</span>Around the gateway: the MITM proxy and Agent Firewall</h2>
+          <p>
+            Not every client lets you change its base URL. For those, Coder ships an HTTPS man-in-the-middle proxy that decrypts
+            only the hosts of the configured providers and lands in the same gateway handler. And not every agent can be trusted with the
+            network. For those, the Agent Firewall wraps an external jail, its licence gate is advisory, and its audit trail drops
+            records under load.
+          </p>
+
+          <h3>The MITM proxy: decrypt the provider hosts, tunnel the rest</h3>
+          <p>
+            <code>aibridgeproxyd</code> was first committed on 2025-12-29 (v2.30.0; <span class="recon">measured here</span> by <code>git log --reverse</code>). It is built on <code>elazarl/goproxy</code>
+            (<code>coder/enterprise/aibridgeproxyd/aibridgeproxyd.go:118-123</code>). The file names three known hosts as constants,
+            <code>api.anthropic.com</code>, <code>api.openai.com</code> and <code>api.individual.githubcopilot.com</code>
+            (<code>:36-40</code>), but the set it decrypts is not fixed. It is derived from the base URLs of the configured
+            providers and rebuilt on every Reload, and until the first Reload nothing is decrypted (<code>:243-246</code>,
+            <code>:349-352</code>). A client in <code>my-ws</code> with <code>HTTPS_PROXY</code> pointed at it opens a CONNECT for
+            each host it wants. Which CONNECTs get decrypted is decided by the order handlers are registered
+            (<code>coder/enterprise/aibridgeproxyd/aibridgeproxyd.go:431-444</code>) <span class="src">from the code</span>:
+          </p>
+          <pre><code>	// Apply MITM with authentication only to provider hosts. The host
+	// list is loaded from the atomic router on every CONNECT so a
+	// Reload while inflight requests are in progress takes effect on
+	// the next CONNECT without touching the already-MITM'd ones.
+	proxy.OnRequest(srv.mitmHostsCondition()).HandleConnectFunc(
+		// Extract Coder token from proxy authentication to forward to aibridged.
+		srv.authMiddleware,
+	)
+
+	// Tunnel CONNECT requests for non-provider-host domains directly to their destination.
+	// goproxy calls handlers in registration order: this must come after the MITM handler
+	// so it only handles requests that weren't matched as provider hosts.
+	proxy.OnRequest().HandleConnectFunc(srv.tunneledMiddleware)
+</code></pre>
+          <p>
+            Figure {{fig-p6-mitm-tree}} follows one CONNECT. For a provider host, the proxy authenticates the user from
+            <code>Proxy-Authorization</code>, and missing or bad credentials get a 407 with realm <code>"Coder AI Gateway Proxy"</code>
+            (<code>:675-687</code>, <code>:52-55</code>). It decrypts with a CA that goproxy holds as a process global, so it is
+            loaded once per process (<code>:58-63</code>). Each decrypted request is checked again against the live provider router.
+            A tunnel that outlives a provider's removal falls back to passthrough rather than gateway routing (<code>:933-957</code>).
+            Then the request is rewritten to <code>&lt;gatewayURL&gt;/&lt;provider&gt;/&lt;original path&gt;</code>
+            (<code>:985</code>), and from there it is the request of Figure {{fig-p6-gateway-request}}. goproxy's default transport
+            skips TLS verification. Coder overrides it, so forwarded traffic is verified (<code>:319</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The proxy is off unless <code>--ai-gateway-proxy-enabled</code> is set, and then it refuses to start without a CA:
+            <code>--ai-gateway-proxy-cert-file</code> and <code>--ai-gateway-proxy-key-file</code>
+            (<code>coder/codersdk/deployment.go:2178</code>, <code>:2228</code>, <code>:2238</code>;
+            <code>aibridgeproxyd.go:283-286</code>). coderd hands the CA certificate to clients at
+            <code>/api/v2/ai-gateway/proxy/ca-cert.pem</code>, behind API-key authentication
+            (<code>coder/enterprise/coderd/coderd.go:315</code>; <code>aibridgeproxyd.go:1160-1175</code>)
+            <span class="src">from the code</span>. How a template puts it into the trust store of <code>my-ws</code> was not
+            traced. Because the CA is loaded once into a process global, rotating it should mean restarting coderd; that is read
+            from the code, not tried.
+          </p>
+
+          <figure class="figure wide" id="fig-p6-mitm-tree">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One CONNECT through aibridgeproxyd: provider hosts are decrypted and rewritten into the gateway, everything else is a tunnel</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 380" style="min-width: 700px" role="img" aria-label="Decision tree. CONNECT host:443 from a client in my-ws. Is the host one of the configured providers' hosts (the code names api.anthropic.com, api.openai.com and api.individual.githubcopilot.com as known hosts)? No: tunnel untouched; a private or reserved IP gets 403 unless it is in --ai-gateway-proxy-allowed-private-cidrs (empty by default); any other dial error gets a generic 502. Yes: check Proxy-Authorization, missing or invalid gives 407; decrypt with the process-global CA; re-check the live router, a removed provider becomes passthrough; rewrite to gateway URL plus provider plus path; then the same handler as the direct gateway request.">
+                <defs>
+                  <marker id="fig-p6-mitm-tree-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <rect x="20" y="150" width="190" height="60" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="172" class="svg-step">CONNECT host:443</text>
+                <text x="32" y="192" class="svg-sub">client in my-ws</text>
+                <rect x="250" y="150" width="190" height="60" rx="4" fill="#f7f7f5" stroke="#252525"/>
+                <text x="262" y="172" class="svg-step">provider host?</text>
+                <text x="262" y="192" class="svg-sub">configured providers</text>
+                <path d="M210,180 L246,180" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p6-mitm-tree-c)"/>
+
+                <text x="480" y="30" class="svg-lane">NO · TUNNEL, NOT DECRYPTED</text>
+                <rect x="480" y="42" width="270" height="44" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="492" y="62" class="svg-step">tunnel bytes untouched</text>
+                <text x="492" y="78" class="svg-sub">registered second</text>
+                <rect x="770" y="42" width="290" height="44" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="782" y="62" class="svg-step">private IP → 403</text>
+                <text x="782" y="78" class="svg-sub">unless in allowed-private-cidrs</text>
+                <rect x="770" y="96" width="290" height="40" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="782" y="121" class="svg-step">other dial error → generic 502</text>
+                <path d="M345,150 C345,70 420,64 476,64" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p6-mitm-tree-c)"/>
+                <path d="M750,64 L766,64" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p6-mitm-tree-c)"/>
+
+                <text x="480" y="226" class="svg-lane">YES · MITM</text>
+                <rect x="480" y="238" width="180" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="492" y="258" class="svg-step">Proxy-Authorization</text>
+                <text x="492" y="276" class="svg-sub">bad or none → 407</text>
+                <rect x="680" y="238" width="170" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="692" y="258" class="svg-step">decrypt</text>
+                <text x="692" y="276" class="svg-sub">process-global CA</text>
+                <rect x="870" y="238" width="190" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="882" y="258" class="svg-step">live router re-check</text>
+                <text x="882" y="276" class="svg-sub">removed → passthrough</text>
+                <rect x="680" y="314" width="380" height="50" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="692" y="334" class="svg-step">rewrite to &lt;gateway&gt;/&lt;provider&gt;/&lt;path&gt;</text>
+                <text x="692" y="352" class="svg-sub">same handler as the direct request</text>
+                <path d="M345,210 C345,270 420,266 476,266" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p6-mitm-tree-c)"/>
+                <path d="M660,266 L676,266" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p6-mitm-tree-c)"/>
+                <path d="M850,266 L866,266" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p6-mitm-tree-c)"/>
+                <path d="M965,294 L965,310" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p6-mitm-tree-c)"/>
+              </svg>
+            </div>
+            <p class="figure-caption">A <span class="recon">reconstruction</span> from <code>coder/enterprise/aibridgeproxyd/aibridgeproxyd.go:36-63</code>, <code>:397-444</code>, <code>:675-687</code>, <code>:933-985</code>. The private-IP block has an escape hatch, <code>--ai-gateway-proxy-allowed-private-cidrs</code>, empty by default (<code>coder/codersdk/deployment.go:2276-2285</code>).</p>
+          </figure>
+          <p>
+            Every other CONNECT is tunnelled untouched. Tunnels to private or reserved IPs are refused with 403, and other dial
+            failures return a generic 502 so internal errors do not leak (<code>:397-427</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>Agent Firewall: a jail the coder repo does not contain</h3>
+          <p>
+            Agent Firewall, formerly "Agent Boundaries", is a process-level firewall for terminal agents, sold under AI
+            Governance with a Premium licence (<code>coder/docs/ai-coder/agent-firewall/index.md:3-15</code>). The firewall itself
+            is not in the coder repository. <code>coder agent-firewall</code> wraps <code>github.com/coder/boundary</code>, v0.10.0
+            at the pin, and adds a licence check (<code>coder/enterprise/cli/boundary.go:10</code>, <code>:61-66</code>;
+            <code>coder/go.mod:535</code>) <span class="src">from the code</span>. Policy is a YAML allowlist of <code>key=value</code> rules over domain, method and
+            path. <code>domain=x</code> includes subdomains; <code>domain=*.x</code> excludes the apex. There are two jails:
+            <code>nsjail</code>, the default, with Linux namespaces and iptables, and <code>landjail</code>, on Linux Landlock (V4) access control, for
+            places without namespace capabilities. By default the jail answers DNS with a dummy server, and the docs warn that
+            <code>use_real_dns</code> allows DNS exfiltration <span class="src">from the docs</span>.
+          </p>
+          <p>
+            Boundary runs the target by re-executing itself with <code>CHILD=true</code>, and the licence check steps aside for
+            that child (<code>coder/enterprise/cli/boundary.go:70-79</code>):
+          </p>
+          <pre><code>	// Wrap the handler to check for FeatureBoundary entitlement.
+	originalHandler := cmd.Handler
+	cmd.Handler = func(inv *serpent.Invocation) error {
+		// Boundary re-executes itself with CHILD=true to run the target process
+		// inside a jailed network namespace. Skip the license check for child
+		// processes since the parent already verified entitlement.
+		if isChild() {
+			return originalHandler(inv)
+		}
+</code></pre>
+          <p>
+            <code>isChild()</code> is <code>os.Getenv("CHILD") == "true"</code> (<code>:15-17</code>). Anyone can set it. The
+            check is client-side and boundary is open source, so the licence gate is advisory, not a security boundary
+            (<a href="#D171">D171</a>, class D). The jail itself is a separate question. Nothing here says it is weak.
+          </p>
+
+          <p>
+            The firewall and the gateway meet in two headers. A jailed request that reaches the gateway can carry
+            <code>X-Coder-Agent-Firewall-Session-Id</code> and <code>X-Coder-Agent-Firewall-Sequence-Number</code>, a per-session
+            counter that only grows (<code>coder/coderd/aibridge/aibridge.go:23-31</code>). The gateway stores both on the
+            interception row and refuses a partial or malformed pair with 400, so a model call can be joined to the network log
+            of the process that made it. The constants' comments say Agent Firewall injects them; boundary's code was not read, so since which version is not settled. The headers and the 400 are <span class="src">from the code</span>.
+          </p>
+
+          <h3>The audit trail drops under load</h3>
+          <p>
+            Figure {{fig-p6-firewall-path}} follows one jailed request and its audit record. The record goes to a Unix socket the
+            agent serves, <code>$TMPDIR/boundary-audit.sock</code> by default (<code>coder/agent/boundarylogproxy/proxy.go:37-40</code>).
+            Frames have a 32-bit header, an 8-bit tag and a 24-bit length, and a protobuf payload capped at 32 KiB
+            (<code>codec/codec.go:24-49</code>) <span class="src">from the code</span>. The agent queues batches in a channel of 100 and drops when it is full
+            (<code>coder/agent/boundarylogproxy/proxy.go:213-222</code>):
+          </p>
+          <pre><code>func (s *Server) bufferLogs(ctx context.Context, req *agentproto.ReportBoundaryLogsRequest) {
+	select {
+	case s.logs &lt;- req:
+	default:
+		s.logger.Warn(ctx, "dropping boundary logs, buffer full",
+			slog.F("log_count", len(req.Logs)))
+		s.metrics.batchesDropped.WithLabelValues(droppedReasonBufferFull).Inc()
+		s.metrics.logsDropped.WithLabelValues(droppedReasonBufferFull).Add(float64(len(req.Logs)))
+	}
+}</code></pre>
+          <p>
+            coderd rejects batches over 1,000 entries and creates a boundary session lazily on the first batch with a valid session
+            ID. Old clients without one are logged but not persisted (<code>coder/coderd/agentapi/boundary_logs.go:19</code>,
+            <code>:66-100</code>) <span class="src">from the code</span>. The firewall's audit trail is lossy by design (<a href="#D175">D175</a>, class D).
+          </p>
+          <p>
+            This workspace's own agent shows one more wrinkle. It is <strong>v2.36.4, older than the pin</strong>. Its socket exists
+            and is listening, and <code>agent_boundary_log_proxy_batches_forwarded_total</code> reads 0
+            (<code>lab/results/ai-agents/live_agent.out</code>) <span class="recon">observed here</span>. The metric's HELP text says
+            "Compare with batches_dropped_total to compute a drop rate", but <code>batches_dropped_total</code> is not exported. A
+            labelled counter with no observations has no series, so a drop-rate query returns no data rather than 0. No firewall
+            runs here, so nothing has been forwarded or dropped.
+          </p>
+
+          <figure class="figure wide" id="fig-p6-firewall-path">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">A jailed request goes out through boundary's proxy; its audit record comes back through a 100-slot buffer that drops when full</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 420" style="min-width: 700px" role="img" aria-label="Top row: the jailed process (nsjail or landjail, dummy DNS) sends HTTP to boundary's proxy, which forwards allowed hosts, or to the AI Gateway with the firewall session and sequence headers; a denied request gets a response that was not traced. Bottom row: boundary's proxy writes audit frames with an 8-bit tag and 24-bit length, up to 32 KiB, go to boundary-audit.sock, then into the agent's 100-slot buffer, with a drop arrow labelled buffer_full; then over the agent API to coderd, which accepts at most 1,000 entries per batch and creates the session row lazily, then Postgres. An inset for the live agent here, v2.36.4: forwarded 0, dropped counter absent.">
+                <defs>
+                  <marker id="fig-p6-firewall-path-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p6-firewall-path-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p6-firewall-path-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">REQUEST PATH (INSIDE MY-WS)</text>
+                <rect x="20" y="40" width="230" height="64" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="32" y="60" class="svg-step">jailed agent process</text>
+                <text x="32" y="78" class="svg-sub">nsjail (default) or landjail</text>
+                <text x="32" y="94" class="svg-sub">dummy DNS</text>
+                <rect x="290" y="40" width="230" height="64" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="302" y="60" class="svg-step">boundary HTTP proxy</text>
+                <text x="302" y="78" class="svg-sub">YAML allowlist</text>
+                <text x="302" y="94" class="svg-sub">domain · method · path</text>
+                <rect x="560" y="30" width="230" height="40" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="572" y="55" class="svg-step">allowed hosts</text>
+                <rect x="560" y="80" width="230" height="40" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="572" y="98" class="svg-step">AI Gateway</text>
+                <text x="572" y="113" class="svg-sub">+ session-id, sequence</text>
+                <path d="M250,72 L286,72" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-d)"/>
+                <path d="M520,64 L556,52" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-d)"/>
+                <path d="M520,82 L556,98" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-d)"/>
+
+                <text x="20" y="170" class="svg-lane">AUDIT PATH</text>
+                <rect x="20" y="186" width="170" height="64" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="32" y="206" class="svg-step">audit frames</text>
+                <text x="32" y="224" class="svg-sub">tag 8 bit + len 24 bit</text>
+                <text x="32" y="240" class="svg-sub">payload ≤ 32 KiB</text>
+                <rect x="220" y="186" width="190" height="64" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="232" y="206" class="svg-step">boundary-audit.sock</text>
+                <text x="232" y="224" class="svg-sub">$TMPDIR, served by</text>
+                <text x="232" y="240" class="svg-sub">the coder agent</text>
+                <rect x="440" y="186" width="190" height="64" rx="4" fill="#f7e3c8" stroke="#d98226" stroke-width="2"/>
+                <text x="452" y="206" class="svg-step">buffer of 100</text>
+                <text x="452" y="224" class="svg-sub">non-blocking send</text>
+                <rect x="660" y="186" width="190" height="64" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="672" y="206" class="svg-step">coderd agent API</text>
+                <text x="672" y="224" class="svg-sub">≤ 1,000 per batch</text>
+                <text x="672" y="240" class="svg-sub">session row lazily</text>
+                <rect x="880" y="186" width="180" height="64" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="892" y="206" class="svg-step">Postgres</text>
+                <text x="892" y="224" class="svg-sub">boundary sessions, logs</text>
+                <path d="M340,104 L120,182" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-d)"/>
+                <text x="248" y="150" class="svg-note">boundary writes audit</text>
+                <path d="M470,104 L470,136" stroke="#ad4b43" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-r)"/>
+                <text x="480" y="134" class="svg-sub">denied → response not traced</text>
+                <path d="M190,218 L216,218" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-d)"/>
+                <path d="M410,218 L436,218" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-d)"/>
+                <path d="M630,218 L656,218" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-d)"/>
+                <path d="M850,218 L876,218" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-d)"/>
+                <path d="M535,250 L535,300" stroke="#ad4b43" stroke-width="1.5" fill="none" marker-end="url(#fig-p6-firewall-path-r)"/>
+                <text x="548" y="290" class="svg-sub">full → dropped, reason buffer_full</text>
+                <text x="660" y="272" class="svg-note">no session ID: logged, not stored</text>
+
+                <rect x="20" y="320" width="560" height="80" rx="6" fill="#ece6f3" stroke="#765b98" stroke-dasharray="4 3"/>
+                <text x="34" y="342" class="svg-lane">THIS WORKSPACE · LIVE AGENT v2.36.4 (OLDER THAN THE PIN)</text>
+                <text x="34" y="364" class="svg-sub">audit socket at its default path, listening</text>
+                <text x="34" y="384" class="svg-sub">batches_forwarded_total 0 · batches_dropped_total absent</text>
+              </svg>
+            </div>
+            <p class="figure-caption">Mechanism <span class="src">from the code</span>: <code>coder/agent/boundarylogproxy/proxy.go:23-40</code>, <code>:213-222</code>, <code>codec/codec.go:24-49</code>, <code>coder/coderd/agentapi/boundary_logs.go:19-100</code>. Boundary's own code was not read: the audit arrow starts at its proxy, which runs outside the jail, and what a denied request receives was not traced. The inset is <span class="recon">observed here</span> on agent v2.36.4, older than the pin; no firewall ran.</p>
+          </figure>

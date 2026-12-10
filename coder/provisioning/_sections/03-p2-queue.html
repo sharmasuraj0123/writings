@@ -1,0 +1,220 @@
+          <h2 id="p2-queue"><span class="secnum">{{S}}</span>A row in a queue: SKIP LOCKED, tags and the Acquirer</h2>
+          <p>
+            The job is now a pending row in <code>provisioner_jobs</code>. Coder has no separate queue service. Postgres is
+            the queue, and the claim is one SQL statement. What sits in front of that statement, in coderd's memory, decides
+            when a daemon runs it.
+          </p>
+          <h3>Who is waiting</h3>
+          <p>
+            A provisioner daemon is the same <code>coder</code> binary running the job loop. By default coderd starts three
+            inside its own process, connected over an in-memory pipe carrying dRPC (a small gRPC-style RPC library) (<code>CODER_PROVISIONER_DAEMONS</code>,
+            <code>coder/codersdk/deployment.go:3235-3240</code>). External daemons, from <code>coder provisioner start</code>,
+            connect to <code>/api/v2/organizations/{organization}/provisionerdaemons/serve</code>: a WebSocket with
+            compression off, multiplexed with yamux (many streams over one connection), carrying dRPC. They must send a provisionerd API version that validates
+            against 1.18 (<code>coder/enterprise/coderd/provisionerdaemons.go:158</code>, <code>:253-329</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Five names recur from here on. <code>provisionerd</code> is the daemon loop that claims jobs;
+            <code>provisionerdserver</code> is coderd's side of that API. A <em>runner</em> drives one claimed job.
+            <code>provisioner/terraform</code> is the plugin that runs the <code>terraform</code> binary; the runner talks to
+            it over one <code>Provisioner.Session</code> stream. In built-in and external daemons alike the plugin is a
+            goroutine in the same process, reached over an in-memory pipe, and <code>terraform</code> is its child process
+            (<code>coder/cli/server.go:1725-1748</code>; <code>coder/enterprise/cli/provisionerdaemonstart.go:175-186</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            An external daemon authenticates one of three ways, each mapped to a fixed pseudo key ID: a provisioner key, whose
+            tags come from the key and cannot be overridden by the request; a pre-shared key, default organization only and
+            marked deprecated in favour of <code>--key</code>; or a user token. Built-in daemons are ID …0001
+            (<code>:69-148</code>). Provisioner keys are 43-character secrets stored as SHA-256 hashes and sent in the
+            <code>Coder-Provisioner-Daemon-Key</code> header. The comparison helper, <code>provisionerkey.Compare</code>,
+            returns true when the hashes <em>differ</em>; the middleware uses it correctly as a rejection test, so only the
+            name is inverted (<a href="../ai-and-project/#D58">D58</a>, class D). Deleting a key ends live sessions: coderd
+            listens for the deletion, re-checks after subscribing, and re-checks on every one-minute heartbeat.
+          </p>
+          <p>
+            Each daemon holds one <code>AcquireJobWithCancel</code> stream open and waits on it
+            (<code>coder/provisionerd/proto/provisionerd.proto:170-203</code>). On graceful shutdown it sends
+            <code>CancelAcquire</code>, and an empty job ID in the answer means the cancel won.
+          </p>
+          <h3>The claim</h3>
+          <p>
+            When a daemon is allowed to look, coderd runs <code>AcquireProvisionerJob</code>. The excerpt is
+            <code>coder/coderd/database/queries/provisionerjobs.sql:14-37</code>:
+          </p>
+<pre><code>WHERE
+	id = (
+		SELECT
+			id
+		FROM
+			provisioner_jobs AS potential_job
+		WHERE
+			potential_job.started_at IS NULL
+			AND potential_job.completed_at IS NULL
+			AND potential_job.organization_id = @organization_id
+			-- Ensure the caller has the correct provisioner.
+			AND potential_job.provisioner = ANY(@types :: provisioner_type [ ])
+			-- elsewhere, we use the tagset type, but here we use jsonb for backward compatibility
+			-- they are aliases and the code that calls this query already relies on a different type
+			AND provisioner_tagset_contains(@provisioner_tags :: jsonb, potential_job.tags :: jsonb)
+		ORDER BY
+			-- Ensure that human-initiated jobs are prioritized over prebuilds.
+			potential_job.initiator_id = 'c42fdf75-3097-471c-8c33-fb52454d81c0'::uuid ASC,
+			potential_job.created_at ASC
+		FOR UPDATE
+		SKIP LOCKED
+		LIMIT
+			1
+	) RETURNING *;</code></pre>
+          <p>
+            <code>FOR UPDATE SKIP LOCKED LIMIT 1</code> lets any number of claimers run this at once: each locks one row and
+            passes over rows another transaction holds. The outer <code>UPDATE</code> sets <code>started_at</code> and
+            <code>worker_id</code> in the same statement, so a claimed row is never pending again. The order is humans first,
+            then oldest first. Jobs started by the prebuilds system user, <code>c42fdf75-…</code>, sort after every human
+            job however old they are <span class="src">from the code</span>. That ordering arrived in v2.25.0; the in-memory
+            Acquirer described next dates from v2.2.0 and provisioner keys from v2.14.0 (from <code>git blame</code> and <code>git log</code> on the
+            pinned tree).
+          </p>
+          <p>
+            Tags decide which daemons may take which jobs. Every tag set carries <code>scope</code> and <code>owner</code>; a
+            missing scope becomes <code>organization</code> with an empty owner
+            (<code>coder/provisionersdk/provisionertags.go:23-43</code>). The match is a Postgres function. The excerpt is
+            <code>coder/coderd/database/dump.sql:1393-1398</code>:
+          </p>
+<pre><code>	RETURN CASE
+		-- Special case for untagged provisioners, where only an exact match should count
+		WHEN job_tags::jsonb = '{"scope": "organization", "owner": ""}'::jsonb THEN job_tags::jsonb = provisioner_tags::jsonb
+		-- General case
+		ELSE job_tags::jsonb &lt;@ provisioner_tags::jsonb
+	END;</code></pre>
+          <p>
+            A tagged job runs on any daemon whose tags are a superset of the job's. An untagged job runs only on an
+            exactly-untagged daemon, so a daemon tagged <code>env=x</code> never picks up ordinary work by accident.
+          </p>
+          <p>
+            Two guards sit around the statement. For a daemon that authenticated with a deletable provisioner key, the claim
+            runs in a transaction that first takes a share lock on the key's row, so no job can be claimed after the key is
+            deleted (<code>coder/coderd/provisionerdserver/acquirer.go:121-147</code>). And if preparing a claimed job fails,
+            coderd marks it completed with an error on a fresh background context, rather than leaving it claimed until the
+            reaper finds it (<code>coder/coderd/provisionerdserver/provisionerdserver.go:603-629</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <h3>The Acquirer: one query per domain</h3>
+          <p>
+            Waiting daemons do not poll Postgres. coderd's Acquirer groups them into domains keyed by organization,
+            provisioner types and tags. Only one waiter per domain queries at a time; the rest sleep until a posting on
+            <code>provisioner_job_posted</code> arrives or the domain's 30-second backup poll fires. The comment says the poll
+            exists so that jobs are not stuck if the service that created them crashes before publishing
+            (<code>coder/coderd/provisionerdserver/acquirer.go:29</code>, <code>:42-53</code>)
+            <span class="src">from the code</span>. The old poll-interval flags still exist and are "Deprecated and ignored".
+            If pubsub reports dropped messages, every domain is woken.
+          </p>
+          <p>
+            A posting wakes exactly one domain: the first in the Acquirer's map whose <code>contains</code> test passes. The
+            excerpt is <code>coder/coderd/provisionerdserver/acquirer.go:506-525</code>:
+          </p>
+<pre><code>func (d domain) contains(p provisionerjobs.JobPosting) bool {
+	// If the organization ID is 'uuid.Nil', this is a legacy job posting.
+	// Ignore this check in the legacy case.
+	if p.OrganizationID != uuid.Nil &amp;&amp; p.OrganizationID != d.organizationID {
+		return false
+	}
+	if !slices.Contains(d.pt, p.ProvisionerType) {
+		return false
+	}
+	for k, v := range p.Tags {
+		dv, ok := d.tags[k]
+		if !ok {
+			return false
+		}
+		if v != dv {
+			return false
+		}
+	}
+	return true
+}</code></pre>
+          <p>
+            This is a plain subset test. It does not have the SQL function's untagged special case. An untagged job's tags,
+            <code>{scope: organization, owner: ""}</code>, are a subset of a daemon tagged <code>env=x</code>, so the posting
+            can wake that domain. With no <code>env=x</code> job pending, its query finds nothing it may claim, and the untagged domain sleeps on until its
+            30-second poll. The domains live in a Go map, so which matching domain is tried first is not fixed
+            <span class="recon">reconstruction</span>. The code is confirmed; the latency is plausible and was not measured
+            (<a href="../ai-and-project/#D45">D45</a>, class A, unchanged on main). Figure {{fig-p2-queue}} draws both
+            halves.
+          </p>
+          <p>
+            The running example does not meet this. The three built-in daemons are untagged and so is the docker template,
+            so a default install has a single domain and every posting wakes it. The gap opens only when tagged and untagged
+            daemons share an organization <span class="recon">reconstruction</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-queue">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The queue is a table; the Acquirer decides who queries it, and when</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 440" style="min-width: 700px" role="img" aria-label="Left: pending rows of provisioner_jobs in claim order. Three human jobs come first, oldest first; the first is row-locked by another claim and skipped; two prebuild jobs sort last although they are older. Right: the Acquirer in coderd memory with two domains, one untagged holding three built-in daemons of which one holds the query token, and one tagged env=x with one external daemon. A posting for an untagged job passes the plain subset test for the tagged domain and can wake it, though that domain's SQL claim cannot take the job; the untagged domain waits for its 30 second backup poll.">
+                <defs>
+                  <marker id="fig-p2-queue-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-queue-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">PROVISIONER_JOBS, PENDING, IN CLAIM ORDER</text>
+                <text x="32" y="56" class="svg-lane">INITIATOR</text>
+                <text x="170" y="56" class="svg-lane">CREATED</text>
+                <text x="280" y="56" class="svg-lane">TAGS</text>
+                <rect x="20" y="66" width="470" height="34" rx="3" fill="#deded9" stroke="#b8b8b1"/>
+                <text x="32" y="88" class="svg-step">alice</text><text x="170" y="88" class="svg-sub">09:00:03</text><text x="280" y="88" class="svg-sub">untagged</text>
+                <text x="370" y="88" class="svg-note">locked: skipped</text>
+                <rect x="20" y="104" width="470" height="34" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="126" class="svg-step">bob</text><text x="170" y="126" class="svg-sub">09:00:05</text><text x="280" y="126" class="svg-sub">untagged</text>
+                <text x="370" y="126" class="svg-note">claimed next</text>
+                <rect x="20" y="142" width="470" height="34" rx="3" fill="#ffffff" stroke="#deded9"/>
+                <text x="32" y="164" class="svg-step">carol</text><text x="170" y="164" class="svg-sub">09:00:07</text><text x="280" y="164" class="svg-sub">env=y</text>
+                <rect x="20" y="180" width="470" height="34" rx="3" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="32" y="202" class="svg-sub">prebuilds user</text><text x="170" y="202" class="svg-sub">08:59:50</text><text x="280" y="202" class="svg-sub">untagged</text>
+                <text x="370" y="202" class="svg-note">older, sorted last</text>
+                <rect x="20" y="218" width="470" height="34" rx="3" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="32" y="240" class="svg-sub">prebuilds user</text><text x="170" y="240" class="svg-sub">08:59:58</text><text x="280" y="240" class="svg-sub">untagged</text>
+                <text x="32" y="278" class="svg-sub">ORDER BY initiator = prebuilds ASC, created_at ASC</text>
+                <text x="32" y="296" class="svg-sub">FOR UPDATE SKIP LOCKED LIMIT 1, then SET started_at, worker_id</text>
+                <text x="32" y="324" class="svg-sub">untagged job: exact match only</text>
+                <text x="32" y="342" class="svg-sub">tagged job: job tags &lt;@ daemon tags</text>
+
+                <text x="600" y="26" class="svg-lane">ACQUIRER, IN CODERD MEMORY</text>
+                <rect x="600" y="44" width="480" height="92" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="614" y="66" class="svg-step">domain: org, terraform, untagged</text>
+                <text x="614" y="84" class="svg-sub">3 built-in daemons wait here</text>
+                <circle cx="626" cy="110" r="9" fill="#d98226"/><circle cx="656" cy="110" r="9" fill="#ffffff" stroke="#367f59"/><circle cx="686" cy="110" r="9" fill="#ffffff" stroke="#367f59"/>
+                <text x="706" y="114" class="svg-sub">one holds the query token</text>
+                <text x="900" y="84" class="svg-note">no wake-up:</text>
+                <text x="900" y="100" class="svg-note">waits for the 30 s poll</text>
+                <rect x="600" y="166" width="480" height="76" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="614" y="188" class="svg-step">domain: org, terraform, env=x</text>
+                <text x="614" y="206" class="svg-sub">1 external daemon</text>
+                <text x="614" y="228" class="svg-sub">woken; its SQL claim finds nothing</text>
+                <path d="M600,100 L520,100 L520,121 L494,121" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p2-queue-ctl)"/>
+                <text x="528" y="92" class="svg-sub">claim</text>
+                <text x="528" y="114" class="svg-sub">at poll</text>
+                <rect x="600" y="306" width="480" height="52" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="614" y="328" class="svg-step">NOTIFY provisioner_job_posted</text>
+                <text x="614" y="346" class="svg-sub">{organization_id, type, tags: untagged}</text>
+                <path d="M840,306 L840,246" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p2-queue-state)"/>
+                <text x="852" y="284" class="svg-sub">plain subset test passes:</text>
+                <text x="852" y="300" class="svg-sub">wakes one domain (D45)</text>
+                <text x="600" y="392" class="svg-note">Dropped pubsub messages wake every domain. Rows and times are illustrative.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The claim order and the tag rule are in SQL; the wake-up rule is in Go, and the two disagree about untagged
+              jobs. The cost is latency, bounded by the 30-second poll, not a lost job. Mechanism
+              <span class="src">from the code</span>; the rows are a <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <p>
+            One shortcut skips the queue. Deleting a workspace when no eligible provisioner has been seen for 90 seconds
+            completes the job inside the build transaction and marks the workspace deleted without running Terraform, so
+            that an audit entry still exists (<code>coder/coderd/wsbuilder/wsbuilder.go:568-608</code>).
+          </p>

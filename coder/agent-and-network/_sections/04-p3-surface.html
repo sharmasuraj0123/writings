@@ -1,0 +1,131 @@
+          <h2 id="p3-surface"><span class="secnum">{{S}}</span>A server with no inbound port</h2>
+          <p>
+            Once <code>manifestOK</code> fires, the "create or update network" routine builds a <code>tailnet.Conn</code>: a
+            userspace WireGuard node with its own TCP/IP stack, gVisor's netstack, inside the agent process. The next section takes
+            that node apart. This one is about what the agent serves on it. The ports are constants.
+            <code>coder/tailnet/conn.go:52-57</code>:
+          </p>
+<pre><code>const (
+	WorkspaceAgentSSHPort             = 1
+	WorkspaceAgentReconnectingPTYPort = 2
+	WorkspaceAgentSpeedtestPort       = 3
+	WorkspaceAgentStandardSSHPort     = 22
+)</code></pre>
+          <p>
+            The agent listens on TCP 1 and 22 (the same SSH server), 2 (the reconnecting PTY behind the web terminal), 3 (a speed
+            test) and 4 (an HTTP API) on the tailnet, and only there (<code>agent/agent.go:1902-1990</code>;
+            <code>codersdk/workspacesdk/workspacesdk.go:35</code>) <span class="src">from the code</span>. Coder uses ports 1 to 4 and reserves up to 8. Listening-port discovery and the app proxy accept only ports 9 and above, which is where a template's own
+            services, such as code-server, appear (<code>workspacesdk.go:37-46</code>). On the host, <code>ss -ltnp</code> on this
+            workspace shows the agent owning only 127.0.0.1:6060, :2112 and :2113, and the agent log reports a "fake (no-op) tun
+            device", a placeholder for the kernel network interface it never creates <span class="recon">observed here</span>
+            (v2.36.4, older than the pin). Figure {{fig-p3-listeners}} draws both planes. No TCP port has to be exposed, in a
+            Docker publish, a Kubernetes Service or a NetworkPolicy, for <code>coder ssh</code> to work. The container needs
+            outbound HTTPS to coderd, and UDP if it can get it: direct paths use the agent's own UDP socket and NAT traversal, and
+            if inbound UDP is blocked the traffic falls back to the relay.
+          </p>
+          <p>
+            Port 4 is broad. It mounts files, git, processes, desktop, MCP, context, containers, listening ports, netcheck and
+            debug routes, including <code>/debug/prometheus</code>, behind 20 s read, header and write timeouts
+            (<code>agent/api.go:18-68</code>; <code>agent/agent.go:2003-2010</code>) <span class="src">from the code</span>. coderd's
+            own chat agents reach the workspace through it (<a href="../ai-and-project/#p6-chats">Part 6</a>).
+          </p>
+
+          <h3>SSH with no client authentication</h3>
+          <p>
+            The SSH server handles sessions, <code>direct-tcpip</code> and <code>tcpip-forward</code> in both directions, Unix-socket
+            forwarding, X11 and an <code>sftp</code> subsystem, and always allows a PTY (<code>agent/agentssh/agentssh.go:223-299</code>) <span class="src">from the code</span>.
+            Local and reverse port forwarding are on unless a block flag is set. Its server configuration is three lines.
+            <code>coder/agent/agentssh/agentssh.go:292-296</code>:
+          </p>
+<pre><code>ServerConfigCallback: func(_ ssh.Context) *gossh.ServerConfig {
+	return &amp;gossh.ServerConfig{
+		NoClientAuth: true,
+	}
+},</code></pre>
+          <p>
+            No key, no password, no certificate. The host key is not a secret either. <code>SSHKeySeed</code> hashes the owner,
+            workspace and agent names with 64-bit FNV-1a, NUL-separated, and the hash seeds a deterministic RSA-2048 key
+            (<code>agent/agent.go:2722-2747</code>; <code>agentssh.go:1364-1374</code>). The code says so plainly: "Clients should
+            ignore the host key when connecting. The agent needs to authenticate with coderd to SSH, so SSH authentication doesn't
+            improve security." <span class="src">from the code</span>. Anyone who can reach the agent's tailnet address on port 1
+            gets a shell as the agent's user, and anyone who knows the three names can recompute the host key. The gate is
+            entirely upstream, in who coderd lets build a tunnel to this agent
+            (<a href="../ai-and-project/#D89">D89</a>, class D, by design). Section <a href="#p3-coordinator">Tunnels instead of a
+            control server</a> reads that gate.
+          </p>
+          <p>
+            <code>--block-file-transfer</code> narrows this a little. It rejects the <code>sftp</code> subsystem and any command
+            whose first word's basename is one of <code>BlockedFileTransferCommands = []string{"nc", "rsync", "scp", "sftp"}</code>
+            (<code>agentssh.go:74</code>, <code>:585-609</code>) <span class="src">from the code</span>. The docs at the pin list "<code>scp</code>, <code>rsync</code>,
+            <code>ftp</code>, and <code>nc</code>" (<code>docs/tutorials/faqs.md:536-539</code>) <span class="src">from the docs</span>: <code>ftp</code> where the code
+            has <code>sftp</code>. The docs were fixed on main on 2026-10-07 (#29705); the fix first shipped in v2.39.0 (2026-11-03), per a GitHub tag comparison made for this collection
+            (<a href="../ai-and-project/#D84">D84</a>, class C). A basename blocklist stops the named tools and nothing else; the
+            same docs page admits that manual transfer still works.
+          </p>
+          <p>
+            The web terminal's backend is GNU <code>screen</code> when it is on the PATH (Linux only), otherwise an in-process buffered PTY that
+            replays the last 64 KiB to a client that reattaches; either way a session lives 5 minutes after its last client leaves
+            (<code>agent/reconnectingpty/reconnectingpty.go:124-140</code>; <code>buffered.go:52</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>Every child carries the agent's token</h3>
+          <p>
+            Every process the agent starts, whether a script, a metadata command or an SSH session, gets the same predefined
+            environment. <code>coder/agent/agent.go:1694-1703</code>:
+          </p>
+<pre><code>envs := map[string]string{
+	// Set env vars indicating we're inside a Coder workspace.
+	"CODER":                      "true",
+	"CODER_WORKSPACE_NAME":       manifest.WorkspaceName,
+	"CODER_WORKSPACE_AGENT_NAME": manifest.AgentName,
+	"CODER_WORKSPACE_OWNER_NAME": manifest.OwnerName,
+	"CODER_WORKSPACE_ID":         manifest.WorkspaceID.String(),
+
+	// Specific Coder subcommands require the agent token exposed!
+	"CODER_AGENT_TOKEN": a.client.GetSessionToken(),</code></pre>
+          <p>
+            The token is how <code>coder gitssh</code> and the git askpass helper authenticate to coderd as this agent
+            (<a href="../identity-and-scale/#p5-in-workspace">Part 5</a>). It is also the agent's whole identity: an unhashed UUID
+            in the <code>workspace_agents</code> row. Any process the agent starts inherits it and can act as the
+            agent (<a href="../ai-and-project/#D90">D90</a>, class D, by design). Acting as the agent includes calling
+            <code>GetManifest</code>, which carries the owner's user secrets (section
+            <a href="#p3-startup">Manifest, scripts and a forward-only lifecycle</a>), and asking for the owner's git
+            credentials unless the template sets <code>api_key_scope = "no_user_data"</code>
+            (<code>terraform-provider-coder/provider/agent.go:84-94</code>). The token has no expiry. It is accepted only while
+            its build is the workspace's latest, or during the stop build right after it
+            (<code>coderd/database/queries/workspaceagents.sql:440-500</code>) <span class="src">from the code</span>. The
+            provider mints a fresh one whenever Terraform creates or refreshes the <code>coder_agent</code> resource, so every
+            build draws a new token, a <span class="recon">reconstruction</span> traced in
+            <a href="../provisioning/#p2-state-to-rows">Part 2</a> and not observed here. This workspace's shells carry
+            <code>CODER_AGENT_TOKEN</code> among ten <code>CODER*</code> names <span class="recon">observed here</span>
+            (v2.36.4, names only, no values read).
+          </p>
+          <p>
+            The merge that follows contradicts its own documentation. The function's doc comment says the current process
+            environment is applied "overriding predefined". <code>coder/agent/agent.go:1720-1729</code>:
+          </p>
+<pre><code>// Allow any of the current env to override what we defined above.
+for _, env := range current {
+	parts := strings.SplitN(env, "=", 2)
+	if len(parts) != 2 {
+		continue
+	}
+	if _, ok := envs[parts[0]]; !ok {
+		envs[parts[0]] = parts[1]
+	}
+}</code></pre>
+          <p>
+            The <code>!ok</code> check adds a current variable only when the key is <em>not</em> predefined, so Coder's values win.
+            An agent started with <code>CODER_WORKSPACE_NAME=x</code> in its environment still hands its children the real name
+            (<a href="../ai-and-project/#D79">D79</a>, class A, still on main). After that come the manifest's env, the owner's user
+            secrets and the agent-level env, each overriding the last, with the script bin directory prepended to
+            <code>PATH</code> (<code>:1730-1765</code>).
+          </p>
+          <p>
+            One more surface is local. <code>/tmp/coder-agent.sock</code> is a Unix socket, mode 0600, serving a 14-RPC dRPC
+            service: a ping, six <code>Sync*</code> calls for <code>coder sync</code>, <code>UpdateAppStatus</code> forwarded to
+            coderd, and six context-source calls (<code>agent/agentsocket/socket_unix.go:15-44</code>;
+            <code>agentsocket.proto:150-176</code>). On this workspace it is 0600 as coded <span class="recon">observed here</span>
+            (v2.36.4).
+          </p>

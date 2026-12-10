@@ -1,0 +1,203 @@
+          <h2 id="p1-database"><span class="secnum">{{S}}</span>One Postgres: migrations, generated queries, locks, pubsub</h2>
+          <p>
+            Postgres is Coder's only durable state and also its coordination fabric. Replicas take turns through its advisory
+            locks, wake each other through its NOTIFY, and later in this collection queue jobs and notifications in its
+            tables. This section covers four things the rest of the collection builds on: how the schema gets there, how Go
+            code reaches it, how replicas exclude each other, and how they ring each other's doorbells.
+          </p>
+
+          <h3>585 migrations, one transaction</h3>
+          <p>
+            At the pin the schema is 585 up and 585 down migrations, numbered <code>000001</code> to <code>000585</code> with no
+            gaps <span class="recon">measured here</span> (<code>lab/results/database-rbac/measure.out</code>). The first one
+            recreates the Coder v1 schema "if not exists", so that v2 could once share a database with v1; the latest was added
+            on 2026-08-25 <span class="recon">measured here</span> (<code>git log --diff-filter=A</code>). Numbers collide on merges often enough that a script renumbers a branch's migrations onto the next free
+            number (<code>coder/coderd/database/migrations/fix_migration_numbers.sh</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The migrations are embedded in the binary and run by golang-migrate, a common Go library that applies numbered SQL
+            files in order, through Coder's own driver.
+            golang-migrate asks a driver to "lock" before it migrates. <code>pgTxnDriver</code> answers by opening a
+            transaction. <code>coder/coderd/database/migrations/txnmigrator.go:38-54</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>func (d *pgTxnDriver) Lock() error {
+	var err error
+
+	d.tx, err = d.db.BeginTx(d.ctx, nil)
+	if err != nil {
+		return err
+	}
+	const q = `
+SELECT pg_advisory_xact_lock($1)
+`
+
+	_, err = d.tx.ExecContext(d.ctx, q, lockID)
+	if err != nil {
+		return xerrors.Errorf("exec select: %w", err)
+	}
+	return nil
+}</code></pre>
+          <p>
+            <code>lockID</code> is <code>1037453835920848937</code> and the version table is <code>schema_migrations</code>
+            (<code>txnmigrator.go:16-17</code>). <code>Unlock()</code> commits. So every pending migration, however many, commits
+            together or not at all, and a second replica booting at the same moment waits on the lock; the timeout was raised
+            from golang-migrate's 15 seconds to two minutes for that (<code>migrate.go:105-110</code>). This has been so since 2023-12-01 (PR #10966, first in
+            v2.5.0) <span class="recon">measured here</span> (<code>git log</code> on <code>txnmigrator.go</code>). The migration script warns authors of the cost: "Migrations now
+            all run in a single transaction. This makes upgrades safer, but means that 'ALTER TYPE resource_type ADD VALUE'
+            cannot be used if the enum value needs to be referenced in another migration." Setup refuses a v1 database, detected
+            by a <code>migration_cursor</code> table, and a SHA-256 over every embedded migration's name and content
+            fingerprints the schema.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-codegen">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Two generated contracts: SQL to Go for the database, Go to TypeScript for the dashboard</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 300" style="min-width: 700px" role="img" aria-label="Database lane: 585 hand-written migrations, run by dbdump against a scratch Postgres, produce dump.sql with 112 tables; sqlc v1.31.1 reads it with 825 named queries in 79 files and writes queries.sql.go, 41,090 lines; dbgen produces the wrappers, and dbauthz's 852 methods are each exercised by a reflection test. Dashboard lane: codersdk Go structs go through apitypings and coder/guts to typesGenerated.ts, 11,846 lines and committed; the hand-written api.ts with 328 methods uses it; vite build writes site/out, which is not committed; go build -tags embed puts it in the binary.">
+                <defs>
+                  <marker id="fig-p1-codegen-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="36">Database lane (coderd/database)</text>
+                <rect x="20" y="48" width="162" height="78" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="30" y="70">migrations/</text>
+                <text class="svg-sub" x="30" y="90">585 .up.sql, embedded</text>
+                <text class="svg-sub" x="30" y="107">hand-written</text>
+                <line x1="182" y1="87" x2="194" y2="87" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="195" y="48" width="162" height="78" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="205" y="70">dbdump</text>
+                <text class="svg-sub" x="205" y="90">migrates a scratch</text>
+                <text class="svg-sub" x="205" y="107">Postgres, dumps it</text>
+                <line x1="357" y1="87" x2="369" y2="87" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="370" y="48" width="162" height="78" rx="5" fill="#e0ebf2" stroke="#b8b8b1"/>
+                <text class="svg-step" x="380" y="70">dump.sql</text>
+                <text class="svg-sub" x="380" y="90">112 tables, 64 types</text>
+                <text class="svg-sub" x="380" y="107">12 views, 30 triggers</text>
+                <line x1="532" y1="87" x2="544" y2="87" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="545" y="48" width="162" height="78" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="555" y="70">sqlc v1.31.1</text>
+                <text class="svg-sub" x="555" y="90">+ queries/*.sql:</text>
+                <text class="svg-sub" x="555" y="107">825 named, 79 files</text>
+                <line x1="707" y1="87" x2="719" y2="87" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="720" y="48" width="162" height="78" rx="5" fill="#e0ebf2" stroke="#b8b8b1"/>
+                <text class="svg-step" x="730" y="70">queries.sql.go</text>
+                <text class="svg-sub" x="730" y="90">41,090 lines</text>
+                <text class="svg-sub" x="730" y="107">sqlcQuerier: 825</text>
+                <line x1="882" y1="87" x2="894" y2="87" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="895" y="48" width="162" height="78" rx="5" fill="#f7e3c8" stroke="#b8b8b1"/>
+                <text class="svg-step" x="905" y="70">dbgen, dbauthz</text>
+                <text class="svg-sub" x="905" y="90">852 methods, each</text>
+                <text class="svg-sub" x="905" y="107">exercised by a test</text>
+                <text class="svg-lane" x="20" y="188">Dashboard lane (site/)</text>
+                <rect x="20" y="200" width="162" height="78" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="30" y="222">codersdk/*.go</text>
+                <text class="svg-sub" x="30" y="242">Go structs and enums</text>
+                <text class="svg-sub" x="30" y="259">the API contract</text>
+                <line x1="182" y1="239" x2="194" y2="239" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="195" y="200" width="162" height="78" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="205" y="222">apitypings</text>
+                <text class="svg-sub" x="205" y="242">coder/guts; readonly,</text>
+                <text class="svg-sub" x="205" y="259">enums, NullTime</text>
+                <line x1="357" y1="239" x2="369" y2="239" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="370" y="200" width="162" height="78" rx="5" fill="#e0ebf2" stroke="#b8b8b1"/>
+                <text class="svg-step" x="380" y="222">typesGenerated.ts</text>
+                <text class="svg-sub" x="380" y="242">11,846 lines</text>
+                <text class="svg-sub" x="380" y="259">committed to git</text>
+                <line x1="532" y1="239" x2="544" y2="239" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="545" y="200" width="162" height="78" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="555" y="222">api.ts</text>
+                <text class="svg-sub" x="555" y="242">hand-written client</text>
+                <text class="svg-sub" x="555" y="259">328 methods</text>
+                <line x1="707" y1="239" x2="719" y2="239" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="720" y="200" width="162" height="78" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="730" y="222">vite build</text>
+                <text class="svg-sub" x="730" y="242">site/out, not</text>
+                <text class="svg-sub" x="730" y="259">committed</text>
+                <line x1="882" y1="239" x2="894" y2="239" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-codegen-ar)"/>
+                <rect x="895" y="200" width="162" height="78" rx="5" fill="#f7e3c8" stroke="#b8b8b1"/>
+                <text class="svg-step" x="905" y="222">go build</text>
+                <text class="svg-sub" x="905" y="242">-tags embed</text>
+                <text class="svg-sub" x="905" y="259">one binary</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              White boxes are written by hand, blue boxes are generated, grey boxes are tools, and orange marks each lane's end: a test that fails if any method goes unexercised, and the build
+              that embeds the bundle. The lower lane, the dashboard's, is read in §06. In both lanes the contract is generated from the side that owns the data: the schema from migrations,
+              the TypeScript types from Go. Counts <span class="recon">measured here</span> over the pinned tree
+              (<code>lab/results/database-rbac/measure.out</code>, <code>lab/results/gap-web-ui/measure_api.out</code>).
+            </p>
+          </figure>
+
+          <h3>Generated queries</h3>
+          <p>
+            <code>dump.sql</code> is generated, not written. A Makefile target migrates a fresh Postgres with
+            <code>dbdump</code> and dumps the schema (<code>coder/Makefile:1149-1151</code>). At the pin it holds 112 tables, 64
+            types, 12 views, 30 functions and 30 triggers <span class="recon">measured here</span>. sqlc, a tool that generates Go methods from SQL files, reads it together with
+            79 query files holding 825 named queries (363 <code>:one</code>, 252 <code>:many</code>, 182 <code>:exec</code>, 28
+            <code>:execrows</code>; the largest file is <code>chats.sql</code> with 99; same file) and emits one Go method per query on the
+            <code>sqlcQuerier</code> interface. <code>generate.sh</code> then concatenates sqlc's per-file output into a single
+            41,090-line <code>queries.sql.go</code> (<code>wc -l</code>), and its own comment calls the process "quite janky"
+            (<code>coder/coderd/database/generate.sh:3-7</code>) <span class="src">from the code</span>. After that,
+            <code>scripts/dbgen</code> writes the wrapper boilerplate, and a test fails if a view is broken.
+          </p>
+          <p>
+            <code>database.Store</code> is that interface plus hand-written "custom" queries. The custom ones are the queries that
+            take an RBAC filter: templates, workspaces, users, audit and connection logs, AI Gateway records, chats, chat model
+            configurations and MCP server configurations (<code>coder/coderd/database/modelqueries.go:48-58</code>). There is no fake. The in-memory
+            <code>dbmem</code> was deleted on 2025-07-09 (PR #18803, v2.25.0), 14,242 lines of it, so every test runs on real
+            Postgres <span class="recon">measured here</span> (<code>git show --stat</code> of the deleting commit). Migrations are tested against old data too: 92 SQL fixture files and full
+            dumps from three v0 releases (v0.6.6, v0.7.12, v0.8.15) <span class="recon">measured here</span> (<code>measure.out</code>). The interface
+            also carries a <code>Wrappers()</code> method that lists the decorators around a store, so a double wrap can be
+            detected (<code>db.go:35-38</code>). §05 is about the most important of those decorators.
+          </p>
+
+          <h3>Transactions and locks</h3>
+          <p>
+            <code>InTx</code> retries only top-level SERIALIZABLE transactions, only on serialization errors, three times,
+            "an arbitrary number" (<code>coder/coderd/database/db.go:63-64</code>, <code>:161-177</code>). A nested
+            <code>InTx</code> just reuses the outer transaction. <code>db.go:186-195</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	if _, ok := q.db.(*sqlx.Tx); ok {
+		// If the current inner "db" is already a transaction, we just reuse it.
+		// We do not need to handle commit/rollback as the outer tx will handle
+		// that.
+		err := function(q)
+		if err != nil {
+			return xerrors.Errorf("execute transaction: %w", err)
+		}
+		return nil
+	}</code></pre>
+          <p>
+            There is no savepoint, so an inner error aborts the whole outer transaction, and an inner isolation request is
+            ignored. Part 2 shows the consequence: the workspace builder's RepeatableRead and its retry are moot on every
+            API-triggered build (<a href="../ai-and-project/#D72">D72</a>). Replicas exclude each other with transaction-scoped
+            advisory locks, <code>AcquireLock</code> blocking and <code>TryAcquireLock</code> not
+            (<code>coder/coderd/database/queries/lock.sql:1-13</code>). Lock IDs are an <code>iota</code> block (deployment setup,
+            dbrollup, dbpurge, crypto-key rotation, prebuild reconcile, …) plus a few hashed from a string; the comment says
+            FNV-1a, the code calls <code>fnv.New64()</code>, which is FNV-1 (<code>coder/coderd/database/lock.go:25</code>,
+            <code>:36-38</code>; one of the stale comments in <a href="../ai-and-project/#D7">D7</a>).
+          </p>
+
+          <h3>Pubsub: a doorbell that admits it missed a ring</h3>
+          <p>
+            At the pin, <code>Publish</code> is <code>select pg_notify('&lt;channel&gt;', $1)</code>, with the channel
+            string-concatenated through <code>pq.QuoteLiteral</code> because <code>pg_notify</code> will not take it as a bind
+            parameter (<code>coder/coderd/database/pubsub/pubsub.go:367-376</code>) <span class="src">from the code</span>.
+            Each subscriber has a 2,048-slot ring (<code>:242</code>). Each overflow loses the new message and the queued one it overwrites with
+            <code>ErrDroppedMessages</code>; a subscriber that stays slow keeps losing, and gets one error per gap. On a LISTEN
+            reconnect, <code>pq</code> delivers a nil notification and Coder marks every queue as dropped, because NOTIFYs sent
+            during the gap are gone (<code>:412-452</code>). But only subscribers that use <code>SubscribeWithErr</code> hear
+            about it; a plain <code>Subscribe</code> listener simply misses messages
+            (a gotcha, <a href="../ai-and-project/#D17">D17</a>). Plain
+            <code>Subscribe</code> users include replica sync (<code>coder/enterprise/replicasync/replicasync.go:210</code>) and
+            the licence event (<code>coder/enterprise/coderd/coderd.go:1466</code>); both also re-read on a timer, every 5
+            seconds and every 10 minutes, so a lost ring delays them rather than breaking them
+            <span class="src">from the code</span>. Whether every plain subscriber has such a fallback was not checked. Payloads of 7,600 bytes or more are counted as "colossal", 95% of
+            Postgres's 8,000-byte NOTIFY limit (<code>:425</code>, <code>:612-622</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            That is why everything that matters is a row and the bus only says "look again". Behind the
+            <code>nats_pubsub</code> experiment, an embedded NATS server on loopback with JetStream off can replace all this.
+            Its loss behaviour was not read here. v2.38.0 made it the default (§08).
+          </p>

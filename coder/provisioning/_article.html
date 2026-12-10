@@ -1,0 +1,1703 @@
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              Everything here is read at four pins: <code>coder@7ac93cff</code> (v2.37.8, 28 October 2026),
+              <code>terraform-provider-coder@fd21951c</code> (v2.19.0, 28 July 2026), <code>envbuilder@da95f80e</code> (v1.3.0) and
+              <code>code-server@ee31cdbe</code> (v4.144.0). Paths start with the repository name.
+              <strong>No coderd, Terraform, Postgres or Go code ran for this collection.</strong> No plan, apply,
+              job row or log line in this part was produced on the research machine.
+            </p>
+            <p>
+              <span class="src">from the code</span> marks a fact read in the pinned source, cited as <code>repo/path:lines</code>.
+              <span class="src">from the docs</span> marks Coder's own documentation at the pin, or a release note or security advisory
+              published after it, restated and not reproduced.
+              <span class="src">golden file</span> marks Coder's own test fixtures, recorded upstream.
+              <span class="recon">measured here</span> marks a count computed on the research machine over the pinned tree, or a lookup in
+              the pinned repository's git history, with its script and result file under <code>~/coder-ref/lab/results/</code>.
+              <span class="recon">observed here</span> marks a read-only look at the real Coder agent that runs the research machine, itself a Coder
+              workspace (&ldquo;this workspace&rdquo; always means that machine, never the running example's <code>my-ws</code>).
+              That agent is <strong>v2.36.4, older than the pin</strong>, and every use says so; only variable names were read, never values.
+              <span class="recon">reconstruction</span> marks a mechanism traced through the code by hand, not run.
+            </p>
+            <p>
+              Findings are numbered D1 to D191 across the collection and kept in the register at the end of
+              <a href="../ai-and-project/">Part 6</a>; each carries a class (A latent bug, B security, C doc or comment drift,
+              D gotcha or design consequence, E behaviour change) and its upstream status as of 10 December 2026. Nothing was
+              reported upstream. Changes released after the pin are marked <strong>since the pin</strong> with version and date, from a release check
+              made on 10 December 2026 (newest release v2.40.1, 8 December 2026; provider v2.20.0, 2 November 2026).
+            </p>
+            <p>
+              This is Part 2 of 6 of <a href="../">Coder, taken apart</a>. <a href="../control-plane/">Part 1</a> is coderd,
+              Postgres and RBAC; this part is provisioning; <a href="../agent-and-network/">Part 3</a> is the agent and the
+              tailnet; <a href="../using-a-workspace/">Part 4</a> is SSH, apps and the schedule;
+              <a href="../identity-and-scale/">Part 5</a> is identity and high availability;
+              <a href="../ai-and-project/">Part 6</a> is the AI turn, envbuilder and the project, with the findings register.
+            </p>
+          </div>
+
+          <h2 id="p2-front-door"><span class="secnum">01</span><code>coder create</code>: one POST and a hidden dry run</h2>
+          <p class="lede">
+            A Coder workspace starts as a row. One HTTP request writes three of them in one transaction: a workspace, a job
+            and a build. From then on Postgres does the work a broker or a state service would do elsewhere: it is the job
+            queue, the Terraform backend and the log store. This part follows the collection's running example through
+            each stage in turn: the CLI and coderd's transaction (§01), the template (§02), the queue row and a daemon's
+            claim (§03), the job envelope and Terraform session (§04), the <code>terraform</code> commands (§05),
+            <code>CompleteJob</code> turning state into rows (§06), and the logs coming back (§07). Figure
+            1 places the pieces. <a href="../control-plane/">Part 1</a> built the server and its database;
+            <a href="../agent-and-network/">Part 3</a> picks up when the container boots.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-map">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">The pieces of a build and where each one runs</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 290" style="min-width: 700px" role="img" aria-label="Component map. The coder CLI calls coderd's HTTP API and wsbuilder, which write rows to Postgres: provisioner_jobs, workspace_builds holding the Terraform state, provisioner_job_logs and files. Inside the coderd process, provisionerdserver and the Acquirer hand claimed jobs over in-memory dRPC to three built-in daemons, each a provisionerd runner with a Terraform plugin that runs terraform as a child process. An external daemon from coder provisioner start runs the same runner and plugin and connects over a WebSocket. Terraform, run by either kind of daemon, creates the workspace container, whose init script starts the agent.">
+                <defs>
+                  <marker id="fig-p2-map-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-map-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <rect x="20" y="62" width="120" height="76" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="88" class="svg-step">coder CLI</text>
+                <text x="32" y="108" class="svg-sub">create, dry run,</text>
+                <text x="32" y="124" class="svg-sub">follow logs</text>
+                <rect x="170" y="30" width="560" height="140" rx="8" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="182" y="50" class="svg-lane">CODERD PROCESS</text>
+                <rect x="186" y="62" width="160" height="76" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="198" y="88" class="svg-step">HTTP API</text>
+                <text x="198" y="108" class="svg-sub">wsbuilder: rows</text>
+                <text x="198" y="124" class="svg-sub">in one transaction</text>
+                <rect x="366" y="62" width="160" height="76" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="378" y="88" class="svg-step">provisionerd-</text>
+                <text x="378" y="104" class="svg-step">server, Acquirer</text>
+                <text x="378" y="124" class="svg-sub">claims, envelopes</text>
+                <rect x="546" y="62" width="168" height="76" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="558" y="84" class="svg-step">built-in daemons ×3</text>
+                <text x="558" y="102" class="svg-sub">runner → plugin</text>
+                <text x="558" y="118" class="svg-sub">→ terraform child</text>
+                <rect x="170" y="200" width="356" height="76" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="182" y="222" class="svg-lane">POSTGRES</text>
+                <text x="182" y="242" class="svg-sub">provisioner_jobs, workspace_builds (state),</text>
+                <text x="182" y="260" class="svg-sub">provisioner_job_logs, files (template tars)</text>
+                <rect x="560" y="200" width="170" height="76" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="572" y="222" class="svg-step">external daemon</text>
+                <text x="572" y="242" class="svg-sub">provisioner start,</text>
+                <text x="572" y="260" class="svg-sub">same runner, plugin</text>
+                <rect x="800" y="62" width="280" height="76" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="812" y="88" class="svg-step">workspace container</text>
+                <text x="812" y="108" class="svg-sub">created by terraform apply;</text>
+                <text x="812" y="124" class="svg-sub">init script starts the agent</text>
+                <path d="M140,100 L182,100" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p2-map-ctl)"/>
+                <path d="M266,138 L266,196" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-map-data)"/>
+                <path d="M446,138 L446,196" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-map-data)"/>
+                <text x="454" y="184" class="svg-note">SKIP LOCKED</text>
+                <path d="M526,100 L542,100" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p2-map-ctl)"/>
+                <path d="M600,200 L600,160 L500,160 L500,142" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p2-map-ctl)"/>
+                <text x="610" y="190" class="svg-note">dRPC over WebSocket</text>
+                <path d="M714,100 L796,100" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p2-map-ctl)"/>
+                <path d="M730,238 L940,238 L940,142" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p2-map-ctl)"/>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              One binary plays every server role; Postgres holds every durable piece. Black: control; blue: rows written and
+              read. <span class="src">from the code</span>: <code>cli/server.go</code>,
+              <code>provisionerdaemonstart.go</code>; layout a <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+          <p>
+            The command is <code>coder create my-ws --template docker</code>. Most of it runs on the client, and it does
+            more than its name suggests. Figure 2 is the whole exchange.
+          </p>
+          <h3>What the CLI does first</h3>
+          <p>
+            The workspace argument may be <code>owner/name</code>, defaulting to <code>codersdk.Me</code>. The name is
+            checked locally, then by a server lookup that fails the create if it exists (<code>coder/cli/create.go:55-102</code>)
+            <span class="src">from the code</span>.
+            <code>--template</code> is a plain name looked up by <code>ExactName</code>; if two organizations have a
+            <code>docker</code> template, the CLI asks for <code>--org</code>. It takes the template's active version unless
+            <code>--template-version</code> names another (<code>:186-228</code>). <strong>Since the pin:</strong> v2.39.0
+            (3 November 2026) lets that flag take a version ID.
+          </p>
+          <p>
+            Presets, named sets of parameter values a template offers, are resolved here too: the one named by <code>--preset</code>, else the version's default preset, else a
+            prompt; <code>--preset none</code> skips them (<code>:298-308</code>, <code>:497-517</code>). The chosen preset's
+            ID goes to the server, and its values also feed the CLI's parameter resolver. That resolver layers the last
+            build, ephemeral values, the preset, flags, a values file and defaults. For a template on dynamic parameters
+            (evaluated by coderd per owner) it first asks the server to evaluate the template for this owner (<code>:579-631</code>)
+            <span class="src">from the code</span>. <a href="#p2-template">§02</a> says what that evaluation is.
+          </p>
+          <h3>The dry run nobody asked for</h3>
+          <p>
+            Before it asks "Confirm create?", the CLI prints "Planning workspace..." and queues a whole
+            <code>template_version_dry_run</code> provisioner job. That is a full Terraform plan with no apply. Its logs are
+            rendered in silent mode: buffered, and flushed to the terminal only if a stage fails. The CLI then prints a
+            "Workspace Preview" of the planned resources (<code>coder/cli/create.go:660-704</code>;
+            <code>coder/cli/cliui/provisionerjob.go:248-301</code>) <span class="src">from the code</span>. The dry run is
+            skipped for <code>start</code> and <code>restart</code> but runs for create and update (<code>:656-658</code>).
+          </p>
+          <p>
+            So every interactive create runs two provisioner jobs, and on a busy queue the user waits for a daemon twice
+            (<a href="../ai-and-project/#D69">D69</a>, class D). Only the dry run has a cancel hook; Ctrl+C during the real
+            build stops the CLI watching but leaves the job running (<a href="../ai-and-project/#D71">D71</a>, class D).
+            The confirm prompt is skippable with <code>--yes</code>; the dry run is not.
+          </p>
+          <h3>One POST, three rows</h3>
+          <p>
+            The create itself is one <code>POST /api/v2/users/{user}/workspaces</code> carrying the template version, the
+            name, schedule and TTL, the rich parameter values and the automatic-updates mode; the CLI expects 201
+            (<code>coder/cli/create.go:349-376</code>). By then the API-key middleware has put an RBAC subject in the
+            request context (<a href="../control-plane/#p1-request">Part 1</a>).
+            <code>createWorkspace</code> checks required external auth on the server, because otherwise only the CLI and UI
+            preflights would, validates the schedule, and returns 409 if the name is taken
+            (<code>coder/coderd/workspaces.go:556-574</code>, <code>:619-633</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Everything else is one transaction. With no preset in the request, the server tries to match one from the
+            parameter values; an explicit preset ID always wins. With a preset it tries to claim a prebuilt workspace, one built ahead of time from
+            that preset for the next matching create, and quietly falls back to a fresh insert (<code>:672-721</code>). The <code>workspaces</code> row goes in "without
+            any versions": template version, parameters and agents all hang off builds (<code>:724-753</code>). Then
+            <code>wsbuilder.New(workspace, database.WorkspaceTransitionStart, …)</code> makes build 1 with reason
+            <code>initiator</code>.
+          </p>
+          <p>
+            <code>buildTx</code> runs five gates in order: authorize, version-belongs-to-template, template import
+            succeeded, usage, and "no running build", which answers 409 "A workspace build is already active."
+            (<code>coder/coderd/wsbuilder/wsbuilder.go:375-397</code>, <code>:1416-1433</code>). It mints the build ID first
+            and puts it in the job's input, a small JSON of build ID, a dry-run flag, log level and prebuild stage. The template is
+            referenced by file ID, never copied. The <code>provisioner_jobs</code> row is inserted before the
+            <code>workspace_builds</code> row that points at it. The build is number N+1, carries a byte-for-byte copy of
+            the previous build's Terraform state, and has zero deadlines, which the provisioner server sets at completion
+            (<code>:416-458</code>, <code>:506-519</code>, <code>:821-846</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <code>Builder.Build</code> asks for RepeatableRead with five retries. Here the request does nothing:
+            <code>createWorkspace</code> already holds a default-isolation transaction, which a nested <code>InTx</code>
+            reuses; the same nesting covers every API-triggered start, stop and update (<a href="../ai-and-project/#D72">D72</a>, class D). The excerpt is the end of
+            that outer transaction, <code>coder/coderd/workspaces.go:787-806</code>; <code>}, nil)</code> is the default
+            isolation:
+          </p>
+<pre><code>		workspaceBuild, provisionerJob, provisionerDaemons, err = builder.Build(
+			ctx,
+			db,
+			api.FileCache,
+			func(action policy.Action, object rbac.Objecter) bool {
+				return api.HTTPAuth.AuthorizeContext(ctx, action, object)
+			},
+			audit.WorkspaceBuildBaggage{IP: opts.remoteAddr},
+		)
+		return err
+	}, nil)
+	if err != nil {
+		return codersdk.Workspace{}, err
+	}
+
+	err = provisionerjobs.PostJob(api.Pubsub, *provisionerJob)
+	if err != nil {
+		// Client probably doesn't care about this error, so just log it.
+		api.Logger.Error(ctx, "failed to post provisioner job to pubsub", slog.Error(err))
+	}</code></pre>
+          <p>
+            Only after commit does the handler publish <code>{organization_id, type, tags}</code> on
+            <code>provisioner_job_posted</code>, and a failed publish is only logged. The row is durable either way; the
+            message is a doorbell, and <a href="#p2-queue">§03</a> shows the 30-second poll that covers a missed one. The
+            201 carries the new build with a hard-coded <code>QueuePosition: 0</code>. The CLI never shows that number,
+            because its job renderer fetches the job once before its 1 s ticker starts
+            (<a href="../ai-and-project/#D74">D74</a>, class D).
+          </p>
+
+          <figure class="figure wide" id="fig-p2-create-sequence">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title"><code>coder create my-ws --template docker</code>: client work, a hidden dry run, then one transaction</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 540" style="min-width: 700px" role="img" aria-label="A sequence diagram with four lifelines: CLI, coderd, Postgres and the Acquirer with provisioner daemons. The CLI checks the name, looks the template up by exact name, picks a preset and asks the server to evaluate parameters. A dashed arrow, labelled as going via coderd, runs from the CLI to the daemons for the dry-run job: coderd inserts a job row and a daemon runs a full plan with no apply. After Confirm, the CLI sends one POST. Inside one transaction box, coderd inserts the workspace without versions, runs wsbuilder's five gates, inserts the provisioner job and then build N+1 with copied state and zero deadlines; a note says RepeatableRead is requested but moot here. After commit coderd notifies provisioner_job_posted to the Acquirer and returns 201 with QueuePosition 0.">
+                <defs>
+                  <marker id="fig-p2-create-sequence-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-create-sequence-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-create-sequence-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="110" y="26" class="svg-lane" text-anchor="middle">CLI</text>
+                <text x="430" y="26" class="svg-lane" text-anchor="middle">CODERD</text>
+                <text x="760" y="26" class="svg-lane" text-anchor="middle">POSTGRES</text>
+                <text x="1000" y="26" class="svg-lane" text-anchor="middle">ACQUIRER, DAEMONS</text>
+                <line x1="110" y1="36" x2="110" y2="525" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="430" y1="36" x2="430" y2="525" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="760" y1="36" x2="760" y2="525" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="1000" y1="36" x2="1000" y2="525" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+
+                <text x="120" y="62" class="svg-sub">name: NameValid, then GET by owner+name</text>
+                <line x1="110" y1="70" x2="424" y2="70" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-create-sequence-data)"/>
+                <text x="120" y="96" class="svg-sub">template by ExactName, ActiveVersionID</text>
+                <line x1="110" y1="104" x2="424" y2="104" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-create-sequence-data)"/>
+                <rect x="20" y="118" width="300" height="26" rx="4" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="32" y="135" class="svg-sub">preset: flag, else default, else prompt</text>
+                <text x="120" y="166" class="svg-sub">evaluate parameters for this owner</text>
+                <line x1="110" y1="174" x2="424" y2="174" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-create-sequence-data)"/>
+
+                <rect x="116" y="190" width="462" height="16" fill="#fff"/>
+                <text x="120" y="202" class="svg-step">dry run, via coderd: a template_version_dry_run job row, a plan, no apply</text>
+                <text x="600" y="234" class="svg-sub">logs shown only if it fails</text>
+                <line x1="110" y1="212" x2="994" y2="212" stroke="#252525" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#fig-p2-create-sequence-ctl)"/>
+                <rect x="20" y="228" width="300" height="26" rx="4" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="32" y="245" class="svg-sub">"Workspace Preview", "Confirm create?"</text>
+
+                <text x="120" y="280" class="svg-step">POST /api/v2/users/{user}/workspaces</text>
+                <line x1="110" y1="290" x2="424" y2="290" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-create-sequence-ctl)"/>
+
+                <rect x="340" y="304" width="540" height="146" rx="6" fill="#f7e3c8" fill-opacity="0.35" stroke="#d98226" stroke-width="1.2"/>
+                <text x="350" y="320" class="svg-lane">ONE TX, DEFAULT ISOLATION</text>
+                <text x="440" y="340" class="svg-sub">INSERT workspaces "without any versions"</text>
+                <line x1="430" y1="348" x2="754" y2="348" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-create-sequence-data)"/>
+                <text x="440" y="368" class="svg-sub">wsbuilder: 5 gates, 409 if a build is active</text>
+                <text x="770" y="368" class="svg-note">RepeatableRead</text>
+                <text x="770" y="383" class="svg-note">requested, moot (D72)</text>
+                <text x="440" y="398" class="svg-sub">INSERT provisioner_jobs (input: build ID)</text>
+                <line x1="430" y1="406" x2="754" y2="406" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-create-sequence-data)"/>
+                <text x="440" y="428" class="svg-sub">INSERT build N+1: state copied, deadlines 0</text>
+                <line x1="430" y1="436" x2="754" y2="436" stroke="#3c6f97" stroke-width="1.3" marker-end="url(#fig-p2-create-sequence-data)"/>
+
+                <text x="440" y="474" class="svg-sub">after commit: NOTIFY provisioner_job_posted</text>
+                <text x="440" y="497" class="svg-note">a failed publish is only logged</text>
+                <path d="M430,480 L994,480" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p2-create-sequence-state)"/>
+                <text x="120" y="508" class="svg-step">201, QueuePosition: 0</text>
+                <line x1="430" y1="516" x2="116" y2="516" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-create-sequence-ctl)"/>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The CLI resolves name, template, preset and parameters itself and runs a whole plan before asking to confirm.
+              The server's part is one transaction that writes three rows, then a notification that is allowed to fail.
+              <span class="src">from the code</span>: <code>coder/cli/create.go</code>, <code>coder/coderd/workspaces.go</code>,
+              <code>coder/coderd/wsbuilder/wsbuilder.go</code>.
+            </p>
+          </figure>
+
+          <p>
+            Back on the client, the CLI blocks on the new build, not on the workspace. The excerpt is
+            <code>coder/cli/create.go:376-394</code>:
+          </p>
+<pre><code>			workspace, err := client.CreateUserWorkspace(inv.Context(), workspaceOwner, req)
+			if err != nil {
+				return xerrors.Errorf("create workspace: %w", err)
+			}
+
+			cliutil.WarnMatchedProvisioners(inv.Stderr, workspace.LatestBuild.MatchedProvisioners, workspace.LatestBuild.Job)
+
+			if noWait {
+				_, _ = fmt.Fprintf(inv.Stdout,
+					"\nThe %s workspace has been created and is building in the background.\n",
+					cliui.Keyword(workspace.Name),
+				)
+				return nil
+			}
+
+			err = cliui.WorkspaceBuild(inv.Context(), inv.Stdout, client, workspace.LatestBuild.ID)
+			if err != nil {
+				return xerrors.Errorf("watch build: %w", err)
+			}
+</code></pre>
+          <p>
+            <code>cliui.WorkspaceBuild</code> returns when the provisioner job ends, and the CLI prints "has been created".
+            Nothing here waits for the agent. "Created" does not yet mean usable (<a href="../ai-and-project/#D70">D70</a>,
+            class D); waiting for the agent belongs to <code>coder ssh</code> and <code>coder open</code>
+            (<a href="#p2-way-back">§07</a>).
+          </p>
+
+          <h2 id="p2-template"><span class="secnum">02</span>What a template is: a Terraform module and a provider with no client</h2>
+          <p>
+            The job row from <a href="#p2-front-door">§01</a> points at a template version through a file ID. That file is
+            the whole template, and the template is an ordinary Terraform module. There is no Coder template language.
+          </p>
+          <h3>Bytes in a row</h3>
+          <p>
+            A version's source is uploaded to <code>POST /api/v2/files</code> as tar or zip, at most 100 MiB
+            (<code>10 * (10 &lt;&lt; 20)</code>). A zip is converted to tar first, and its expanded size gets the same cap.
+            Files are content-addressed per uploader: the SHA-256 of the tar plus <code>created_by</code>. A duplicate
+            answers 200 with the existing ID, a new file 201. The bytes are stored in the <code>files</code> row's
+            <code>Data</code> column, in Postgres, not in object storage (<code>coder/coderd/files.go:27-33</code>,
+            <code>:83-154</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Creating the version inserts a <code>template_version_import</code> job in the same transaction as the version
+            row. Before queuing it, coderd parses provisioner tags out of the archive, with <code>coder/preview</code> for
+            dynamic-parameter templates and <code>tfparse</code> for classic ones, and rejects invalid presets early
+            (<code>coder/coderd/templateversions.go:1647-1793</code>, <code>:1854-1930</code>). The import job runs plan
+            twice, as "Detecting persistent resources" (start) and "Detecting ephemeral resources" (stop), to learn what
+            survives a stop (<code>coder/provisionerd/runner/runner.go:710-715</code>). When it completes, coderd keeps the
+            plan JSON, a tar of the downloaded <code>.terraform/modules</code> as another <code>files</code> row, and the
+            provisionerd API version in <code>template_version_terraform_values</code>; presets become
+            <code>template_version_presets</code> rows (<code>coder/coderd/provisionerdserver/provisionerdserver.go:2063-2135</code>,
+            <code>:2908-2981</code>) <span class="src">from the code</span>. Those cached artefacts matter below.
+          </p>
+          <h3>A provider that talks to nobody</h3>
+          <p>
+            Most Terraform providers wrap an API client. <code>coder/coder</code> v2.19.0 does not have one. Its only
+            configuration attribute is <code>url</code>, defaulting from <code>CODER_AGENT_URL</code>, and it is used for
+            string substitution, not for requests (<code>terraform-provider-coder/provider/provider.go:24-34</code>). Every
+            resource's Create sets UUIDs and computed values and returns
+            (<code>terraform-provider-coder/provider/agent.go:28-53</code>) <span class="src">from the code</span>. The provider is a
+            typed way to write facts into Terraform state for coderd to read back. coderd even imports it as a Go library at
+            the same version, to compute the variable names it must set (<code>coder/go.mod:157</code>). Its configure
+            function also reads a <code>host</code> attribute the schema never declares, so that branch is dead
+            (<a href="../ai-and-project/#D49">D49</a>, class A, harmless).
+          </p>
+          <p>
+            It registers 9 resources and 8 data sources <span class="src">from the code</span>. Figure
+            3 lays them out with the environment variables each one reads. Almost everything a template learns about its
+            workspace arrives that way: coderd sets variables, the provider reads them, and HCL refers to the result.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-provider-board">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">The 17 provider types at v2.19.0 and what each reads from Terraform's environment</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead>
+                  <tr><th>Type</th><th>Kind</th><th>Reads from the environment</th><th>Mints or does</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>coder_agent</code></td><td style="background: var(--blue-soft)">resource</td><td style="background: var(--orange-soft)"><code>CODER_AGENT_SCRIPT_&lt;os&gt;_&lt;arch&gt;</code>; on a prebuild claim the running-token variable</td><td>ID and token (<code>uuid.NewString()</code>), <code>init_script</code></td></tr>
+                  <tr><td><code>coder_app</code> †</td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>slug, URL, sharing (owner by default)</td></tr>
+                  <tr><td><code>coder_script</code> †</td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>a UUID per script; 6-field cron</td></tr>
+                  <tr><td><code>coder_metadata</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>items shown on a resource</td></tr>
+                  <tr><td><code>coder_ai_task</code> †</td><td style="background: var(--blue-soft)">resource</td><td><code>CODER_TASK_ID</code>, <code>CODER_TASK_PROMPT</code></td><td>task ID, else a random one</td></tr>
+                  <tr><td><code>coder_devcontainer</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td><code>subagent_id</code> UUID</td></tr>
+                  <tr><td><code>coder_env</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>one variable for the agent</td></tr>
+                  <tr><td><code>coder_agent_instance</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>instance ID for cloud identity auth</td></tr>
+                  <tr><td><code>coder_external_agent</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>one <code>agent_id</code> (Premium)</td></tr>
+                  <tr><td><code>coder_parameter</code></td><td style="background: var(--green-soft)">data</td><td><code>CODER_PARAMETER_&lt;sha256&gt;</code>, <code>…_PREVIOUS_&lt;sha256&gt;</code></td><td>validates the value</td></tr>
+                  <tr><td><code>coder_workspace</code></td><td style="background: var(--green-soft)">data</td><td><code>CODER_WORKSPACE_TRANSITION</code>, <code>_NAME</code>, <code>_ID</code>, prebuild flags</td><td><code>start_count</code> 1 or 0</td></tr>
+                  <tr><td><code>coder_workspace_owner</code></td><td style="background: var(--green-soft)">data</td><td style="background: var(--red-soft)">owner name, email, groups, roles; <strong>session token, OIDC token, SSH private key</strong></td><td>marks secrets <code>Sensitive</code></td></tr>
+                  <tr><td><code>coder_workspace_preset</code></td><td style="background: var(--green-soft)">data</td><td>none</td><td>preset values, prebuild count</td></tr>
+                  <tr><td><code>coder_external_auth</code></td><td style="background: var(--green-soft)">data</td><td style="background: var(--red-soft)"><code>CODER_EXTERNAL_AUTH_ACCESS_TOKEN_&lt;id&gt;</code></td><td>exposes the token</td></tr>
+                  <tr><td><code>coder_provisioner</code></td><td style="background: var(--green-soft)">data</td><td>none (Go's <code>GOOS</code>, <code>GOARCH</code>)</td><td><code>arm</code> renamed <code>armv7</code></td></tr>
+                  <tr><td><code>coder_task</code> †</td><td style="background: var(--green-soft)">data</td><td><code>CODER_TASK_ID</code>, <code>CODER_TASK_PROMPT</code></td><td>task fields</td></tr>
+                  <tr><td><code>coder_workspace_tags</code></td><td style="background: var(--green-soft)">data</td><td>none</td><td>provisioner tags, read at import</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Nothing in the provider makes a network call. The variables are <span class="src">from the code</span>
+              (<code>terraform-provider-coder/provider/*.go</code>). Red cells carry live owner credentials; the orange cell
+              is a credential the build mints or reuses, the agent token. † changed since the pin in provider v2.20.0 (2 November 2026):
+              <code>coder_ai_task</code> and <code>coder_task</code> deprecated, external app URLs validated, and a ninth data
+              source, <code>coder_script_order</code>, added.
+            </p>
+          </figure>
+
+          <p>
+            The variable that does the most is <code>CODER_WORKSPACE_TRANSITION</code>. The excerpt is
+            <code>terraform-provider-coder/provider/workspace.go:22-29</code>:
+          </p>
+<pre><code>			transition := helpers.OptionalEnvOrDefault("CODER_WORKSPACE_TRANSITION", "start") // Default to start!
+			_ = rd.Set("transition", transition)
+
+			count := 0
+			if transition == "start" {
+				count = 1
+			}
+			_ = rd.Set("start_count", count)</code></pre>
+          <p>
+            A template puts <code>count = data.coder_workspace.me.start_count</code> on its compute. Stopping a workspace is
+            then an ordinary apply in which the container's count goes to zero. In the docker example the home volume has no
+            count and <code>ignore_changes = all</code>, so it survives (<code>coder/examples/templates/docker/main.tf:147-152</code>,
+            <code>:174-175</code>) <span class="src">from the code</span>. The same example does not pin the provider's
+            version, so every push picks up the newest release (<a href="../ai-and-project/#D68">D68</a>, class D).
+          </p>
+          <h3>Parameters are hashed variables</h3>
+          <p>
+            Parameter values reach Terraform as <code>CODER_PARAMETER_</code> plus the hex SHA-256 of the parameter's name,
+            because names may contain spaces; the previous build's value comes in a <code>_PREVIOUS_</code> twin
+            (<code>terraform-provider-coder/provider/parameter.go:685-700</code>). A parameter is immutable unless the
+            template sets <code>mutable = true</code>, and an ephemeral one (a value for this build only, not carried to the next) must be mutable and have a default
+            (<code>:134-140</code>, <code>:212-217</code>) <span class="src">from the code</span>. A bad validation regex is
+            reported with the nil compiled value instead of the pattern (<a href="../ai-and-project/#D48">D48</a>, class A,
+            cosmetic).
+          </p>
+          <p>
+            Which values a build gets is decided in coderd. A template's <code>use_classic_parameter_flow</code> flag picks
+            classic or dynamic resolution (<code>coder/coderd/wsbuilder/wsbuilder.go:1436-1446</code>). In dynamic
+            resolution the order is previous build, then this build's input, then preset. The excerpt is
+            <code>coder/coderd/dynamicparameters/resolver.go:49-57</code>:
+          </p>
+<pre><code>	// Add build values (overwrite previous values if they exist)
+	for _, buildValue := range buildValues {
+		values[buildValue.Name] = parameterValue{Source: sourceBuild, Value: buildValue.Value}
+	}
+
+	// Add preset values (overwrite previous and build values if they exist)
+	for _, preset := range presetValues {
+		values[preset.Name] = parameterValue{Source: sourcePreset, Value: preset.Value}
+	}</code></pre>
+          <p>
+            So a preset value overwrites what the user typed for the same build
+            (<a href="../ai-and-project/#D61">D61</a>, class D). Defaults the user never touched are saved as build values,
+            so changing a default in a new version does not move existing workspaces
+            (<a href="../ai-and-project/#D62">D62</a>, class D). An immutable parameter <em>added</em> in a later version may still be
+            set once by existing workspaces, which the code calls an "opinionated choice"
+            (<a href="../ai-and-project/#D63">D63</a>, class D). The resolver keeps an <code>originalInputValues</code> map it never
+            reads, and the version-create response's <code>warnings</code> list is always empty
+            (<a href="../ai-and-project/#D66">D66</a>, class D, dead code).
+          </p>
+          <h3>Dynamic parameters never run Terraform</h3>
+          <p>
+            The create form in the dashboard is a WebSocket at
+            <code>GET /api/v2/templateversions/{id}/dynamic-parameters</code>. Each message re-renders the whole form, and
+            a session is capped at 30 minutes (<code>coder/coderd/parameters.go:47</code>, <code>:132</code>). A render
+            overlays the cached module tar on the template archive and calls <code>preview.Preview</code> with the cached
+            plan JSON, the user's inputs and owner data. That is static HCL evaluation in coderd's memory; no Terraform
+            process runs per keystroke (<code>coder/coderd/dynamicparameters/render.go:195-202</code>, <code>:249-260</code>)
+            <span class="src">from the code</span>. The owner data excludes the session token, OIDC token and private key
+            that real builds receive (<code>:366-375</code>). Until the import finishes, rendering answers 425 Too Early.
+          </p>
+          <p>
+            Three edges follow from the caches. Versions imported by provisionerd API older than 1.6, or with nothing
+            cached, always render statically with a warning until re-imported (<a href="../ai-and-project/#D67">D67</a>, class D).
+            At import, template variables are passed to preview as strings, while the form types them as numbers and bools,
+            so tag parsing and the form can disagree (<a href="../ai-and-project/#D65">D65</a>, class D). And
+            <code>coder_script.cron</code> takes six fields with seconds while preset prebuild schedules take five
+            (<a href="../ai-and-project/#D64">D64</a>, class D).
+          </p>
+
+          <h2 id="p2-queue"><span class="secnum">03</span>A row in a queue: SKIP LOCKED, tags and the Acquirer</h2>
+          <p>
+            The job is now a pending row in <code>provisioner_jobs</code>. Coder has no separate queue service. Postgres is
+            the queue, and the claim is one SQL statement. What sits in front of that statement, in coderd's memory, decides
+            when a daemon runs it.
+          </p>
+          <h3>Who is waiting</h3>
+          <p>
+            A provisioner daemon is the same <code>coder</code> binary running the job loop. By default coderd starts three
+            inside its own process, connected over an in-memory pipe carrying dRPC (a small gRPC-style RPC library) (<code>CODER_PROVISIONER_DAEMONS</code>,
+            <code>coder/codersdk/deployment.go:3235-3240</code>). External daemons, from <code>coder provisioner start</code>,
+            connect to <code>/api/v2/organizations/{organization}/provisionerdaemons/serve</code>: a WebSocket with
+            compression off, multiplexed with yamux (many streams over one connection), carrying dRPC. They must send a provisionerd API version that validates
+            against 1.18 (<code>coder/enterprise/coderd/provisionerdaemons.go:158</code>, <code>:253-329</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Five names recur from here on. <code>provisionerd</code> is the daemon loop that claims jobs;
+            <code>provisionerdserver</code> is coderd's side of that API. A <em>runner</em> drives one claimed job.
+            <code>provisioner/terraform</code> is the plugin that runs the <code>terraform</code> binary; the runner talks to
+            it over one <code>Provisioner.Session</code> stream. In built-in and external daemons alike the plugin is a
+            goroutine in the same process, reached over an in-memory pipe, and <code>terraform</code> is its child process
+            (<code>coder/cli/server.go:1725-1748</code>; <code>coder/enterprise/cli/provisionerdaemonstart.go:175-186</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            An external daemon authenticates one of three ways, each mapped to a fixed pseudo key ID: a provisioner key, whose
+            tags come from the key and cannot be overridden by the request; a pre-shared key, default organization only and
+            marked deprecated in favour of <code>--key</code>; or a user token. Built-in daemons are ID …0001
+            (<code>:69-148</code>). Provisioner keys are 43-character secrets stored as SHA-256 hashes and sent in the
+            <code>Coder-Provisioner-Daemon-Key</code> header. The comparison helper, <code>provisionerkey.Compare</code>,
+            returns true when the hashes <em>differ</em>; the middleware uses it correctly as a rejection test, so only the
+            name is inverted (<a href="../ai-and-project/#D58">D58</a>, class D). Deleting a key ends live sessions: coderd
+            listens for the deletion, re-checks after subscribing, and re-checks on every one-minute heartbeat.
+          </p>
+          <p>
+            Each daemon holds one <code>AcquireJobWithCancel</code> stream open and waits on it
+            (<code>coder/provisionerd/proto/provisionerd.proto:170-203</code>). On graceful shutdown it sends
+            <code>CancelAcquire</code>, and an empty job ID in the answer means the cancel won.
+          </p>
+          <h3>The claim</h3>
+          <p>
+            When a daemon is allowed to look, coderd runs <code>AcquireProvisionerJob</code>. The excerpt is
+            <code>coder/coderd/database/queries/provisionerjobs.sql:14-37</code>:
+          </p>
+<pre><code>WHERE
+	id = (
+		SELECT
+			id
+		FROM
+			provisioner_jobs AS potential_job
+		WHERE
+			potential_job.started_at IS NULL
+			AND potential_job.completed_at IS NULL
+			AND potential_job.organization_id = @organization_id
+			-- Ensure the caller has the correct provisioner.
+			AND potential_job.provisioner = ANY(@types :: provisioner_type [ ])
+			-- elsewhere, we use the tagset type, but here we use jsonb for backward compatibility
+			-- they are aliases and the code that calls this query already relies on a different type
+			AND provisioner_tagset_contains(@provisioner_tags :: jsonb, potential_job.tags :: jsonb)
+		ORDER BY
+			-- Ensure that human-initiated jobs are prioritized over prebuilds.
+			potential_job.initiator_id = 'c42fdf75-3097-471c-8c33-fb52454d81c0'::uuid ASC,
+			potential_job.created_at ASC
+		FOR UPDATE
+		SKIP LOCKED
+		LIMIT
+			1
+	) RETURNING *;</code></pre>
+          <p>
+            <code>FOR UPDATE SKIP LOCKED LIMIT 1</code> lets any number of claimers run this at once: each locks one row and
+            passes over rows another transaction holds. The outer <code>UPDATE</code> sets <code>started_at</code> and
+            <code>worker_id</code> in the same statement, so a claimed row is never pending again. The order is humans first,
+            then oldest first. Jobs started by the prebuilds system user, <code>c42fdf75-…</code>, sort after every human
+            job however old they are <span class="src">from the code</span>. That ordering arrived in v2.25.0; the in-memory
+            Acquirer described next dates from v2.2.0 and provisioner keys from v2.14.0 (from <code>git blame</code> and <code>git log</code> on the
+            pinned tree).
+          </p>
+          <p>
+            Tags decide which daemons may take which jobs. Every tag set carries <code>scope</code> and <code>owner</code>; a
+            missing scope becomes <code>organization</code> with an empty owner
+            (<code>coder/provisionersdk/provisionertags.go:23-43</code>). The match is a Postgres function. The excerpt is
+            <code>coder/coderd/database/dump.sql:1393-1398</code>:
+          </p>
+<pre><code>	RETURN CASE
+		-- Special case for untagged provisioners, where only an exact match should count
+		WHEN job_tags::jsonb = '{"scope": "organization", "owner": ""}'::jsonb THEN job_tags::jsonb = provisioner_tags::jsonb
+		-- General case
+		ELSE job_tags::jsonb &lt;@ provisioner_tags::jsonb
+	END;</code></pre>
+          <p>
+            A tagged job runs on any daemon whose tags are a superset of the job's. An untagged job runs only on an
+            exactly-untagged daemon, so a daemon tagged <code>env=x</code> never picks up ordinary work by accident.
+          </p>
+          <p>
+            Two guards sit around the statement. For a daemon that authenticated with a deletable provisioner key, the claim
+            runs in a transaction that first takes a share lock on the key's row, so no job can be claimed after the key is
+            deleted (<code>coder/coderd/provisionerdserver/acquirer.go:121-147</code>). And if preparing a claimed job fails,
+            coderd marks it completed with an error on a fresh background context, rather than leaving it claimed until the
+            reaper finds it (<code>coder/coderd/provisionerdserver/provisionerdserver.go:603-629</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <h3>The Acquirer: one query per domain</h3>
+          <p>
+            Waiting daemons do not poll Postgres. coderd's Acquirer groups them into domains keyed by organization,
+            provisioner types and tags. Only one waiter per domain queries at a time; the rest sleep until a posting on
+            <code>provisioner_job_posted</code> arrives or the domain's 30-second backup poll fires. The comment says the poll
+            exists so that jobs are not stuck if the service that created them crashes before publishing
+            (<code>coder/coderd/provisionerdserver/acquirer.go:29</code>, <code>:42-53</code>)
+            <span class="src">from the code</span>. The old poll-interval flags still exist and are "Deprecated and ignored".
+            If pubsub reports dropped messages, every domain is woken.
+          </p>
+          <p>
+            A posting wakes exactly one domain: the first in the Acquirer's map whose <code>contains</code> test passes. The
+            excerpt is <code>coder/coderd/provisionerdserver/acquirer.go:506-525</code>:
+          </p>
+<pre><code>func (d domain) contains(p provisionerjobs.JobPosting) bool {
+	// If the organization ID is 'uuid.Nil', this is a legacy job posting.
+	// Ignore this check in the legacy case.
+	if p.OrganizationID != uuid.Nil &amp;&amp; p.OrganizationID != d.organizationID {
+		return false
+	}
+	if !slices.Contains(d.pt, p.ProvisionerType) {
+		return false
+	}
+	for k, v := range p.Tags {
+		dv, ok := d.tags[k]
+		if !ok {
+			return false
+		}
+		if v != dv {
+			return false
+		}
+	}
+	return true
+}</code></pre>
+          <p>
+            This is a plain subset test. It does not have the SQL function's untagged special case. An untagged job's tags,
+            <code>{scope: organization, owner: ""}</code>, are a subset of a daemon tagged <code>env=x</code>, so the posting
+            can wake that domain. With no <code>env=x</code> job pending, its query finds nothing it may claim, and the untagged domain sleeps on until its
+            30-second poll. The domains live in a Go map, so which matching domain is tried first is not fixed
+            <span class="recon">reconstruction</span>. The code is confirmed; the latency is plausible and was not measured
+            (<a href="../ai-and-project/#D45">D45</a>, class A, unchanged on main). Figure 4 draws both
+            halves.
+          </p>
+          <p>
+            The running example does not meet this. The three built-in daemons are untagged and so is the docker template,
+            so a default install has a single domain and every posting wakes it. The gap opens only when tagged and untagged
+            daemons share an organization <span class="recon">reconstruction</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-queue">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">The queue is a table; the Acquirer decides who queries it, and when</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 440" style="min-width: 700px" role="img" aria-label="Left: pending rows of provisioner_jobs in claim order. Three human jobs come first, oldest first; the first is row-locked by another claim and skipped; two prebuild jobs sort last although they are older. Right: the Acquirer in coderd memory with two domains, one untagged holding three built-in daemons of which one holds the query token, and one tagged env=x with one external daemon. A posting for an untagged job passes the plain subset test for the tagged domain and can wake it, though that domain's SQL claim cannot take the job; the untagged domain waits for its 30 second backup poll.">
+                <defs>
+                  <marker id="fig-p2-queue-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-queue-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">PROVISIONER_JOBS, PENDING, IN CLAIM ORDER</text>
+                <text x="32" y="56" class="svg-lane">INITIATOR</text>
+                <text x="170" y="56" class="svg-lane">CREATED</text>
+                <text x="280" y="56" class="svg-lane">TAGS</text>
+                <rect x="20" y="66" width="470" height="34" rx="3" fill="#deded9" stroke="#b8b8b1"/>
+                <text x="32" y="88" class="svg-step">alice</text><text x="170" y="88" class="svg-sub">09:00:03</text><text x="280" y="88" class="svg-sub">untagged</text>
+                <text x="370" y="88" class="svg-note">locked: skipped</text>
+                <rect x="20" y="104" width="470" height="34" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="126" class="svg-step">bob</text><text x="170" y="126" class="svg-sub">09:00:05</text><text x="280" y="126" class="svg-sub">untagged</text>
+                <text x="370" y="126" class="svg-note">claimed next</text>
+                <rect x="20" y="142" width="470" height="34" rx="3" fill="#ffffff" stroke="#deded9"/>
+                <text x="32" y="164" class="svg-step">carol</text><text x="170" y="164" class="svg-sub">09:00:07</text><text x="280" y="164" class="svg-sub">env=y</text>
+                <rect x="20" y="180" width="470" height="34" rx="3" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="32" y="202" class="svg-sub">prebuilds user</text><text x="170" y="202" class="svg-sub">08:59:50</text><text x="280" y="202" class="svg-sub">untagged</text>
+                <text x="370" y="202" class="svg-note">older, sorted last</text>
+                <rect x="20" y="218" width="470" height="34" rx="3" fill="#f7f7f5" stroke="#deded9"/>
+                <text x="32" y="240" class="svg-sub">prebuilds user</text><text x="170" y="240" class="svg-sub">08:59:58</text><text x="280" y="240" class="svg-sub">untagged</text>
+                <text x="32" y="278" class="svg-sub">ORDER BY initiator = prebuilds ASC, created_at ASC</text>
+                <text x="32" y="296" class="svg-sub">FOR UPDATE SKIP LOCKED LIMIT 1, then SET started_at, worker_id</text>
+                <text x="32" y="324" class="svg-sub">untagged job: exact match only</text>
+                <text x="32" y="342" class="svg-sub">tagged job: job tags &lt;@ daemon tags</text>
+
+                <text x="600" y="26" class="svg-lane">ACQUIRER, IN CODERD MEMORY</text>
+                <rect x="600" y="44" width="480" height="92" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="614" y="66" class="svg-step">domain: org, terraform, untagged</text>
+                <text x="614" y="84" class="svg-sub">3 built-in daemons wait here</text>
+                <circle cx="626" cy="110" r="9" fill="#d98226"/><circle cx="656" cy="110" r="9" fill="#ffffff" stroke="#367f59"/><circle cx="686" cy="110" r="9" fill="#ffffff" stroke="#367f59"/>
+                <text x="706" y="114" class="svg-sub">one holds the query token</text>
+                <text x="900" y="84" class="svg-note">no wake-up:</text>
+                <text x="900" y="100" class="svg-note">waits for the 30 s poll</text>
+                <rect x="600" y="166" width="480" height="76" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="614" y="188" class="svg-step">domain: org, terraform, env=x</text>
+                <text x="614" y="206" class="svg-sub">1 external daemon</text>
+                <text x="614" y="228" class="svg-sub">woken; its SQL claim finds nothing</text>
+                <path d="M600,100 L520,100 L520,121 L494,121" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p2-queue-ctl)"/>
+                <text x="528" y="92" class="svg-sub">claim</text>
+                <text x="528" y="114" class="svg-sub">at poll</text>
+                <rect x="600" y="306" width="480" height="52" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="614" y="328" class="svg-step">NOTIFY provisioner_job_posted</text>
+                <text x="614" y="346" class="svg-sub">{organization_id, type, tags: untagged}</text>
+                <path d="M840,306 L840,246" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p2-queue-state)"/>
+                <text x="852" y="284" class="svg-sub">plain subset test passes:</text>
+                <text x="852" y="300" class="svg-sub">wakes one domain (D45)</text>
+                <text x="600" y="392" class="svg-note">Dropped pubsub messages wake every domain. Rows and times are illustrative.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The claim order and the tag rule are in SQL; the wake-up rule is in Go, and the two disagree about untagged
+              jobs. The cost is latency, bounded by the 30-second poll, not a lost job. Mechanism
+              <span class="src">from the code</span>; the rows are a <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <p>
+            One shortcut skips the queue. Deleting a workspace when no eligible provisioner has been seen for 90 seconds
+            completes the job inside the build transaction and marks the workspace deleted without running Terraform, so
+            that an audit entry still exists (<code>coder/coderd/wsbuilder/wsbuilder.go:568-608</code>).
+          </p>
+
+          <h2 id="p2-envelope-session"><span class="secnum">04</span>The envelope and the Session</h2>
+          <p>
+            A claim returns a row. Before the daemon gets anything, coderd turns that row into an <code>AcquiredJob</code>:
+            an envelope holding everything Terraform will see. The daemon then drives one session with the Terraform
+            provisioner in a fixed order and reports back every five seconds.
+          </p>
+          <h3>What goes in the envelope</h3>
+          <p>
+            The workspace's entire Terraform state travels inside <code>AcquiredJob</code> as raw bytes
+            (<code>coder/provisionerd/proto/provisionerd.proto:23</code>) <span class="src">from the code</span>. There is no
+            Terraform backend; coderd is the state store, and <a href="#p2-terraform">§05</a> follows those bytes round
+            trip. dRPC messages are capped at 4 MiB, a compile-time constant set as the reader's maximum buffer, not a flag
+            (<code>coder/codersdk/drpcsdk/transport.go:18-35</code>). Large Init results are split into 2 MiB chunks, but the
+            state field is not. What an over-cap envelope does is decided inside the <code>storj.io/drpc</code> library,
+            which was not read, and how close real states get to the cap was not measured; both are open in
+            <a href="#p2-sources">Sources</a>.
+          </p>
+          <p>
+            For a workspace build, coderd also fills in fresh credentials. Every START mints a new API key for the owner,
+            named <code>&lt;owner-id&gt;_&lt;workspace-id&gt;_session_token</code>, deleting the previous one; STOP and DELETE
+            delete it (<code>coder/coderd/provisionerdserver/provisionerdserver.go:744-756</code>, <code>:3292-3333</code>).
+            It gets the default scope, <code>coder:all</code>, and the lifetime
+            <code>--max-token-lifetime</code>, about 100 years by default (<code>:3305-3311</code>;
+            <code>coder/coderd/apikey/apikey.go:78-95</code>; <code>coder/codersdk/deployment.go:3456-3463</code>)
+            <span class="src">from the code</span>. A template that writes it into a resource leaves a full owner
+            credential there until the next build.
+            <a href="../identity-and-scale/#p5-tokens">Part 5</a> reads the <code>api_keys</code> row such a key is.
+            If OIDC is configured, coderd refreshes the owner's OIDC access token and ships it with every build.
+            External-auth links are refreshed too, and invalid ones are skipped without a word (<code>:734-742</code>,
+            <code>:840-852</code>). On a prebuild claim, coderd re-sends the agent tokens from build 1, so a token baked
+            into an immutable VM or container attribute does not force a replacement (<code>:872-897</code>). The job's
+            metadata carries 25 fields, among them the owner's SSH key pair and a task prompt (<code>:911-939</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The envelope's shape is versioned as the provisionerd API, 1.18 at the pin; the <code>user_secrets</code> fields
+            1.17 added lived four weeks, v2.33.0 to v2.34.0 (<code>coder/provisionerd/proto/version.go:89-98</code>;
+            <a href="../ai-and-project/#D78">D78</a>, class E).
+          </p>
+          <h3>One job, one Session, one order</h3>
+          <p>
+            A daemon runs at most one job at a time. Its loop acquires, builds a single runner, calls <code>Run()</code>
+            synchronously and loops (<code>coder/provisionerd/provisionerd.go:405-438</code>). The protocol between the
+            daemon and the Terraform provisioner is not a set of calls but one bidirectional dRPC stream,
+            <code>Provisioner.Session</code>. Config comes first; the only legal orders after it are Init→Parse,
+            Init→Plan→Graph and Init→Plan→Apply→Graph (<code>coder/provisionersdk/proto/provisioner.proto:579-604</code>).
+            The SDK kills the stream on any other order, except that Graph needs only Init
+            (<code>coder/provisionersdk/session.go:99-166</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            For a build the runner picks the apply stage's name and whether to commit quota from the transition. The
+            excerpt is <code>coder/provisionerd/runner/runner.go:888-901</code>:
+          </p>
+<pre><code>	var (
+		applyStage  string
+		commitQuota bool
+	)
+	switch r.job.GetWorkspaceBuild().Metadata.WorkspaceTransition {
+	case sdkproto.WorkspaceTransition_START:
+		applyStage = "Starting workspace"
+		commitQuota = true
+	case sdkproto.WorkspaceTransition_STOP:
+		applyStage = "Stopping workspace"
+		commitQuota = true
+	case sdkproto.WorkspaceTransition_DESTROY:
+		applyStage = "Destroying workspace"
+	}</code></pre>
+          <p>
+            So a build is Init, Plan, CommitQuota for START and STOP only, Apply, then Graph; a delete never commits quota.
+            A cached modules file, if named, is fetched from coderd before Init (<code>:916-929</code>). On a graph failure the runner's warning log
+            prints the wrong error; the job carries the right one (<a href="../ai-and-project/#D47">D47</a>, class A,
+            cosmetic).
+          </p>
+          <h3>The scratch directory</h3>
+          <p>
+            Each session gets a fresh UUID and its own directory, <code>&lt;workdir&gt;/Session&lt;uuid&gt;</code>, removed
+            when it ends; directories older than seven days are swept when the next session starts
+            (<code>coder/provisionersdk/session.go:29-59</code>). The template tar is extracted into it. Non-local paths are
+            refused. But only directories and regular files are written: symlinks and hardlinks fall
+            through the switch and are skipped silently (<a href="../ai-and-project/#D57">D57</a>, class D). And each file is
+            copied with a 10 MiB limit. The excerpt is <code>coder/provisionersdk/tfpath/tfpath.go:160-166</code>:
+          </p>
+<pre><code>			hash := crc32.NewIEEE()
+			hashReader := io.TeeReader(reader, hash)
+			// Max file size of 10MiB.
+			size, err := io.CopyN(file, hashReader, 10&lt;&lt;20)
+			if xerrors.Is(err, io.EOF) {
+				err = nil
+			}</code></pre>
+          <p>
+            <code>io.CopyN</code> returns no error once it has copied <i>n</i> bytes, and the extractor never compares
+            against the header's size. A template file larger than 10 MiB is truncated at 10 MiB with no error
+            (<a href="../ai-and-project/#D42">D42</a>, class A, still on main). Not reproduced here.
+          </p>
+          <h3>The heartbeat is the cancel channel</h3>
+          <p>
+            While the session runs, the runner calls <code>UpdateJob</code> every 5 seconds. Each call flushes the logs
+            buffered since the last one and reads back one boolean, <code>Canceled</code>.
+            Each call has a 30-second timeout, and a failed call fails the job rather than retrying
+            (<code>coder/provisionerd/provisionerd.go:76-84</code>; <code>runner.go:352-353</code>, <code>:487-494</code>)
+            <span class="src">from the code</span>. coderd has no other way to tell a daemon to stop. The excerpt is
+            <code>coder/provisionerd/runner/runner.go:496-510</code>:
+          </p>
+<pre><code>		if !resp.Canceled {
+			ticker.Reset(r.updateInterval)
+			continue
+		}
+		r.logger.Info(ctx, "attempting graceful cancellation")
+		r.Cancel()
+		// Mark the job as failed after a minute of pending cancellation.
+		timer := time.NewTimer(r.forceCancelInterval)
+		select {
+		case &lt;-timer.C:
+			r.logger.Debug(ctx, "cancel timed out")
+			err := r.Fail(ctx, r.failedJobf("Cancel timed out"))
+			if err != nil {
+				r.logger.Warn(ctx, "failed to call FailJob", slog.Error(err))
+			}</code></pre>
+          <p>
+            The comment says "a minute"; <code>forceCancelInterval</code> defaults to 10 minutes. That drift is one of four
+            stale comments in this path; the others are a sort called descending that is ascending, an Init error that says
+            "plan response too large", and a Graph rule the SDK does not enforce
+            (<a href="../ai-and-project/#D51">D51</a>, class C). Figure
+            5 draws the timers. <code>r.Cancel()</code> reaches Terraform as SIGINT. If
+            Terraform has not exited three minutes later, the provisioner kills it. coderd's reaper treats a running job
+            with no update for five minutes as hung, and a pending job untouched for 30 minutes as dead, at most ten per run
+            (<code>coder/coderd/jobreaper/detector.go:20-40</code>). That clock runs from the job's last update, not from the
+            cancel. After <code>Canceled</code> comes back, the heartbeat goroutine sits in the wait above; only log flushes
+            still call <code>UpdateJob</code>
+            (<code>runner.go:473-520</code>, <code>:1159-1176</code>) <span class="recon">reconstruction</span>. A quiet
+            Terraform is therefore killed at three minutes, before the reaper's five would call the job hung.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-cancel-clock">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">Cancelling a build: four clocks, from the next heartbeat to the reaper</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 360" style="min-width: 700px" role="img" aria-label="A timeline from the moment a cancel is requested, with a separate inset for the reaper. Lane 1, daemon heartbeat: UpdateJob every 5 seconds; the first one after the request returns Canceled true, and then the ticker stops. Lane 2, terraform: SIGINT at that heartbeat, a kill 3 minutes later if it has not exited. Lane 3, runner: if the job has not finished 10 minutes after cancel began, FailJob with Cancel timed out. A separate inset, coderd reaper, measured from the job's last update rather than from the cancel: a running job with no update for 5 minutes is hung, a pending job untouched for 30 minutes is dead. The axis is not to scale.">
+                <defs>
+                  <marker id="fig-p2-cancel-clock-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="62" class="svg-lane">HEARTBEAT</text>
+                <text x="20" y="126" class="svg-lane">TERRAFORM</text>
+                <text x="20" y="190" class="svg-lane">RUNNER</text>
+                <line x1="130" y1="226" x2="1070" y2="226" stroke="#252525" stroke-width="1.2"/>
+                <line x1="170" y1="40" x2="170" y2="232" stroke="#ad4b43" stroke-width="1.2" stroke-dasharray="4 3"/>
+                <text x="176" y="34" class="svg-sub">cancel requested</text>
+                <text x="164" y="246" class="svg-sub">0</text>
+                <text x="222" y="246" class="svg-sub">≤ 5 s</text>
+                <text x="504" y="246" class="svg-sub">+3 min</text>
+                <text x="796" y="246" class="svg-sub">+10 min</text>
+                <text x="880" y="246" class="svg-note">from the request; not to scale</text>
+                <line x1="130" y1="58" x2="230" y2="58" stroke="#deded9" stroke-width="1"/>
+                <circle cx="134" cy="58" r="5" fill="#3c6f97"/>
+                <circle cx="152" cy="58" r="5" fill="#3c6f97"/>
+                <circle cx="230" cy="58" r="6" fill="#ad4b43"/>
+                <text x="246" y="54" class="svg-sub">UpdateJob returns Canceled: true</text>
+                <text x="246" y="74" class="svg-sub">then the 5 s ticker stops; only log flushes still call UpdateJob</text>
+                <line x1="230" y1="64" x2="230" y2="112" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-cancel-clock-ctl)"/>
+                <rect x="230" y="110" width="290" height="24" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="240" y="126" class="svg-sub">SIGINT, graceful</text>
+                <rect x="520" y="110" width="12" height="24" fill="#ad4b43"/>
+                <text x="540" y="126" class="svg-sub">kill if still running</text>
+                <rect x="230" y="174" width="590" height="24" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="240" y="190" class="svg-sub">waits for Terraform to return</text>
+                <rect x="820" y="174" width="12" height="24" fill="#ad4b43"/>
+                <text x="840" y="190" class="svg-sub">FailJob</text>
+                <text x="840" y="206" class="svg-sub">"Cancel timed out"</text>
+                <rect x="20" y="272" width="1060" height="78" rx="6" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="5 3"/>
+                <text x="34" y="294" class="svg-lane">REAPER, A SEPARATE CLOCK: TIME SINCE THE JOB'S LAST UPDATE</text>
+                <rect x="34" y="310" width="12" height="24" fill="#ad4b43"/>
+                <text x="56" y="327" class="svg-sub">RUNNING job, no update for 5 min: hung, terminated</text>
+                <rect x="560" y="310" width="12" height="24" fill="#ad4b43"/>
+                <text x="582" y="327" class="svg-sub">PENDING job untouched for 30 min: dead (no cancel)</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The daemon learns of a cancel only by asking, so the first step can take up to one heartbeat. Terraform gets
+              three minutes to stop, the runner ten. The reaper keeps its own clock, from the last update: its five-minute
+              rule catches a daemon that vanished, and the three-minute kill sits below it because the heartbeat stops once
+              the cancel is seen. Timers <span class="src">from the code</span>; the
+              layout is a <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h2 id="p2-terraform"><span class="secnum">05</span>Shelling out to Terraform: env, state, plan, apply</h2>
+          <p>
+            Inside the session, the Terraform provisioner does what a person at a shell would do. It runs the
+            <code>terraform</code> binary with ordinary flags in the scratch directory. There is no Terraform Cloud, no remote
+            backend and no Coder fork of Terraform. What is unusual is what goes into the directory and the environment, and
+            where the state comes from and goes back to.
+          </p>
+          <h3>Which terraform</h3>
+          <p>
+            The provisioner uses a <code>terraform</code> from the system if it is at least 1.1.0. A newer one than the
+            tested range is used anyway, with a "you may experience bugs" warning; only a too-old or missing one triggers a
+            download of the pinned version, 1.16.7, under a file lock polled every 100 ms
+            (<code>coder/provisioner/terraform/install.go:25-51</code>; <code>serve.go:98-126</code>)
+            <span class="src">from the code</span>. <code>Install</code> takes a <code>wantVersion</code> argument but always
+            asks the HashiCorp installer for the package constant; the argument only decides whether an existing binary is
+            reused. That is harmless while the only caller passes the same value
+            (<a href="../ai-and-project/#D46">D46</a>, class A, minor). The bundled version moved to 1.16.6 in v2.37.5 and to
+            1.16.7 in v2.37.7, two days before the pin (<code>git blame</code> on the pinned tree). <strong>Since the pin</strong>, from the release notes: the 2.37 line bundles 1.17.1
+            (v2.37.10, 3 November 2026) and then 1.17.2 (v2.37.12, 16 November), and v2.40.1 (8 December) verifies the
+            bundled binary against a checksum file.
+          </p>
+          <p>
+            All <code>terraform</code> commands under one Terraform provisioner server share one mutex
+            (<code>coder/provisioner/terraform/serve.go:137</code>, <code>executor.go:222-223</code>). That does not
+            serialise the built-in daemons. coderd's loop calls <code>newProvisionerDaemon</code> once per daemon, and each
+            call starts its own <code>terraform.Serve</code> with its own mutex (<code>coder/cli/server.go:1269-1276</code>,
+            <code>:1725-1748</code>) <span class="src">from the code</span>. So a default install can run three
+            <code>terraform</code> processes at once, inside coderd's container and against its CPU and memory. The plugin
+            cache, <code>TF_PLUGIN_CACHE_DIR</code>, is enabled only on Linux, and the comment admits nobody knows why other
+            systems fail; cached plugins unused for 30 days are swept at each Init (<code>executor.go:50-55</code>;
+            <code>provision.go:28</code>).
+          </p>
+          <h3>Plain commands</h3>
+          <p>
+            The command lines are fixed: <code>init -no-color -input=false</code>, then plan, then
+            <code>apply -no-color -auto-approve -input=false -json &lt;planfile&gt;</code>, then <code>show -json</code> and
+            <code>graph</code> (<code>coder/provisioner/terraform/executor.go:242-567</code>). The plan arguments are
+            <code>coder/provisioner/terraform/executor.go:301-312</code>:
+          </p>
+<pre><code>	args := []string{
+		"plan",
+		"-no-color",
+		"-input=false",
+		"-json",
+		"-refresh=true",
+		"-out=" + planfilePath,
+	}
+	destroy := metadata.GetWorkspaceTransition() == proto.WorkspaceTransition_DESTROY
+	if destroy {
+		args = append(args, "-destroy")
+	}</code></pre>
+          <p>
+            A delete is not <code>terraform destroy</code>. It is a plan with <code>-destroy</code> followed by an apply of
+            that plan file, which has the same effect. Apply sends no plan over
+            the wire; the plan file waits in the session directory between the two calls
+            (<code>coder/provisionersdk/proto/provisioner.proto:451-452</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>coderd is the backend</h3>
+          <p>
+            Before plan, the provisioner writes the state bytes from the envelope to <code>terraform.tfstate</code> in the
+            session directory, mode 0600. After apply it reads the file back from disk and returns the bytes
+            (<code>coder/provisioner/terraform/provision.go:197-203</code>; <code>executor.go:552-556</code>). Figure
+            6 follows one state from row to row. The failure branches matter. A failed plan returns no
+            state, and <code>FailJob</code> overwrites the build's state only when the failure carries some, so the new build
+            keeps the copy wsbuilder made. A failed apply re-reads whatever state file exists and returns it with the error,
+            because Terraform may have created resources before failing; coderd stores that partial state. And a destroy with
+            no state at all short-circuits at both Plan and Apply with "there is nothing to do", so a workspace with broken
+            parameters and no state can still be deleted (<code>provision.go:186-195</code>, <code>:300-331</code>;
+            <code>coder/coderd/provisionerdserver/provisionerdserver.go:1417-1425</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-state-journey">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">Where the Terraform state lives during one build, and what each failure leaves behind</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 300" style="min-width: 700px" role="img" aria-label="Six boxes left to right joined by dashed state arrows: build N row with provisioner_state bytea; build N+1 row, a byte copy made by wsbuilder; AcquiredJob.state, raw bytes over dRPC; the session directory's terraform.tfstate at mode 0600; plan then apply with terraform.tfplan, read back after apply; CompleteJob writing the state to build N+1's row. Below the session directory, before plan, a branch: destroy with no state file, nothing to do, plan and apply skipped. Below the plan-and-apply box two branches: plan fails, no state returned, build N+1 keeps the copy; apply fails, partial state returned and stored by FailJob.">
+                <defs>
+                  <marker id="fig-p2-state-journey-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p2-state-journey-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">POSTGRES</text>
+                <text x="392" y="26" class="svg-lane">WIRE</text>
+                <text x="578" y="26" class="svg-lane">PROVISIONER DISK</text>
+                <text x="950" y="26" class="svg-lane">POSTGRES</text>
+                <rect x="20" y="40" width="130" height="64" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="30" y="64" class="svg-step">build N row</text>
+                <text x="30" y="84" class="svg-sub">provisioner_state</text>
+                <text x="30" y="98" class="svg-sub">bytea</text>
+                <rect x="206" y="40" width="130" height="64" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="216" y="64" class="svg-step">build N+1 row</text>
+                <text x="216" y="84" class="svg-sub">wsbuilder copies</text>
+                <text x="216" y="98" class="svg-sub">the bytes</text>
+                <rect x="392" y="40" width="130" height="64" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="402" y="64" class="svg-step">AcquiredJob.state</text>
+                <text x="402" y="84" class="svg-sub">raw bytes, dRPC</text>
+                <text x="402" y="98" class="svg-sub">4 MiB message cap</text>
+                <rect x="578" y="40" width="130" height="64" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="588" y="64" class="svg-step">Session&lt;uuid&gt;/</text>
+                <text x="588" y="84" class="svg-sub">terraform.tfstate</text>
+                <text x="588" y="98" class="svg-sub">mode 0600</text>
+                <rect x="764" y="40" width="130" height="64" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="774" y="64" class="svg-step">plan, then apply</text>
+                <text x="774" y="84" class="svg-sub">terraform.tfplan</text>
+                <text x="774" y="98" class="svg-sub">read back from disk</text>
+                <rect x="950" y="40" width="130" height="64" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="960" y="64" class="svg-step">CompleteJob</text>
+                <text x="960" y="84" class="svg-sub">new state into</text>
+                <text x="960" y="98" class="svg-sub">build N+1 row</text>
+                <path d="M150,72 L202,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M336,72 L388,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M522,72 L574,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M708,72 L760,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M894,72 L946,72" stroke="#765b98" stroke-width="1.8" stroke-dasharray="6 4" fill="none" marker-end="url(#fig-p2-state-journey-state)"/>
+                <path d="M643,104 L643,130 L520,130 L520,176" stroke="#252525" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-state-journey-ctl)"/>
+                <text x="530" y="150" class="svg-note">before plan</text>
+                <rect x="420" y="180" width="200" height="64" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="432" y="202" class="svg-step">destroy, no state</text>
+                <text x="432" y="220" class="svg-sub">"nothing to do":</text>
+                <text x="432" y="236" class="svg-sub">plan and apply skipped</text>
+                <path d="M829,104 L829,130 L760,130 L760,176" stroke="#252525" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-state-journey-ctl)"/>
+                <path d="M829,130 L975,130 L975,176" stroke="#252525" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-state-journey-ctl)"/>
+                <rect x="660" y="180" width="200" height="64" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="672" y="202" class="svg-step">plan fails</text>
+                <text x="672" y="220" class="svg-sub">no state returned;</text>
+                <text x="672" y="236" class="svg-sub">N+1 keeps the copy</text>
+                <rect x="880" y="180" width="200" height="64" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="892" y="202" class="svg-step">apply fails</text>
+                <text x="892" y="220" class="svg-sub">partial state returned,</text>
+                <text x="892" y="236" class="svg-sub">FailJob stores it</text>
+                <text x="20" y="282" class="svg-note">Dashed purple: the state bytes. Black: control branches. There is no Terraform backend block; coderd is the store.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The state leaves Postgres as bytes, lives for one session as a 0600 file and comes back as bytes. Every
+              failure path is decided by whether the provisioner returns state, not by Terraform's own locking.
+              <span class="src">from the code</span>: <code>wsbuilder.go</code>, <code>provision.go</code>,
+              <code>provisionerdserver.go</code>.
+            </p>
+          </figure>
+
+          <h3>Around the commands</h3>
+          <p>
+            Several small behaviours sit around those five commands. Init hashes <code>.terraform.lock.hcl</code> with
+            CRC32 before and after, and if Terraform rewrote it, warns that missing platform hashes should be fixed with
+            <code>terraform providers lock</code> for five platforms (<code>executor.go:226-277</code>). For template imports, Init tars <code>.terraform/modules</code>, remote modules only, up to 20 MB, skipping
+            modules that do not fit; that tar is the module cache <a href="#p2-template">§02</a> and
+            <a href="#p2-envelope-session">§04</a> rely on (<code>coder/provisioner/terraform/modules.go:30</code>,
+            <code>:131-140</code>). Its sort comment says "descending so that we skip the largest"; the comparator sorts
+            ascending (<a href="../ai-and-project/#D51">D51</a>).
+          </p>
+          <p>
+            Plan also records which resources would be replaced, with the attribute paths that force it. On a prebuild
+            claim any replacement is logged in full, because it defeats the point of the prebuild
+            (<code>executor.go:341-375</code>). And one comment concedes a gap: if neither cancel nor completion closes the
+            context, provisioner shutdown does not wait for a running <code>terraform</code> process
+            (<code>provision.go:48-50</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>The environment</h3>
+          <p>
+            Terraform inherits the provisioner's environment, filtered. <code>safeEnviron</code> drops every variable whose
+            name starts with <code>CODER_</code>, to keep secrets such as the Postgres connection string out of Terraform
+            (issue #4635). As a second check, the package sets a canary, <code>CODER_DONT_PASS=true</code>, in its own
+            process at init, and refuses to run Terraform if the canary survives the filter
+            (<code>coder/provisioner/terraform/safeenv.go:8-23</code>; <code>executor.go:85-87</code>). The name parser
+            both checks use is <code>coder/provisioner/terraform/safeenv.go:25-31</code>:
+          </p>
+<pre><code>func envName(env string) string {
+	parts := strings.SplitN(env, "=", 1)
+	if len(parts) &gt; 0 {
+		return parts[0]
+	}
+	return ""
+}</code></pre>
+          <p>
+            <code>strings.SplitN(s, "=", 1)</code> returns at most one substring, the whole input. So <code>envName</code>
+            returns <code>KEY=VALUE</code>, and <code>envName(e) == "CODER_DONT_PASS"</code> is never true. The canary can
+            never fire. The strip still works, because it tests <code>HasPrefix(name, "CODER_")</code>, which a whole
+            <code>KEY=VALUE</code> string also satisfies. The line dates from 19 October 2022, so the second check has been
+            inert for four years (<a href="../ai-and-project/#D41">D41</a>, class A, still on main).
+          </p>
+          <p>
+            The prefix is the only filter. Everything else in the provisioner's environment reaches Terraform:
+            <code>PATH</code>, <code>HOME</code>, <code>AWS_*</code>, <code>GOOGLE_*</code>, <code>KUBECONFIG</code>, any
+            cloud credential <span class="src">from the code</span>. With built-in daemons that is coderd's own environment,
+            so whatever cloud identity coderd holds is available to every template's providers and
+            <code>data "external"</code> programs. To keep those apart, run external provisioner daemons with their own,
+            narrower credentials and tag templates onto them <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            Then the provisioner adds its own variables. The excerpt is
+            <code>coder/provisioner/terraform/provision.go:362-384</code>:
+          </p>
+<pre><code>	env = append(env,
+		"CODER_AGENT_URL="+metadata.GetCoderUrl(),
+		"CODER_WORKSPACE_TRANSITION="+strings.ToLower(metadata.GetWorkspaceTransition().String()),
+		"CODER_WORKSPACE_NAME="+metadata.GetWorkspaceName(),
+		"CODER_WORKSPACE_OWNER="+metadata.GetWorkspaceOwner(),
+		"CODER_WORKSPACE_OWNER_EMAIL="+metadata.GetWorkspaceOwnerEmail(),
+		"CODER_WORKSPACE_OWNER_NAME="+metadata.GetWorkspaceOwnerName(),
+		"CODER_WORKSPACE_OWNER_OIDC_ACCESS_TOKEN="+metadata.GetWorkspaceOwnerOidcAccessToken(),
+		"CODER_WORKSPACE_OWNER_GROUPS="+string(ownerGroups),
+		"CODER_WORKSPACE_OWNER_SSH_PUBLIC_KEY="+metadata.GetWorkspaceOwnerSshPublicKey(),
+		"CODER_WORKSPACE_OWNER_SSH_PRIVATE_KEY="+metadata.GetWorkspaceOwnerSshPrivateKey(),
+		"CODER_WORKSPACE_OWNER_LOGIN_TYPE="+metadata.GetWorkspaceOwnerLoginType(),
+		"CODER_WORKSPACE_OWNER_RBAC_ROLES="+string(ownerRbacRoles),
+		"CODER_WORKSPACE_ID="+metadata.GetWorkspaceId(),
+		"CODER_WORKSPACE_OWNER_ID="+metadata.GetWorkspaceOwnerId(),
+		"CODER_WORKSPACE_OWNER_SESSION_TOKEN="+metadata.GetWorkspaceOwnerSessionToken(),
+		"CODER_WORKSPACE_TEMPLATE_ID="+metadata.GetTemplateId(),
+		"CODER_WORKSPACE_TEMPLATE_NAME="+metadata.GetTemplateName(),
+		"CODER_WORKSPACE_TEMPLATE_VERSION="+metadata.GetTemplateVersion(),
+		"CODER_WORKSPACE_BUILD_ID="+metadata.GetWorkspaceBuildId(),
+		"CODER_TASK_ID="+metadata.GetTaskId(),
+		"CODER_TASK_PROMPT="+metadata.GetTaskPrompt(),
+		awsSDKUserAgentEnv(safeEnvironValue(env, awsSDKUserAgentEnvKey)),</code></pre>
+          <p>
+            That is 21 fixed <code>CODER_*</code> variables, one per line at <code>provision.go:363-383</code>
+            <span class="src">from the code</span>. Three are live owner credentials: the OIDC access token, the SSH
+            private key and the session token minted for this build. After them come the seven
+            <code>CODER_AGENT_SCRIPT_&lt;os&gt;_&lt;arch&gt;</code> bootstrap scripts, the parameter variables (current and
+            previous), every external-auth token under two names, prebuild flags, a reused agent token on a claim, and
+            <code>TF_LOG=JSON</code> when a log level is set (<code>:386-422</code>) <span class="src">from the code</span>.
+            Figure 7 draws the result.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-env-sieve">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">What Terraform's environment holds: a strip that works, a canary that cannot fire, and the owner's secrets</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 330" style="min-width: 700px" role="img" aria-label="Left, the provisioner process environment: PATH, HOME, TF_ variables and any cloud credentials, which pass through, and CODER_ variables such as the Postgres URL and the canary CODER_DONT_PASS. A filter strips every CODER_ variable by prefix; below it a canary sensor is drawn as one that never trips. Then six groups are added: 21 fixed CODER variables, of which the session token, OIDC access token and SSH private key are highlighted; parameter variables; external-auth tokens; seven agent bootstrap scripts; prebuild flags, a running agent token and TF_LOG. All flow into terraform plan. terraform apply gets the same environment minus the parameter variables and the external-auth tokens.">
+                <defs>
+                  <marker id="fig-p2-env-sieve-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">PROVISIONER PROCESS</text>
+                <rect x="20" y="40" width="220" height="120" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="32" y="58" class="svg-sub">PATH, HOME, TF_*, cloud</text>
+                <text x="32" y="74" class="svg-sub">creds: passed through</text>
+                <text x="32" y="94" class="svg-sub">CODER_* settings,</text>
+                <text x="32" y="110" class="svg-sub">e.g. the Postgres URL</text>
+                <text x="32" y="130" class="svg-sub">CODER_DONT_PASS=true</text>
+                <text x="32" y="150" class="svg-note">the canary, set at init</text>
+                <path d="M240,100 L272,100" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-env-sieve-data)"/>
+                <rect x="276" y="40" width="34" height="120" rx="3" fill="#f7e3c8" stroke="#d98226" stroke-dasharray="6 4"/>
+                <text x="250" y="182" class="svg-sub">strip CODER_*</text>
+                <text x="250" y="198" class="svg-sub">by prefix</text>
+                <circle cx="293" cy="226" r="11" fill="#ffffff" stroke="#b8b8b1" stroke-width="2"/>
+                <line x1="285" y1="218" x2="301" y2="234" stroke="#ad4b43" stroke-width="2"/>
+                <text x="250" y="258" class="svg-sub">canary check</text>
+                <text x="250" y="274" class="svg-sub">never trips</text>
+                <text x="250" y="290" class="svg-sub">(D41)</text>
+                <path d="M310,100 L360,100" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-env-sieve-data)"/>
+                <text x="372" y="26" class="svg-lane">ADDED BY PROVISIONENV</text>
+                <rect x="372" y="40" width="400" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="384" y="58" class="svg-sub">21 fixed CODER_*: URL, transition, owner, IDs</text>
+                <rect x="392" y="72" width="380" height="28" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="404" y="90" class="svg-sub">of which: session token, OIDC token, SSH key</text>
+                <rect x="372" y="108" width="400" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="384" y="126" class="svg-sub">7 × CODER_AGENT_SCRIPT_&lt;os&gt;_&lt;arch&gt;</text>
+                <rect x="372" y="144" width="400" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97" stroke-dasharray="5 3"/>
+                <text x="384" y="162" class="svg-sub">CODER_PARAMETER_&lt;sha256&gt;, _PREVIOUS_</text>
+                <rect x="372" y="180" width="400" height="28" rx="4" fill="#f3dfdc" stroke="#ad4b43" stroke-dasharray="5 3"/>
+                <text x="384" y="198" class="svg-sub">external-auth tokens, two names each</text>
+                <rect x="372" y="216" width="400" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="384" y="234" class="svg-sub">prebuild flags, agent token, TF_LOG=JSON</text>
+                <text x="372" y="270" class="svg-note">dashed: plan only. Red: credentials.</text>
+                <line x1="790" y1="54" x2="790" y2="230" stroke="#3c6f97" stroke-width="1.5"/>
+                <line x1="772" y1="54" x2="790" y2="54" stroke="#3c6f97" stroke-width="1.5"/>
+                <line x1="772" y1="230" x2="790" y2="230" stroke="#3c6f97" stroke-width="1.5"/>
+                <path d="M790,100 L846,100" stroke="#3c6f97" stroke-width="3" marker-end="url(#fig-p2-env-sieve-data)"/>
+                <rect x="850" y="66" width="230" height="70" rx="6" fill="#f7e3c8" stroke="#d98226" stroke-width="1.5"/>
+                <text x="864" y="94" class="svg-step">terraform plan</text>
+                <text x="864" y="114" class="svg-sub">every group</text>
+                <path d="M790,210 L846,210" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-env-sieve-data)"/>
+                <rect x="850" y="186" width="230" height="50" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="864" y="207" class="svg-step">terraform apply</text>
+                <text x="864" y="226" class="svg-sub">no parameters, no ext-auth</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Any provider or <code>external</code> data source in a template runs inside this environment and can read
+              every value in it. Marking an attribute <code>Sensitive</code> hides it from CLI output, not from the process.
+              <span class="src">from the code</span>: <code>safeenv.go</code>, <code>provision.go:347-425</code>.
+            </p>
+          </figure>
+
+          <p>
+            Writing a template is a privileged role. That is the author's conclusion from what follows. Every provider and
+            every <code>data "external"</code> program in a template can read the building owner's session token, OIDC
+            token and SSH private key during plan (<a href="../ai-and-project/#D54">D54</a>, class D, by design). Whoever
+            may push a template version, the owner and template-admin roles and their organization-level counterparts
+            (<a href="../control-plane/#p1-authz">Part 1</a>), can therefore act as any user who builds from it. Apply
+            runs with <code>provisionEnv(…, nil, nil, nil)</code>: the same base without parameters or external-auth
+            tokens, since parameter values are already frozen into the plan file (<code>provision.go:314</code>). Each command also logs the names of the provisioner's <code>TF_*</code> variables at WARN, with values
+            redacted except for a ten-name allowlist (<code>provision.go:428-462</code>).
+          </p>
+
+          <h2 id="p2-state-to-rows"><span class="secnum">06</span>From state to rows: the token, the agents, CompleteJob</h2>
+          <p>
+            Terraform has run. The state now describes a container and a <code>coder_agent</code>. coderd has to turn that
+            into rows it can serve: resources, agents, apps and the credential the agent will present when it dials in. That
+            credential is the surprising part. coderd does not issue it.
+          </p>
+          <h3>The token is born in Terraform</h3>
+          <p>
+            When Terraform creates <code>coder_agent</code>, the provider gives it a random UUID as its ID and a token from
+            <code>agentAuthToken</code>. The excerpt is <code>terraform-provider-coder/provider/agent.go:510-527</code>:
+          </p>
+<pre><code>func agentAuthToken(ctx context.Context, agentID string) string {
+	existingToken := helpers.OptionalEnv(RunningAgentTokenEnvironmentVariable(agentID))
+	if existingToken == "" {
+		// Most of the time, we will generate a new token for the agent.
+		// In the case of a prebuilt workspace being claimed, we will override with
+		// an existing token provided below.
+		token := uuid.NewString()
+		return token
+	}
+
+	// An existing token was provided for this agent. That means that this
+	// is a prebuilt workspace in the process of being claimed.
+	// We should reuse the token.
+	tflog.Info(ctx, "using provided agent token for prebuild", map[string]interface{}{
+		"agent_id": agentID,
+	})
+	return existingToken
+}</code></pre>
+          <p>
+            By default the agent credential is <code>uuid.NewString()</code>, run inside the Terraform process. The only
+            exception is a prebuild claim, where coderd passes build 1's token back in so that a token baked into an
+            immutable VM or container attribute does not force a replacement
+            (<code>coder/coderd/provisionerdserver/provisionerdserver.go:872-897</code>). The variable's name is
+            <code>CODER_RUNNING_WORKSPACE_AGENT_TOKEN_</code> plus the SHA-256 of the agent ID, and the ID passed today is
+            always empty, "unused for now" (<code>agent.go:538-542</code>). The read path calls
+            <code>agentAuthToken</code> too, with the same empty ID, so refreshing an existing agent really draws a new UUID
+            (<code>agent.go:55-60</code>) <span class="src">from the code</span>. Every build runs plan with
+            <code>-refresh=true</code>, so every build gets a new token. That fits the rest of the pipeline: each build
+            inserts new agent rows that adopt the state's token, and the docker template recreates its container on each
+            start, so the new container carries the new token <span class="recon">reconstruction</span>. What happens to a
+            template whose compute resource outlives a build was not traced. Almost every <code>coder_agent</code>
+            attribute is also <code>ForceNew</code> (a change destroys and recreates the resource): editing a startup script
+            replaces the agent, with a new ID (<code>agent.go:84-366</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The same resource fills <code>init_script</code>. The provider does not contain the bootstrap script; it reads
+            <code>CODER_AGENT_SCRIPT_&lt;os&gt;_&lt;arch&gt;</code> from the environment of <a href="#p2-terraform">§05</a>
+            and substitutes <code>${ACCESS_URL}</code> and <code>${AUTH_TYPE}</code> (<code>agent.go:494-503</code>). coderd
+            embeds three scripts (PowerShell, Linux sh, Darwin sh) and exports them for seven pairs
+            (<code>coder/provisionersdk/agent.go:14-54</code>). The provider accepts any of three operating systems with any
+            of three architectures, so <code>windows</code> or <code>darwin</code> with <code>armv7</code> passes
+            validation and gets an empty <code>init_script</code> with no error
+            (<a href="../ai-and-project/#D60">D60</a>, class D). The same scripts are served unauthenticated at
+            <code>GET /api/v2/init-script/{os}/{arch}</code> for agents started outside Terraform. That endpoint's
+            <code>Content-Digest</code> header is <code>%x</code> of the <em>base64 string</em> of the SHA-256, which is
+            neither plain hex nor RFC 9530, and nothing in Coder checks it (<a href="../ai-and-project/#D52">D52</a>, class
+            C).
+          </p>
+          <p>
+            The docker template wires both values into the container. The excerpt is
+            <code>coder/examples/templates/docker/main.tf:174-183</code>:
+          </p>
+<pre><code>resource "docker_container" "workspace" {
+  count = data.coder_workspace.me.start_count
+  image = "codercom/example-base:ubuntu"
+  # Uses lower() to avoid Docker restriction on container names.
+  name = "coder-${data.coder_workspace_owner.me.name}-${lower(data.coder_workspace.me.name)}"
+  # Hostname makes the shell more user friendly: coder@my-workspace:~$
+  hostname = data.coder_workspace.me.name
+  # Use the docker gateway if the access URL is 127.0.0.1
+  entrypoint = ["sh", "-c", replace(coder_agent.main.init_script, "/localhost|127\\.0\\.0\\.1/", "host.docker.internal")]
+  env        = ["CODER_AGENT_TOKEN=${coder_agent.main.token}"]</code></pre>
+          <p>
+            The entrypoint is the init script, with <code>localhost</code> rewritten to <code>host.docker.internal</code>;
+            the token goes into <code>CODER_AGENT_TOKEN</code>. On the coderd side, the agent row adopts whatever the state
+            says. The excerpt is <code>coder/coderd/provisionerdserver/provisionerdserver.go:3099-3105</code>:
+          </p>
+<pre><code>		authToken := uuid.New()
+		if prAgent.GetToken() != "" {
+			authToken, err = uuid.Parse(prAgent.GetToken())
+			if err != nil {
+				return xerrors.Errorf("invalid auth token format; must be uuid: %w", err)
+			}
+		}</code></pre>
+          <p>
+            coderd falls back to its own UUID only when the state carries none. Figure 8 traces the
+            whole path. The token is in Terraform state, in the plan output, in the container's configuration and in
+            <code>workspace_agents.auth_token</code>, where it is stored unhashed. Anyone who can read the state, the plan or
+            <code>docker inspect</code> holds the agent's credential (<a href="../ai-and-project/#D55">D55</a>, class D, by
+            design). <a href="../identity-and-scale/">Part 5</a> compares it with the hashed keys humans get.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-token-birth">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">Where the agent token is born, and every place it is copied to</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 330" style="min-width: 700px" role="img" aria-label="Top row: the provider's agentAuthToken mints uuid.NewString on create and on every refresh; the token lands in terraform.tfstate as a Sensitive attribute; coderd's CompleteJob parses it from the state; it becomes workspace_agents.auth_token, stored as a plain UUID. Bottom row: Terraform apply puts it in the docker container's env as CODER_AGENT_TOKEN; the container's entrypoint runs the init script, which downloads the coder binary from coderd and execs coder agent; the agent presents the token and coderd matches it to the row. A side branch at the left: on a prebuild claim coderd passes build 1's token back through CODER_RUNNING_WORKSPACE_AGENT_TOKEN and the provider reuses it.">
+                <defs>
+                  <marker id="fig-p2-token-birth-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-token-birth-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-token-birth-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">TERRAFORM RUN</text>
+                <text x="540" y="26" class="svg-lane">CODERD, POSTGRES</text>
+                <rect x="20" y="40" width="230" height="72" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="64" class="svg-step">provider: agentAuthToken</text>
+                <text x="32" y="84" class="svg-sub">uuid.NewString()</text>
+                <text x="32" y="100" class="svg-sub">on create and on refresh</text>
+                <rect x="280" y="40" width="230" height="72" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="292" y="64" class="svg-step">terraform.tfstate</text>
+                <text x="292" y="84" class="svg-sub">coder_agent.main.token</text>
+                <text x="292" y="100" class="svg-sub">Sensitive: hidden in CLI</text>
+                <rect x="540" y="40" width="230" height="72" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="552" y="64" class="svg-step">CompleteJob</text>
+                <text x="552" y="84" class="svg-sub">uuid.Parse(GetToken())</text>
+                <text x="552" y="100" class="svg-sub">fallback only if empty</text>
+                <rect x="800" y="40" width="280" height="72" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="812" y="64" class="svg-step">workspace_agents.auth_token</text>
+                <text x="812" y="84" class="svg-sub">plain UUID, not hashed</text>
+                <text x="812" y="100" class="svg-sub">fresh agent ID each build</text>
+                <path d="M250,76 L276,76" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p2-token-birth-state)"/>
+                <path d="M510,76 L536,76" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p2-token-birth-state)"/>
+                <path d="M770,76 L796,76" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-token-birth-data)"/>
+
+                <text x="280" y="166" class="svg-lane">THE CONTAINER</text>
+                <path d="M395,112 L395,176" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-token-birth-data)"/>
+                <rect x="280" y="180" width="230" height="72" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="292" y="204" class="svg-step">docker_container env</text>
+                <text x="292" y="224" class="svg-sub">CODER_AGENT_TOKEN=…</text>
+                <text x="292" y="240" class="svg-sub">visible to docker inspect</text>
+                <rect x="540" y="180" width="230" height="72" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="552" y="204" class="svg-step">entrypoint: init_script</text>
+                <text x="552" y="224" class="svg-sub">GET bin/coder-linux-&lt;arch&gt;</text>
+                <text x="552" y="240" class="svg-sub">exec coder agent</text>
+                <rect x="800" y="180" width="280" height="72" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="812" y="204" class="svg-step">coder agent dials coderd</text>
+                <text x="812" y="224" class="svg-sub">presents the token</text>
+                <text x="812" y="240" class="svg-sub">Part 3 starts here</text>
+                <path d="M510,216 L536,216" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-token-birth-ctl)"/>
+                <path d="M770,216 L796,216" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-token-birth-ctl)"/>
+                <path d="M940,180 L940,116" stroke="#3c6f97" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#fig-p2-token-birth-data)"/>
+                <text x="950" y="152" class="svg-sub">must match</text>
+
+                <rect x="20" y="180" width="230" height="72" rx="6" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="5 3"/>
+                <text x="32" y="204" class="svg-step">prebuild claim only</text>
+                <text x="32" y="224" class="svg-sub">build 1's token passed in</text>
+                <text x="32" y="240" class="svg-sub">as RUNNING_…_TOKEN_</text>
+                <path d="M135,180 L135,116" stroke="#3c6f97" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#fig-p2-token-birth-data)"/>
+                <text x="20" y="300" class="svg-note">Red: the row where coderd keeps the token, unhashed. The state, the container env and the row all hold the same value.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The credential that lets a process act as the workspace agent is generated by a Terraform provider, written
+              to state and copied into the container; coderd adopts it. <span class="src">from the code</span>:
+              <code>provider/agent.go</code>, <code>provisionerdserver.go</code>, <code>examples/templates/docker/main.tf</code>,
+              <code>provisionersdk/scripts/bootstrap_linux.sh</code>.
+            </p>
+          </figure>
+
+          <h3>Which resource owns which agent</h3>
+          <p>
+            Graph, the last step of the session, runs <code>terraform show -json</code> and <code>terraform graph</code>.
+            <code>ConvertState</code> parses the DOT output and attaches each agent to the closest managed,
+            non-<code>coder_*</code> resource that depends on it; ties at the same depth go to the alphabetically smaller
+            label (<code>coder/provisioner/terraform/resources.go:404-421</code>) <span class="src">from the code</span>.
+            Figure 9 uses Coder's own fixtures. In <code>conflicting-resources</code> two
+            <code>null_resource</code>s depend on <code>coder_agent.main</code> at the same depth, so the agent lands on
+            <code>first</code> and <code>second</code> is agentless. In <code>chaining-resources</code> the agent lands on
+            <code>b</code>, one hop away, not on <code>a</code>, two hops away
+            (each fixture's <code>converted_state.state.golden</code>, under <code>coder/provisioner/terraform/testdata/resources/</code>; <code>python3 -I ~/coder-ref/lab/results/provisioner/golden_resources.py</code> over 32 fixtures →
+            <code>golden_resources.out</code>) <span class="src">golden file</span>; the count of 32 is <span class="recon">measured here</span>. The fixtures were generated with provider
+            2.15.0, older than the pinned 2.19.0 (<a href="../ai-and-project/#D59">D59</a>, class D).
+          </p>
+
+          <figure class="figure" id="fig-p2-agent-placement">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">Agent placement by graph depth: a tie, a chain, and an agent nothing depends on</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 700 290" style="min-width: 700px" role="img" aria-label="Three panels. Left, the conflicting-resources golden fixture: null_resource.first and null_resource.second both depend on coder_agent.main at depth 1; the agent goes to first, the alphabetically smaller, and second has no agent. Middle, the chaining-resources fixture: a depends on b, b depends on the agent; the agent goes to b at depth 1, not a at depth 2. Right: an agent that no resource depends on is skipped without an error.">
+                <defs>
+                  <marker id="fig-p2-agent-placement-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="14" y="30" class="svg-lane">A TIE</text>
+                <rect x="40" y="56" width="150" height="34" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="52" y="78" class="svg-sub">coder_agent.main</text>
+                <rect x="14" y="160" width="100" height="44" rx="5" fill="#dfede5" stroke="#367f59" stroke-width="2"/>
+                <text x="24" y="180" class="svg-sub">first</text>
+                <text x="24" y="196" class="svg-sub">agent here</text>
+                <rect x="126" y="160" width="100" height="44" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="136" y="180" class="svg-sub">second</text>
+                <text x="136" y="196" class="svg-sub">no agent</text>
+                <path d="M64,160 L90,94" stroke="#252525" stroke-width="1.5" marker-end="url(#fig-p2-agent-placement-ctl)"/>
+                <path d="M176,160 L150,94" stroke="#252525" stroke-width="1.5" marker-end="url(#fig-p2-agent-placement-ctl)"/>
+                <text x="14" y="232" class="svg-sub">depth 1 tie:</text>
+                <text x="14" y="248" class="svg-sub">smaller label wins</text>
+
+                <text x="254" y="30" class="svg-lane">A CHAIN</text>
+                <rect x="280" y="56" width="150" height="34" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="292" y="78" class="svg-sub">coder_agent.main</text>
+                <rect x="304" y="120" width="100" height="40" rx="5" fill="#dfede5" stroke="#367f59" stroke-width="2"/>
+                <text x="314" y="144" class="svg-sub">b: depth 1</text>
+                <rect x="304" y="190" width="100" height="40" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="314" y="214" class="svg-sub">a: depth 2</text>
+                <path d="M354,120 L354,94" stroke="#252525" stroke-width="1.5" marker-end="url(#fig-p2-agent-placement-ctl)"/>
+                <path d="M354,190 L354,164" stroke="#252525" stroke-width="1.5" marker-end="url(#fig-p2-agent-placement-ctl)"/>
+                <text x="254" y="256" class="svg-sub">nearest dependent wins</text>
+
+                <text x="494" y="30" class="svg-lane">NO DEPENDENT</text>
+                <rect x="520" y="56" width="150" height="34" rx="5" fill="#f3dfdc" stroke="#ad4b43" stroke-dasharray="5 3"/>
+                <text x="532" y="78" class="svg-sub">coder_agent.dev</text>
+                <rect x="544" y="160" width="100" height="44" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="554" y="180" class="svg-sub">container</text>
+                <text x="554" y="196" class="svg-sub">no depends_on</text>
+                <text x="494" y="122" class="svg-note">no edge to the agent</text>
+                <text x="494" y="232" class="svg-sub">agent skipped:</text>
+                <text x="494" y="248" class="svg-sub">continue, no error</text>
+                <text x="14" y="282" class="svg-note">Arrows point from the dependent resource to what it depends on, as in Terraform's DOT graph.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Placement is a graph walk, not a declaration. The left and middle panels are Coder's own fixtures,
+              <code>conflicting-resources</code> and <code>chaining-resources</code> <span class="src">golden file</span>; the right panel is a <span class="recon">reconstruction</span> of
+              <code>resources.go:423-425</code>.
+            </p>
+          </figure>
+
+          <p>
+            The right-hand case is the one that bites: an agent that no compute resource depends on is skipped with a bare
+            <code>continue</code>, not an error. If it was the template's only agent, the build succeeds and the workspace has
+            no agent to connect to <span class="recon">reconstruction</span> (<a href="../ai-and-project/#D56">D56</a>, class D). The legacy <code>startup_script</code> attribute is turned
+            into a synthetic script here too, logging to <code>coder-startup-script.log</code>
+            (<code>resources.go:354-374</code>). Scripts have a provider-side trap: a <code>coder_script</code> with
+            <code>timeout = 0</code>, which the docs call the default, is rejected by the provider's own validation
+            (<a href="../ai-and-project/#D53">D53</a>, class C).
+          </p>
+          <h3>CompleteJob: one transaction</h3>
+          <p>
+            <code>CompleteJob</code> first refuses a job whose <code>worker_id</code> is not this daemon ("you don't own this
+            job"). Then, in one transaction, it marks the job complete, stores the new state, sets the autostop
+            <code>deadline</code> and <code>max_deadline</code> (zero for prebuilds), inserts resources, agents, apps and
+            modules, and soft-deletes the agents of prior builds
+            (<code>coder/coderd/provisionerdserver/provisionerdserver.go:1827-1829</code>, <code>:2175-2341</code>)
+            <span class="src">from the code</span>. Agents get fresh database IDs on every build, ignoring any provider ID, so
+            an agent's identity changes at each start (the other half of <a href="../ai-and-project/#D56">D56</a>). Old agents are retired only now, at completion, not when the
+            build was queued; the comment says waiting "avoids bricking running workspaces" (issue #25155). On STOP and DELETE any agents Terraform
+            still reports are dropped, and only a successful DELETE sets <code>workspaces.deleted</code>. Presets are written
+            in their own transactions; one helper nil-checks a preset pointer and then dereferences it anyway, unreachable
+            today (<a href="../ai-and-project/#D50">D50</a>, class A). How the deadline is computed is
+            <a href="../using-a-workspace/#p4-deadline">Part 4</a>'s story.
+          </p>
+          <p>
+            This machine shows the result from the inside. The workspace this research ran in has a Coder agent,
+            <strong>v2.36.4, older than the pin</strong>, running as <code>./coder agent --no-reap</code>. Its environment
+            holds exactly three <code>CODER_*</code> names: <code>CODER_AGENT_AUTH</code>, <code>CODER_AGENT_TOKEN</code> and
+            <code>CODER_AGENT_URL</code>, the shape the template and bootstrap script produce; no values were read
+            (<code>lab/results/templates-provider/live_env_names.out</code>) <span class="recon">observed here</span>. It runs
+            two scripts, the legacy startup script and one from a module (<code>live_scripts.out</code>) <span class="recon">observed here</span>.
+            <a href="../agent-and-network/#p3-bootstrap">Part 3</a> starts at the init script.
+          </p>
+
+          <h2 id="p2-way-back"><span class="secnum">07</span>The way back: build logs and the watch stream</h2>
+          <p>
+            While Terraform runs, the user watches <code>==&gt; ⧗ Running</code> scroll past. Those lines travel from a
+            daemon that may be on another machine, through coderd, to a terminal or a browser. They take the same route
+            the job took in: a row in Postgres and a notification that says "look again". <a href="../control-plane/">Part
+            1</a> built the pubsub; this section uses it twice.
+          </p>
+          <h3>Logs are rows</h3>
+          <p>
+            Log lines ride the <code>UpdateJob</code> heartbeat from <a href="#p2-envelope-session">§04</a>. Each batch is
+            converted and bulk-inserted with one <code>unnest</code> INSERT into <code>provisioner_job_logs</code>, a narrow
+            append-only table keyed by a global <code>bigint</code> sequence, indexed on <code>(job_id, id)</code>
+            (<code>coder/coderd/database/dump.sql:2893-2901</code>) <span class="src">from the code</span>. A job may write
+            1 MiB of output. The line that would cross the cap becomes a WARN "Provisioner logs exceeded the max size of
+            1MB", <code>logs_overflowed</code> is set, and the rest of that batch and every later one is dropped. A database CHECK constraint
+            backs the limit (<code>coder/coderd/provisionerdserver/provisionerdserver.go:1155-1208</code>).
+            <code>UpdateJob</code> opens no transaction, and <code>logs_length = logs_length + $2</code> runs before the
+            separate insert, so a failed insert still counts against the cap (<a href="../ai-and-project/#D77">D77</a>,
+            class D).
+          </p>
+          <p>
+            Then the doorbell. The excerpt is <code>coder/coderd/provisionerdserver/provisionerdserver.go:1234-1254</code>:
+          </p>
+<pre><code>		logs, err := s.Database.InsertProvisionerJobLogs(ctx, insertParams)
+		if err != nil {
+			s.Logger.Error(ctx, "failed to insert job logs", slog.F("job_id", parsedID), slog.Error(err))
+			return nil, xerrors.Errorf("insert job logs: %w", err)
+		}
+
+		// Publish by the lowest log ID inserted so the log stream will fetch
+		// everything from that point.
+		lowestID := logs[0].ID
+		s.Logger.Debug(ctx, "inserted job logs", slog.F("job_id", parsedID))
+		data, err := json.Marshal(provisionersdk.ProvisionerJobLogsNotifyMessage{
+			CreatedAfter: lowestID - 1,
+		})
+		if err != nil {
+			return nil, xerrors.Errorf("marshal: %w", err)
+		}
+		err = s.Pubsub.Publish(provisionersdk.ProvisionerJobLogsNotifyChannel(parsedID), data)
+		if err != nil {
+			s.Logger.Error(ctx, "failed to publish job logs", slog.F("job_id", parsedID), slog.Error(err))
+			return nil, xerrors.Errorf("publish job logs: %w", err)
+		}</code></pre>
+          <p>
+            A failed publish fails the <code>UpdateJob</code> call, and by <a href="#p2-envelope-session">§04</a> that fails the
+            job. <code>FailJob</code> and <code>CompleteJob</code> publish <code>{"end_of_logs": true}</code> on the same
+            channel.
+          </p>
+          <h3>The follower re-reads</h3>
+          <p>
+            The CLI follows <code>GET /api/v2/workspacebuilds/{id}/logs?follow</code> (after 0 adds no <code>after</code> parameter) over a WebSocket with
+            compression off (<code>coder/codersdk/provisionerdaemons.go:240-266</code>). On the server, the follower
+            subscribes to the job's channel <em>before</em> it re-reads the job's status and before its first query, so
+            nothing written between "history" and "live" is lost; if the job is already complete it skips the subscription
+            (<code>coder/coderd/provisionerjobs.go:534-594</code>) <span class="src">from the code</span>. Every
+            notification is only a wake-up. The follower ignores <code>created_after</code>, which is a row ID, not a time,
+            and re-queries <code>id &gt; cursor</code> with its own cursor (<a href="../ai-and-project/#D73">D73</a>, class
+            D). The end is handled differently. The excerpt is <code>coder/coderd/provisionerjobs.go:633-640</code>:
+          </p>
+<pre><code>		case n := &lt;-f.notifications:
+			if n.EndOfLogs {
+				// safe to return here because we started the subscription,
+				// and then queried at least once, so we will have already
+				// gotten all logs prior to the start of our subscription.
+				return
+			}
+			err = f.query(watchCtx)</code></pre>
+          <p>
+            The comment's reasoning holds for <code>CompleteJob</code> and <code>FailJob</code>: every earlier batch was
+            announced with its own message before <code>end_of_logs</code>. It does not hold for the hung-job reaper
+            <span class="recon">reconstruction</span>. The
+            reaper inserts its own error lines and then sends a <em>single</em> message carrying both
+            <code>created_after</code> and <code>end_of_logs</code>. A live follower returns on <code>EndOfLogs</code> without
+            querying, so it can close without showing the reaper's lines; they stay in the table and in
+            <code>job.Error</code> (<code>coder/coderd/jobreaper/detector.go:284-307</code>, <code>:387-399</code>;
+            <a href="../ai-and-project/#D44">D44</a>, class A, plausible, not reproduced). On a dropped or corrupt
+            notification the server closes with an internal error instead of guessing.
+          </p>
+          <p>
+            In the terminal, <code>cliui.ProvisionerJob</code> merges two loops in one <code>select</code>: a job poll every
+            second for status (Queued, then Running once <code>started_at</code> is set) and the log channel. Every new
+            <code>stage</code> value closes the previous stage with ✔ or ✘ and its duration and opens the next, printed as
+            <code>==&gt; ⧗ &lt;stage&gt;</code> and <code>=== ✔ &lt;stage&gt; [&lt;ms&gt;ms]</code>
+            (<code>coder/cli/cliui/provisionerjob.go:57-95</code>, <code>:222-266</code>). The job ends when the server closes
+            the socket; one last fetch decides between success, cancelled and an error carrying <code>job.Error</code>.
+            For the running example the screen reads, in outline, "Planning workspace...", the preview, "Confirm create?",
+            Queued, Running, the Terraform stages, then "The my-ws workspace has been created"; that transcript is assembled
+            from the format strings, not captured <span class="recon">reconstruction</span>.
+            Figure 10 draws both streams, build logs and workspace state, with pubsub as the doorbell and Postgres as the mailbox.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-doorbell">
+            <div class="figure-head">
+              <span class="figure-label">Figure 10</span>
+              <p class="figure-title">Pubsub is the doorbell, Postgres is the mailbox: build logs and workspace state</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 410" style="min-width: 700px" role="img" aria-label="Two lanes. Lane one, build logs: UpdateJob carries a log batch on the five-second heartbeat; coderd inserts rows into provisioner_job_logs, capped at 1 MiB per job; it notifies provisioner-log-logs for the job with created_after; the follower ignores that value and selects rows with id greater than its own cursor; the CLI prints stage blocks. Below, the reaper inserts error lines and sends one message with created_after and end_of_logs, which makes the follower return without a final query. Lane two, workspace state: provisionerdserver on acquire, fail and complete, and the agent API, notify workspace_owner for the owner with kind and workspace_id; the watch-ws handler drops events for other workspaces and otherwise re-reads the whole workspace from Postgres and sends the full Workspace JSON.">
+                <defs>
+                  <marker id="fig-p2-doorbell-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-doorbell-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-doorbell-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p2-doorbell-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">LANE 1: BUILD LOGS</text>
+                <rect x="20" y="44" width="200" height="80" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="68" class="svg-step">UpdateJob</text>
+                <text x="32" y="88" class="svg-sub">log batch on the</text>
+                <text x="32" y="104" class="svg-sub">5 s heartbeat</text>
+                <rect x="250" y="44" width="200" height="80" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="262" y="68" class="svg-step">INSERT rows</text>
+                <text x="262" y="88" class="svg-sub">provisioner_job_logs</text>
+                <text x="262" y="104" class="svg-sub">≤ 1 MiB per job</text>
+                <rect x="480" y="44" width="200" height="80" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="492" y="68" class="svg-step">NOTIFY</text>
+                <text x="492" y="88" class="svg-sub">provisioner-log-logs:</text>
+                <text x="492" y="104" class="svg-sub">&lt;job&gt; {created_after}</text>
+                <rect x="710" y="44" width="180" height="80" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="722" y="68" class="svg-step">follower</text>
+                <text x="722" y="88" class="svg-sub">SELECT id &gt; cursor</text>
+                <text x="722" y="104" class="svg-sub">payload ignored</text>
+                <rect x="920" y="44" width="160" height="80" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="932" y="68" class="svg-step">CLI, build page</text>
+                <text x="932" y="88" class="svg-sub">==&gt; opens a stage</text>
+                <text x="932" y="104" class="svg-sub">=== closes it [ms]</text>
+                <path d="M220,84 L246,84" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-doorbell-data)"/>
+                <path d="M450,84 L476,84" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-doorbell-ctl)"/>
+                <path d="M680,84 L706,84" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p2-doorbell-state)"/>
+                <path d="M890,84 L916,84" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-doorbell-data)"/>
+                <path d="M350,124 L350,146 L800,146 L800,128" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-doorbell-data)"/>
+                <text x="362" y="162" class="svg-sub">the mailbox: rows re-read by id</text>
+                <rect x="480" y="182" width="260" height="56" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="492" y="204" class="svg-step">reaper: error lines, then</text>
+                <text x="492" y="224" class="svg-sub">one msg: created_after + EOL</text>
+                <path d="M740,200 L836,200 L836,130" stroke="#ad4b43" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#fig-p2-doorbell-red)"/>
+                <text x="848" y="176" class="svg-sub">returns, no</text>
+                <text x="848" y="192" class="svg-sub">final query (D44)</text>
+
+                <line x1="20" y1="256" x2="1080" y2="256" stroke="#deded9"/>
+                <text x="20" y="282" class="svg-lane">LANE 2: WORKSPACE STATE</text>
+                <rect x="20" y="298" width="200" height="80" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="322" class="svg-step">publishers</text>
+                <text x="32" y="342" class="svg-sub">acquire, fail, complete;</text>
+                <text x="32" y="358" class="svg-sub">agent lifecycle, conn.</text>
+                <rect x="250" y="298" width="200" height="80" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="262" y="322" class="svg-step">NOTIFY</text>
+                <text x="262" y="342" class="svg-sub">workspace_owner:&lt;id&gt;</text>
+                <text x="262" y="358" class="svg-sub">{kind, workspace_id}</text>
+                <rect x="480" y="298" width="200" height="80" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="492" y="322" class="svg-step">/watch-ws handler</text>
+                <text x="492" y="342" class="svg-sub">other workspace: drop</text>
+                <text x="492" y="358" class="svg-sub">this one: re-read all</text>
+                <rect x="710" y="298" width="180" height="80" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="722" y="322" class="svg-step">Postgres</text>
+                <text x="722" y="342" class="svg-sub">GetWorkspaceByID</text>
+                <text x="722" y="358" class="svg-sub">+ workspaceData</text>
+                <rect x="920" y="298" width="160" height="80" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="932" y="322" class="svg-step">dashboard, ssh</text>
+                <text x="932" y="342" class="svg-sub">ssh: ends on stop</text>
+                <text x="932" y="358" class="svg-sub">full JSON each time</text>
+                <path d="M220,338 L246,338" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-doorbell-ctl)"/>
+                <path d="M450,338 L476,338" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p2-doorbell-state)"/>
+                <path d="M680,338 L706,338" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-doorbell-data)"/>
+                <path d="M890,338 L916,338" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-doorbell-data)"/>
+                <text x="20" y="400" class="svg-note">Purple dashed: a notification with no data worth trusting. Blue: data read from rows.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Both streams treat a notification as "something changed" and read the truth from Postgres. That makes a lost
+              or duplicated message harmless to correctness; the reaper's combined message is the one place the pattern is
+              broken. <span class="src">from the code</span>: <code>provisionerdserver.go</code>,
+              <code>provisionerjobs.go</code>, <code>workspaces.go</code>, <code>jobreaper/detector.go</code>.
+            </p>
+          </figure>
+
+          <h3>Workspace state uses the same pattern</h3>
+          <p>
+            The dashboard learns that the build finished from <code>GET /api/v2/workspaces/{id}/watch-ws</code>, a one-way
+            WebSocket (<code>coder/coderd/workspaces.go:2104-2108</code>). The handler subscribes to the <em>owner's</em> channel,
+            <code>workspace_owner:&lt;ownerID&gt;</code>, and to <code>template:&lt;id&gt;</code> so "outdated" can flip. Messages
+            carry only <code>{kind, workspace_id, agent_id?}</code>. Events for other workspaces are dropped by ID before any
+            read, but every event for this workspace costs a full <code>GetWorkspaceByID</code> plus
+            <code>workspaceData</code> per open watcher (<code>:2129-2213</code>;
+            <a href="../ai-and-project/#D75">D75</a>, class D). After subscribing, the handler sends a <code>ping</code> and
+            one unconditional update, so a late client still sees the current state <span class="src">from the code</span>.
+            If converting the workspace fails, <code>sendUpdate</code> sends an error event, does not return, and sends a
+            data event with a zero workspace after it (<code>:2178-2190</code>; <a href="../ai-and-project/#D43">D43</a>,
+            class A, still on main).
+          </p>
+          <p>
+            During a create, provisionerdserver publishes <code>state_change</code> on acquire, on failure and on
+            completion, and a failed publish at acquire fails the job. After a successful start it also schedules one
+            <code>agt_timeout</code> per distinct agent connection timeout, from timers in coderd's memory that a restart loses (<code>coder/coderd/provisionerdserver/provisionerdserver.go:2536</code>). The
+            agent's own lifecycle and connection events arrive on the same channel from the agent API. The SDK's
+            <code>WatchWorkspace</code> reads into a 256-slot channel and closes it silently on any read or JSON error;
+            <code>coder ssh</code>, which watches so it can end the session when the workspace stops or a new build starts,
+            retries, and other consumers must too (<code>coder/cli/ssh.go:948-1000</code>;
+            <code>coder/codersdk/workspaces.go:248-293</code>;
+            <a href="../ai-and-project/#D76">D76</a>, class D). The dashboard page never reconnects its socket
+            (<a href="../ai-and-project/#D32">D32</a>, Part 1).
+          </p>
+          <h3>Where this part stops</h3>
+          <p>
+            <code>coder create</code> never calls <code>WatchWorkspace</code>. It exits when the job ends, and Ctrl+C during
+            that wait does not cancel the build (<a href="../ai-and-project/#D71">D71</a>). Waiting for the agent belongs to
+            <code>coder ssh</code> and <code>coder open</code> through <code>cliui.Agent</code>, which does not use the watch
+            stream either: it polls the agent from 500 ms, backing off to 8 s after ten minutes
+            (<code>coder/cli/cliui/agent.go:398-411</code>). Whether it blocks on startup scripts is <code>--wait</code>'s
+            business. <a href="../agent-and-network/#p3-bootstrap">Part 3</a> follows the container's init script to a
+            connected agent; <a href="../using-a-workspace/#p4-ssh">Part 4</a> picks up <code>coder ssh</code>.
+          </p>
+          <div class="callout">
+            <span class="k">What this means if you run it</span>
+            <ul>
+              <li>Postgres holds every workspace's Terraform state, so a database backup is the state backup
+                (<a href="#p2-terraform">§05</a>).</li>
+              <li>Built-in daemons, three by default, can run three <code>terraform</code> processes at once inside coderd, with coderd's environment,
+                cloud credentials included (<a href="#p2-terraform">§05</a>).</li>
+              <li>Template authors can read the session token, OIDC token and SSH key of whoever builds; treat template
+                push as an admin right (<a href="../ai-and-project/#D54">D54</a>).</li>
+              <li>The agent token sits unhashed in Postgres, state and the container config
+                (<a href="../ai-and-project/#D55">D55</a>).</li>
+              <li>A cancelled build can hold its daemon for ten minutes (<a href="#p2-envelope-session">§04</a>).</li>
+              <li>Tags decide which daemon, and which credentials, build which template; mixing tagged and untagged
+                daemons can add up to 30 s per build (<a href="#p2-queue">§03</a>).</li>
+            </ul>
+          </div>
+          <h3>Since the pin</h3>
+          <p>
+            Provider v2.20.0 (2 November 2026) deprecates <code>coder_ai_task</code> and <code>coder_task</code>,
+            un-deprecates <code>coder_agent.dir</code>, validates external app URLs and adds <code>coder_script_order</code>.
+            Coder itself validates app URLs on the server on the 2.37 patch line from v2.37.11 (10 November), and on mainline
+            fails builds on unsafe <code>coder_app</code> schemes from v2.39.0 (3 November), which also adds Beta script
+            ordering (release notes, checked 10 December 2026). None of this part's findings is fixed upstream as of 10 December 2026.
+          </p>
+
+          <h2 id="p2-sources"><span class="secnum">08</span>Sources</h2>
+          <ul>
+            <li><code>coder/coder</code> at <code>7ac93cffea82</code> (v2.37.8, 28 October 2026): <code>cli/</code>, <code>coderd/</code>,
+              <code>provisionerd/</code>, <code>provisionersdk/</code>, <code>provisioner/terraform/</code>, the docker example.</li>
+            <li><code>coder/terraform-provider-coder</code> at <code>fd21951c3e89</code> (v2.19.0, 28 July 2026): <code>provider/*.go</code>.
+              The other pins, <code>envbuilder@da95f80e</code> and <code>code-server@ee31cdbe</code>, are not used here.</li>
+            <li>Golden files: <code>provisioner/terraform/testdata/resources/</code>, counted by <code>~/coder-ref/lab/results/provisioner/golden_resources.py</code> →
+              <code>golden_resources.out</code>.</li>
+            <li>This workspace's agent, v2.36.4, older than the pin, names and log lines only:
+              <code>lab/results/templates-provider/live_env_names.out</code>, <code>live_scripts.out</code>.</li>
+            <li>The dossier, and <code>_freshness.md</code>: releases checked on 10 December 2026, newest v2.40.1 (8 December).</li>
+            <li>With a running Coder, a reader can test D45 (one tagged, one untagged daemon), D44 (<code>kill -STOP</code> a
+              daemon mid-build) and a state past 4 MiB.</li>
+          </ul>
+          <p class="footnote">
+            <strong>Provenance.</strong> Sourced: mechanisms, constants, paths and excerpts from the pinned
+            <code>coder</code> and provider trees; fixture facts from golden files; since-the-pin changes from release notes;
+            upstream status as of 10 December 2026. The author's: the figures, the illustrative queue rows, the terminal
+            transcript and the judgements marked <span class="recon">reconstruction</span>. Not verified, because no coderd,
+            Terraform, Postgres or Go code ran: the wake-up latency (D45), the reaper race (D44), the 10 MiB truncation (D42),
+            real state sizes and the 4 MiB cap, the refreshed token on a long-lived compute resource, the dry run's cost,
+            preset matching, log batching, why the plugin cache is Linux-only, and this workspace's provider version. The
+            only live process read was this workspace's agent, v2.36.4, older than the pin. Nothing was reported upstream.
+          </p>
+        </section>
+      </article>

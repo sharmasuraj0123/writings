@@ -1,0 +1,249 @@
+          <h2 id="p1-one-binary"><span class="secnum">{{S}}</span>One binary, one database</h2>
+          <p class="lede">
+            Coder is one Go executable over one Postgres database. The same binary is the CLI, the server
+            (<code>coderd</code>), the provisioner daemons that run Terraform and the agent inside every workspace, and it
+            carries the web dashboard inside it. Everything durable is a row in Postgres: the job queue, Terraform state,
+            build logs, the stop deadline and outgoing notifications. That design is simple to run, and its costs show up where
+            the pieces meet: upgrades that stop the world, secrets in Terraform's environment and state, and a workspace
+            network whose security rests on who can reach the agent (<a href="../agent-and-network/">Part 3</a> shows why).
+            This six-part collection reads coder v2.37.8 from the source and follows one workspace through it.
+          </p>
+          <p>
+            This first part is the control plane: the binary, the server's boot, a request's path, the database, the
+            authorization layer, the dashboard and what happens when versions disagree. Its thesis is that one process and one
+            database carry the whole control plane, and that Coder decides who may do what in the database layer, on every query,
+            not only in its HTTP handlers. Pubsub, Postgres's LISTEN/NOTIFY message bus, only tells other parts that a row changed.
+          </p>
+          <p>
+            The running example is one developer's day. They type <code>coder create my-ws --template docker</code>. A build
+            runs, an agent connects, they open <code>coder ssh</code> and VS Code in the browser, the workspace stops itself at
+            lunch and starts again the next morning. In this part the command is a short series of HTTP requests. The last one reaches
+            coderd, crosses the middleware chain, is authorized against Rego (the policy language of the Open Policy Agent), and
+            ends as a row in the <code>provisioner_jobs</code> table that an in-process provisioner daemon picks up.
+            <a href="../provisioning/#p2-front-door">Part 2</a> takes over from that row. A closing list in §07 says what all of
+            this demands from whoever runs it.
+          </p>
+
+          <h3>A dozen lines of main</h3>
+          <p>
+            Every Coder binary starts in the same small function. <code>coder/cmd/coder/main.go:15-27</code> is the whole
+            AGPL entry point <span class="src">from the code</span>:
+          </p>
+<pre><code>func main() {
+	if len(os.Args) &gt; 1 &amp;&amp; os.Args[1] == "agent-exec" {
+		err := agentexec.CLI()
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	// This preserves backwards compatibility with an init function that is causing grief for
+	// web terminals using agent-exec + screen. See https://github.com/coder/coder/pull/15817
+	tea.InitTerminal()
+
+	var rootCmd cli.RootCmd
+	rootCmd.RunWithSubcommands(rootCmd.AGPL())
+}</code></pre>
+          <p>
+            <code>agent-exec</code> is handled before any flag parsing. Everything else is a command tree built with
+            <code>serpent</code>, Coder's CLI and options library. The shared list, <code>CoreSubcommands</code>
+            (<code>coder/cli/root.go:102-157</code>), includes hidden commands such as <code>gitssh</code> and the agent
+            itself, so the process that runs inside a workspace is a subcommand of the same program a user types
+            <code>coder login</code> into. The AGPL tree adds <code>server</code>, <code>provisioner</code> and a hidden
+            <code>exp</code> group (<code>coder/cli/root.go:174-198</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The enterprise <code>main</code> is the same twelve lines with a different root
+            (<code>coder/enterprise/cmd/coder/main.go:15-26</code>). Its tree reuses the AGPL one, replaces three commands and
+            adds ten. <code>coder/enterprise/cli/root.go:12-32</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>func (r *RootCmd) enterpriseOnly() []*serpent.Command {
+	return []*serpent.Command{
+		// These commands exist in AGPL, but we use a different implementation
+		// in enterprise:
+		r.Server(nil),
+		r.provisionerDaemons(),
+		agplcli.ExperimentalCommand(append(r.AGPLExperimental(), r.enterpriseExperimental()...)),
+
+		// New commands that don't exist in AGPL:
+		r.aiGateway(),
+		r.agentFirewall(),
+		r.boundaryAlias(),
+		r.workspaceProxy(),
+		r.features(),
+		r.licenses(),
+		r.groups(),
+		r.prebuilds(),
+		r.provisionerd(),
+		r.externalWorkspaces(),
+	}
+}</code></pre>
+          <p>
+            Three of the ten are hidden: <code>workspace-proxy</code>, <code>provisionerd</code> and the deprecated
+            <code>boundary</code> alias of <code>agent-firewall</code>. Seven are visible. The CLI's golden help files show the
+            size of the tree: 132 AGPL and 45 enterprise <code>--help.golden</code> files, and 164 CLI reference pages in the
+            docs <span class="recon">measured here</span> (<code>lab/results/architecture-server/count_cli.out</code>).
+            Figure {{fig-p1-one-binary}} draws the two command trees and the three build shapes.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-one-binary">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One program, two command trees and three build shapes</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 470" style="min-width: 700px" role="img" aria-label="Left: the AGPL command tree, with CoreSubcommands including the hidden agent, server, provisioner and exp, and the enterprise tree, which replaces server, provisioner and exp and adds ten commands, three hidden. The build script compiles the enterprise main by default and the AGPL main only with --agpl, which sets an ldflag. Right: a grid of three build shapes. embed: site embedded, coder server present, database package compiled, HasSite true. slim: placeholder site, coder server is a stub that prints unsupported, the database package refuses to compile, IsSlim true. untagged: placeholder page, coder server present, database package compiled, HasSite false.">
+                <defs>
+                  <marker id="fig-p1-one-binary-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="28">Command trees</text>
+                <rect x="20" y="44" width="230" height="300" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="34" y="68">AGPL ./cmd/coder</text>
+                <g class="svg-sub">
+                  <text x="34" y="96">CoreSubcommands</text>
+                  <text x="46" y="116">login, create, ssh, …</text>
+                  <text x="46" y="136">agent (hidden)</text>
+                  <text x="46" y="156">gitssh (hidden)</text>
+                  <rect x="30" y="172" width="210" height="24" rx="4" fill="#e0ebf2"/>
+                  <text x="38" y="189">server</text>
+                  <rect x="30" y="202" width="210" height="24" rx="4" fill="#e0ebf2"/>
+                  <text x="38" y="219">provisioner</text>
+                  <rect x="30" y="232" width="210" height="24" rx="4" fill="#e0ebf2"/>
+                  <text x="38" y="249">exp (hidden)</text>
+                </g>
+                <text class="svg-note" x="34" y="290">agent-exec is caught</text>
+                <text class="svg-note" x="34" y="308">before the tree in main</text>
+
+                <rect x="280" y="44" width="260" height="300" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="294" y="68">Enterprise ./enterprise/cmd/coder</text>
+                <g class="svg-sub">
+                  <text x="294" y="96">CoreSubcommands (same)</text>
+                  <rect x="290" y="106" width="240" height="22" rx="4" fill="#f7e3c8"/>
+                  <text x="298" y="122">server, provisioner, exp: replaced</text>
+                  <rect x="290" y="134" width="240" height="196" rx="4" fill="#dfede5"/>
+                  <text x="298" y="152">ten added:</text>
+                  <text x="298" y="172">ai-gateway · agent-firewall</text>
+                  <text x="298" y="192">features · licenses · groups</text>
+                  <text x="298" y="212">prebuilds · external-workspaces</text>
+                  <text x="298" y="240">hidden:</text>
+                  <text x="298" y="260">workspace-proxy · provisionerd</text>
+                  <text x="298" y="280">boundary (alias)</text>
+                </g>
+                <text class="svg-note" x="298" y="314">licence decides what runs</text>
+
+                <rect x="20" y="370" width="520" height="76" rx="6" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="34" y="394">scripts/build_go.sh</text>
+                <text class="svg-sub" x="34" y="416">default: ./enterprise/cmd/coder</text>
+                <text class="svg-sub" x="34" y="436">--agpl: ./cmd/coder + ldflag buildinfo.agpl=true</text>
+                <line x1="410" y1="370" x2="410" y2="352" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-one-binary-ar)"/>
+                <line x1="150" y1="370" x2="150" y2="352" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-one-binary-ar)"/>
+
+                <text class="svg-lane" x="580" y="28">Build shapes (tags)</text>
+                <g class="svg-sub">
+                  <text x="680" y="64" text-anchor="middle">site/out</text>
+                  <text x="790" y="64" text-anchor="middle">coder server</text>
+                  <text x="900" y="64" text-anchor="middle">database pkg</text>
+                  <text x="1005" y="64" text-anchor="middle">buildinfo</text>
+                </g>
+                <line x1="580" y1="74" x2="1060" y2="74" stroke="#b8b8b1"/>
+                <g>
+                  <text class="svg-step" x="580" y="114">embed</text>
+                  <rect x="630" y="94" width="100" height="32" rx="4" fill="#dfede5"/>
+                  <rect x="740" y="94" width="100" height="32" rx="4" fill="#dfede5"/>
+                  <rect x="850" y="94" width="100" height="32" rx="4" fill="#dfede5"/>
+                  <rect x="960" y="94" width="96" height="32" rx="4" fill="#f7f7f5" stroke="#deded9"/>
+                  <g class="svg-sub">
+                    <text x="680" y="115" text-anchor="middle">embedded</text>
+                    <text x="790" y="115" text-anchor="middle">yes</text>
+                    <text x="900" y="115" text-anchor="middle">yes</text>
+                    <text x="1008" y="115" text-anchor="middle">HasSite</text>
+                  </g>
+                  <text class="svg-step" x="580" y="174">slim</text>
+                  <rect x="630" y="154" width="100" height="32" rx="4" fill="#f3dfdc"/>
+                  <rect x="740" y="154" width="100" height="32" rx="4" fill="#f3dfdc"/>
+                  <rect x="850" y="154" width="100" height="32" rx="4" fill="#f3dfdc"/>
+                  <rect x="960" y="154" width="96" height="32" rx="4" fill="#f7f7f5" stroke="#deded9"/>
+                  <g class="svg-sub">
+                    <text x="680" y="175" text-anchor="middle">placeholder</text>
+                    <text x="790" y="175" text-anchor="middle">stub</text>
+                    <text x="900" y="175" text-anchor="middle">import fails</text>
+                    <text x="1008" y="175" text-anchor="middle">IsSlim</text>
+                  </g>
+                  <text class="svg-step" x="580" y="234">none</text>
+                  <rect x="630" y="214" width="100" height="32" rx="4" fill="#f3dfdc"/>
+                  <rect x="740" y="214" width="100" height="32" rx="4" fill="#dfede5"/>
+                  <rect x="850" y="214" width="100" height="32" rx="4" fill="#dfede5"/>
+                  <rect x="960" y="214" width="96" height="32" rx="4" fill="#f7f7f5" stroke="#deded9"/>
+                  <g class="svg-sub">
+                    <text x="680" y="235" text-anchor="middle">placeholder</text>
+                    <text x="790" y="235" text-anchor="middle">yes</text>
+                    <text x="900" y="235" text-anchor="middle">yes</text>
+                    <text x="1008" y="235" text-anchor="middle">neither</text>
+                  </g>
+                </g>
+                <text class="svg-note" x="580" y="290">Releases always set embed or slim. Under slim,</text>
+                <text class="svg-note" x="580" y="310">importing the database package is a compile</text>
+                <text class="svg-note" x="580" y="330">error: a guard, not a bug.</text>
+                <rect x="580" y="370" width="476" height="76" rx="6" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="594" y="394">slim binaries ride inside embed</text>
+                <text class="svg-sub" x="594" y="416">site/out/bin/coder.tar.zst → /bin/coder-linux-amd64</text>
+                <text class="svg-sub" x="594" y="436">every workspace downloads its agent from here</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The binary most people download is the enterprise <code>main</code> with the dashboard embedded. AGPL-ness is a
+              string set by the linker, not a build tag, and a licence decides at runtime which enterprise features run. A plain
+              <code>go build</code> with neither tag gives a server whose dashboard is a one-line placeholder.
+              Read from <code>coder/enterprise/cli/root.go:12-32</code>, <code>coder/scripts/build_go.sh:152-198</code> and
+              the build-tagged files in <code>coder/buildinfo/</code> and <code>coder/site/</code>.
+            </p>
+          </figure>
+
+          <h3>The download is the enterprise build</h3>
+          <p>
+            <code>scripts/build_go.sh</code> compiles <code>./enterprise/cmd/coder</code> by default and
+            <code>./cmd/coder</code> only with <code>--agpl</code> (<code>:195-198</code>). The AGPL switch is a linker flag that
+            sets <code>buildinfo.agpl</code> to the string <code>"true"</code>, and the script says why: "We don't use a tag to
+            control AGPL because we don't want code to depend on a flag to control AGPL vs. enterprise behavior"
+            (<code>:160-164</code>) <span class="src">from the code</span>. It is a string because ldflags cannot set bools
+            (<code>coder/buildinfo/buildinfo.go:30-32</code>). The default has been the enterprise binary since PR #3517
+            (2022-08-17, first in v0.8.6) <span class="recon">measured here</span> (<code>git log</code> and <code>git describe --contains</code> on the pinned clone).
+          </p>
+          <p>
+            So the code is all there, and a licence decides what runs. Licences are EdDSA JWTs checked against one embedded
+            public key with ID <code>2022-08-12</code> (<code>coder/enterprise/coderd/licenses.go:53-59</code>). Entitlements are
+            recomputed from them, and features are switched on by swapping atomic pointers inside the AGPL API, a mechanism
+            §03 returns to. The enterprise licence covers only the <code>enterprise/</code> directory; the rest of the repository
+            is AGPL (<code>coder/LICENSE.enterprise:1-5</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>Three shapes from two tags</h3>
+          <p>
+            The only build tags that change the shape are about the frontend and the server. The release script always sets
+            one of <code>embed</code> or <code>slim</code> (<code>build_go.sh:155-159</code>). With <code>embed</code>, the built
+            dashboard in <code>site/out</code> is compiled in by <code>go:embed</code>, and a seven-line file flips
+            <code>HasSite()</code>. <code>coder/buildinfo/buildinfo_site.go:1-7</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>//go:build embed
+
+package buildinfo
+
+func init() {
+	site = true
+}</code></pre>
+          <p>
+            With <code>slim</code>, <code>coder server</code> is a hidden stub that prints that a slim build does not support it and exits
+            (<code>coder/cli/server_slim.go:1-21</code>), and a self-referential constant in
+            <code>coder/coderd/database/no_slim.go</code> makes the database package fail to compile if anything under
+            <code>slim</code> imports it. Slim binaries are the ones that go into workspaces. The site embed keys on
+            <code>embed</code> while the server keys on <code>!slim</code>, so a plain <code>go build</code> with neither tag is a
+            third shape: a binary with <code>coder server</code> that serves a one-line placeholder page
+            (<code>coder/site/site_slim.go:1-2</code>; a gotcha, <a href="../ai-and-project/#D35">D35</a>) <span class="src">from the code</span>.
+            The bundle itself is never committed: <code>git ls-files site/out</code> lists only two <code>GITKEEP</code> files
+            <span class="recon">measured here</span>.
+          </p>
+          <p>
+            The slim agent binaries travel inside the fat one. They are tarred into <code>site/out/bin/coder.tar.zst</code>,
+            extracted at server start and served under <code>/bin/</code> (<code>coder/site/bin.go:110-221</code>). That
+            directory is where every workspace in this collection downloads its agent, which is the thread
+            <a href="../agent-and-network/#p3-bootstrap">Part 3</a> picks up. One executable, built two ways, is the whole
+            distribution.
+          </p>

@@ -1,0 +1,186 @@
+          <h2 id="p3-ha-shutdown"><span class="secnum">{{S}}</span>Many replicas, and the end of the day</h2>
+          <p>
+            Everything so far assumed one coderd. The in-memory coordinator says outright that it cannot be shared: it is
+            "incompatible with multiple Coder replicas as all node data is in-memory" (<code>tailnet/coordinator.go:117-119</code>). A client and an agent
+            may hold their coordinate streams on different replicas, and two maps under a mutex in one process cannot see both.
+            Running more than one coderd replica needs the paid <code>high_availability</code> licence entitlement. With it, the
+            enterprise build swaps in <code>NewPGCoord</code> (<code>enterprise/coderd/coderd.go:1073-1109</code>). Without it,
+            coderd still starts, but more than one replica is an entitlement error: "You will be unable to connect to workspaces"
+            (only a warning while an expired licence is in its grace period;
+            <code>enterprise/coderd/license/license.go:686-701</code>)
+            <span class="src">from the code</span>. Whether the open-source build guards against several replicas was not
+            checked here. Replica discovery and the
+            v2.38.0 move to NATS are in <a href="../identity-and-scale/#p5-replicas">Part 5</a>.
+          </p>
+
+          <h3>The coordinator as Postgres rows</h3>
+          <p>
+            pgCoord is a pipeline. A <code>connIO</code> per stream feeds binder, tunneler and handshaker workers that write to a
+            store, and a querier reads the store back when pubsub says something changed (<code>enterprise/tailnet/pgcoord.go:66-99</code>).
+            The store is three tables: <code>tailnet_coordinators</code>, <code>tailnet_peers</code> (each node as
+            <code>bytea</code>, with a status) and <code>tailnet_tunnels</code> (<code>coderd/database/dump.sql:3023-3043</code>).
+            The doorbell is four pubsub channels, and the rhythm is a pair of constants.
+            <code>coder/enterprise/tailnet/pgcoord.go:30-35</code>:
+          </p>
+<pre><code>EventHeartbeats        = "tailnet_coordinator_heartbeat"
+eventPeerUpdate        = "tailnet_peer_update"
+eventTunnelUpdate      = "tailnet_tunnel_update"
+eventReadyForHandshake = "tailnet_ready_for_handshake"
+HeartbeatPeriod        = time.Second * 2
+MissedHeartbeats       = 3</code></pre>
+          <p>
+            Each coordinator heartbeats every 2 s and treats a sibling as gone after three missed beats. When several coordinators
+            hold a mapping for one peer, NODE beats LOST and a newer NODE beats an older one (<code>pgcoord.go:788-809</code>). If a
+            coordinator loses its database or pubsub, it closes every connection with "coordinator unhealthy" and lets peers
+            reconnect elsewhere (<code>:1425-1440</code>). An hourly cleanup deletes coordinators silent for 24 hours and lost peers
+            and orphan tunnels older than that (<code>queries/tailnet.sql:15-31</code>) <span class="src">from the code</span>.
+            The pubsub messages carry IDs, not nodes; this is Part 1's doorbell pattern again
+            (<a href="../control-plane/#p1-database">Part 1, one Postgres</a>). Since v2.34.0 the publishes come from Go code
+            (<code>ps.Publish</code>) rather than <code>pg_notify</code> triggers, so a SQL-side listener built on the old triggers
+            sees a different source (<code>pgcoord.go:45-55</code>; <a href="../ai-and-project/#D103">D103</a>, class E).
+          </p>
+          <p>
+            The tables are UNLOGGED: Postgres skips the write-ahead log for them.
+            <code>coder/coderd/database/migrations/000412_tailnet_tables_unlogged.up.sql:6-10</code>:
+          </p>
+<pre><code>-- IMPORTANT: UNLOGGED tables are truncated on crash recovery and are not replicated
+-- to standby servers. This is acceptable because:
+-- 1. Coordinators re-register on startup
+-- 2. Peers re-establish connections on reconnect
+-- 3. Tunnels are re-created based on current peer state</code></pre>
+          <p>
+            The trade is write speed for durability. A Postgres crash truncates the coordination state, and a promoted standby
+            starts with none, so after a failover every peer coordinates again from scratch
+            (<a href="../ai-and-project/#D94">D94</a>, class D, by design). The 15-minute LOST retention from section
+            <a href="#p3-coordinator">Tunnels instead of a control server</a> is what keeps live sessions alive while that happens.
+            Figure {{fig-p3-ha}} draws two replicas: pgCoord's tables and channels, and the DERP servers meshed with one key.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-ha">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Two replicas: pgCoord over three UNLOGGED tables and four channels, and DERP servers meshed with one key</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 540" style="min-width: 700px" role="img" aria-label="Replica A and replica B each run a pgCoord pipeline: connIO feeds binder, tunneler and handshaker workers that write to the store, and a querier reads it on pubsub notifications. Between them Postgres holds three UNLOGGED tables, tailnet_coordinators, tailnet_peers and tailnet_tunnels, and four pubsub channels. Coordinators heartbeat every 2 seconds and expire after 3 missed beats. Below, each replica's DERP server meshes with the other using a key stored in the database; a client homed on A sends a packet to an agent homed on B, and A forwards it over the mesh.">
+                <defs>
+                  <marker id="fig-p3-ha-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p3-ha-ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p3-ha-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <rect x="24" y="30" width="320" height="250" rx="8" fill="#fff" stroke="#252525"/>
+                <text class="svg-lane" x="40" y="54">CODERD REPLICA A</text>
+                <rect x="40" y="70" width="288" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="52" y="90">connIO per coordinate stream</text>
+                <line x1="184" y1="100" x2="184" y2="112" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-ha-ar)"/>
+                <rect x="40" y="116" width="288" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="52" y="136">binder · tunneler · handshaker</text>
+                <line x1="184" y1="146" x2="184" y2="158" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-ha-ar)"/>
+                <rect x="40" y="162" width="288" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="52" y="182">store → Postgres</text>
+                <rect x="40" y="200" width="288" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="52" y="220">querier ← pubsub</text>
+                <text class="svg-sub" x="40" y="260">heartbeat 2 s; expire after 3</text>
+
+                <rect x="736" y="30" width="320" height="250" rx="8" fill="#fff" stroke="#252525"/>
+                <text class="svg-lane" x="752" y="54">CODERD REPLICA B</text>
+                <rect x="752" y="70" width="288" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="764" y="90">connIO per coordinate stream</text>
+                <line x1="896" y1="100" x2="896" y2="112" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-ha-ar)"/>
+                <rect x="752" y="116" width="288" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="764" y="136">binder · tunneler · handshaker</text>
+                <line x1="896" y1="146" x2="896" y2="158" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-ha-ar)"/>
+                <rect x="752" y="162" width="288" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="764" y="182">store → Postgres</text>
+                <rect x="752" y="200" width="288" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="764" y="220">querier ← pubsub</text>
+                <text class="svg-sub" x="752" y="260">NODE beats LOST; newer beats older</text>
+
+                <rect x="384" y="30" width="312" height="250" rx="8" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-lane" x="400" y="54">POSTGRES</text>
+                <text class="svg-sub" x="400" y="80">UNLOGGED (no WAL, no standby):</text>
+                <text class="svg-sub" x="412" y="100">tailnet_coordinators</text>
+                <text class="svg-sub" x="412" y="118">tailnet_peers (node bytea)</text>
+                <text class="svg-sub" x="412" y="136">tailnet_tunnels</text>
+                <text class="svg-sub" x="400" y="168">pubsub channels (IDs only):</text>
+                <text class="svg-sub" x="412" y="188">tailnet_coordinator_heartbeat</text>
+                <text class="svg-sub" x="412" y="206">tailnet_peer_update</text>
+                <text class="svg-sub" x="412" y="224">tailnet_tunnel_update</text>
+                <text class="svg-sub" x="412" y="242">tailnet_ready_for_handshake</text>
+                <path d="M328,177 L378,140" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p3-ha-ap)"/>
+                <path d="M752,177 L702,140" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p3-ha-ap)"/>
+                <path d="M384,215 L334,215" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p3-ha-ap)"/>
+                <path d="M696,215 L746,215" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p3-ha-ap)"/>
+
+                <text class="svg-lane" x="24" y="322">DERP MESH (data plane)</text>
+                <rect x="104" y="340" width="160" height="44" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="184" y="367" text-anchor="middle">DERP on A</text>
+                <rect x="816" y="340" width="160" height="44" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="896" y="367" text-anchor="middle">DERP on B</text>
+                <line x1="264" y1="356" x2="810" y2="356" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-ha-ab)"/>
+                <line x1="816" y1="370" x2="270" y2="370" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-ha-ab)"/>
+                <text class="svg-sub" x="540" y="346" text-anchor="middle">mesh client to each sibling's /derp</text>
+                <text class="svg-sub" x="540" y="392" text-anchor="middle">32-char mesh key, made once, stored in the DB</text>
+                <rect x="104" y="430" width="160" height="40" rx="6" fill="#fff" stroke="#252525"/>
+                <text class="svg-step" x="184" y="455" text-anchor="middle">client, homed on A</text>
+                <rect x="816" y="430" width="160" height="40" rx="6" fill="#fff" stroke="#252525"/>
+                <text class="svg-step" x="896" y="455" text-anchor="middle">agent, homed on B</text>
+                <line x1="184" y1="430" x2="184" y2="390" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-ha-ab)"/>
+                <line x1="896" y1="384" x2="896" y2="424" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p3-ha-ab)"/>
+                <text class="svg-sub" x="540" y="455" text-anchor="middle">a packet for a peer homed elsewhere is forwarded over the mesh</text>
+                <text class="svg-note" x="24" y="510">From the code: enterprise/tailnet/pgcoord.go:29-99, :788-809; migration 000412; enterprise/cli/server.go:46-72; enterprise/derpmesh/derpmesh.go.</text>
+                <text class="svg-note" x="24" y="528">Purple dashed = state written and notified. Blue = data. Replica discovery and NATS are Part 5's.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              In HA the coordinator's two maps become rows, and its mutex becomes pubsub plus heartbeats. The relay becomes a mesh,
+              so a client and an agent homed on different replicas still meet. <span class="src">from the code</span>: <code>coder/enterprise/tailnet/pgcoord.go</code>, <code>coder/enterprise/derpmesh/derpmesh.go</code>.
+            </p>
+          </figure>
+
+          <p>
+            The relays mesh too. Every replica's DERP server shares one 32-character mesh key, generated once and stored in the
+            database under an advisory lock (<code>enterprise/cli/server.go:46-72</code>). derpmesh connects to each sibling's
+            <code>/derp</code> as a mesh client and installs forwarders for every peer key it sees, so a packet that reaches
+            replica A for a peer homed on B is passed across (<code>enterprise/derpmesh/derpmesh.go:56</code>, <code>:107</code>,
+            <code>:123-127</code>). Mesh peers are replicas in the same region with a relay address set; the flag's help calls
+            <code>--derp-server-relay-url</code> "Required for high availability" (<code>codersdk/deployment.go:2557</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>Lunch: the agent's Close</h3>
+          <p>
+            At lunch the running example's autostop fires; <a href="../using-a-workspace/#p4-executor">Part 4</a> shows the
+            executor that decides it. A stop build tears down the container, and the agent receives a stop signal through its
+            reaper. <code>Close</code> then runs a fixed order (<code>agent/agent.go:2345-2381</code>)
+            <span class="src">from the code</span>. It sets <code>shutting_down</code>. It gives the SSH server 5 s to close
+            sessions, because "A typical shutdown time for containers is 10 seconds". Only then does it cancel the graceful
+            context, and the comment says why: that cancel "triggers a disconnect in the tailnet layer … If SSH sessions are still
+            up, they might hang instead of being closed." The Stop routines end and the Remain routines keep reporting. Stop
+            scripts run on the hard context, and their result becomes <code>off</code>, <code>shutdown_timeout</code> or
+            <code>shutdown_error</code>. A final 5 s timer bounds the last lifecycle report, the coordinator disconnect and the log
+            flush before the hard cancel (<code>:2422-2475</code>). None of this was observed: stopping this workspace was out of
+            bounds, so the timing is a <span class="recon">reconstruction</span> from the code.
+          </p>
+          <p>
+            Lay that against the running example <span class="recon">reconstruction</span>. Assume the stop reaches the container as
+            SIGTERM with Docker's usual 10 s before SIGKILL; how the Docker Terraform provider stops it was not checked here. If SSH
+            sessions linger, the first 5 s go to them. Stop scripts get the rest, bounded only by each
+            <code>coder_script</code>'s own <code>timeout</code> (<code>agentscripts.go:304-306</code>), and the final 5 s window
+            comes after them. So a stop script that needs more than about 5 s can be killed mid-run, taking the last lifecycle report and
+            log flush with it. The knobs belong to the template author: the container's stop timeout (or
+            <code>terminationGracePeriodSeconds</code> on Kubernetes) and the script's <code>timeout</code>.
+          </p>
+          <p>
+            One latent bug lives across that boundary. The script runner's completion callback is bound once, at
+            <code>Init</code>, to the first connection's Agent API client, and <code>Init</code> refuses a second call. Each
+            <code>run()</code> closes its dRPC connection on exit. After any redial, cron and stop-script timings are sent to a
+            closed client, and the failure shows only as a warning line, <code>reporting script completed</code> with an error
+            field (<code>agentscripts.go:406</code>); the devcontainer sub-agent client is bound the same way
+            (<code>agent/agent.go:1182-1187</code>, <code>:1495-1505</code>; <code>agentscripts.go:128-136</code>;
+            <a href="../ai-and-project/#D80">D80</a>, class A, plausible, not reproduced, still on main).
+          </p>
+          <p>
+            Next morning the autostart builds a new container. The init script downloads the binary again, a new process starts,
+            the manifest arrives as the first one of that process, and the scripts run once more.
+          </p>

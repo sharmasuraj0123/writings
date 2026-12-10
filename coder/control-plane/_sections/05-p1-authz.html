@@ -1,0 +1,339 @@
+          <h2 id="p1-authz"><span class="secnum">{{S}}</span>Authorization in the data layer</h2>
+          <p>
+            Coder does not authorize in its HTTP handlers alone. It authorizes every database call. The store that handlers
+            see is an onion. From the outside in: <code>dbauthz</code>, added by the AGPL <code>coderd.New</code>; then
+            <code>dbcrypt</code>, always wired by the enterprise build, even without a licence, because the licence check itself
+            needs the database; then <code>dbmetrics</code>, always present, with per-query metrics only when Prometheus database metrics are on; then the sqlc querier
+            (<code>coder/cli/server.go:896-900</code>; <code>coder/enterprise/coderd/coderd.go:119-131</code>) <span class="src">from the code</span>.
+            Authorization is outermost, so it sees decrypted rows.
+          </p>
+
+          <h3>Every method asks Rego</h3>
+          <p>
+            dbauthz wraps all 852 exported methods of its querier <span class="recon">measured here</span> (<code>database-rbac/measure.out</code>). Each one reads the actor (the subject of §03) from the context and asks the
+            authorizer. <code>coder/coderd/database/dbauthz/dbauthz.go:139-150</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>func (q *querier) authorizeContext(ctx context.Context, action policy.Action, object rbac.Objecter) error {
+	act, ok := ActorFromContext(ctx)
+	if !ok {
+		return ErrNoActor
+	}
+
+	err := q.auth.Authorize(ctx, act, action, object.RBACObject())
+	if err != nil {
+		return logNotAuthorizedError(ctx, q.log, err)
+	}
+	return nil
+}</code></pre>
+          <p>
+            No actor means no query. With an actor, a method follows one of four shapes. A read fetches, then authorizes the
+            returned object: <code>fetch(q.log, q.auth, q.db.GetTemplateByID)</code> is the whole method. An update or delete
+            fetches the object to learn its owner and organization, authorizes, then mutates, two round trips per write. A
+            small list is fetched whole and filtered in Go. A large list compiles the policy into SQL. Of the 852 methods, a grep finds 68 with no visible
+            authorization call <span class="recon">measured here</span> (<code>lab/results/database-rbac/patterns.out</code>).
+            Some of them delegate to another authorized method. Others, such as
+            <code>GetDeploymentWorkspaceStats</code> and <code>GetLogoURL</code>, have no authorization and no actor check, so
+            their protection rests on the HTTP layer, and whether every caller is gated was not verified
+            (a gotcha, <a href="../ai-and-project/#D20">D20</a>).
+          </p>
+          <p>
+            A denial is <code>NotAuthorizedError</code>, served as 404, so a forbidden row looks like a missing one. The fetch has
+            already run by then; the code notes that the database is hit "even if the user cannot read the resource"
+            (<code>dbauthz.go:1177-1206</code>). The error deliberately does not satisfy <code>errors.Is(err, sql.ErrNoRows)</code>;
+            handlers use <code>httpapi.Is404Error</code> (a gotcha, <a href="../ai-and-project/#D19">D19</a>). Coverage is
+            enforced by reflection: the test suite enumerates every method and fails with "Method never called" for any that no
+            test exercised, and each test also runs a no-actor and an always-deny case
+            (<code>dbauthz/setup_test.go:70-114</code>, <code>:336-370</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            One line in the error path is suspect. <code>dbauthz.go:78-90</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>func logNotAuthorizedError(ctx context.Context, logger slog.Logger, err error) error {
+	// Only log the errors if it is an UnauthorizedError error.
+	internalError := new(rbac.UnauthorizedError)
+	if err != nil &amp;&amp; xerrors.As(err, &amp;internalError) {
+		e := new(topdown.Error)
+		if xerrors.As(err, &amp;e) || e.Code == topdown.CancelErr {
+			// For some reason rego changes a canceled context to a topdown.CancelErr. We
+			// expect to check for canceled context errors if the user cancels the request,
+			// so we should change the error to a context.Canceled error.
+			//
+			// NotAuthorizedError is == to sql.ErrNoRows, which is not correct
+			// if it's actually a canceled context.
+			contextError := *internalError</code></pre>
+          <p>
+            With <code>||</code>, any <code>topdown.Error</code> wrapped in an <code>UnauthorizedError</code> becomes
+            <code>context.Canceled</code> and skips the debug log; <code>&amp;&amp;</code> was meant. The path is narrow, because
+            <code>authorize()</code> wraps evaluation errors separately, and whether any non-cancel error reaches it was not
+            tested (a latent bug, <a href="../ai-and-project/#D1">D1</a>, still on main). The comment two lines down is also stale: the
+            error is not "== to sql.ErrNoRows" (<a href="../ai-and-project/#D7">D7</a>).
+          </p>
+
+          <h3>The policy: four levels vote</h3>
+          <p>
+            The policy is 496 lines of Rego in <code>coder/coderd/rbac/policy.rego</code>, embedded with <code>go:embed</code>,
+            compiled once and run by OPA v1.19.0 linked as a Go library (<code>coder/go.mod:212</code>) <span class="src">from the code</span>. There is no OPA server. Each level casts a vote. Site and
+            user vote −1 if a matching permission is negated, 0 if none match, +1 if they allow. Since v2.37.0 a known organization's
+            rules only ever vote +1 or 0, and an org-level deny is folded in as a set difference. User-level permissions apply only
+            to objects the subject owns that have no organization. The fourth level, org-member, covers the rest of what a person
+            owns: the permissions a role grants over objects the member owns inside an organization, such as their own
+            workspace. The combination is short. <code>policy.rego:285-301</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>role_allow if {
+	site = 1
+}
+
+# User level authorization
+role_allow if {
+	not site = -1
+
+	user = 1
+}
+
+# Org level authorization
+role_allow if {
+	not site = -1
+
+	org = 1
+}</code></pre>
+          <p>
+            A site +1 is enough on its own, and nothing below it can override it. The final answer is the role or ACL allow,
+            AND the API key's scope. Scopes add a resource allow-list, which is how an agent token reaches only its own workspace,
+            its template, its owner and little else. ACL grants from workspace sharing apply only to members of the object's
+            organization.
+            Figure {{fig-p1-vote-ladder}} draws the four levels, the gates between them, the ACL path and the scope.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-vote-ladder">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The vote: four levels, the gates between them, the ACL path and the scope</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 400" style="min-width: 700px" role="img" aria-label="Site and user vote −1, 0 or +1; org and org-member vote only 0 or +1 for a known org since v2.37.0. A site +1 is enough alone; user and org count only if site is not −1, and org-member needs site and org not −1. role_allow or an ACL grant, for org members only, and then the scope allow-list, gives allow. Three cases: Owner reads any workspace, site +1, allow; member on own workspace in an org, org-member +1, allow; Owner creating in an org with the workspace creation ban: the ban turns the org and org-member +1 into 0, but site +1 still allows, finding D18.">
+                <defs>
+                  <marker id="fig-p1-vote-ladder-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="30">Votes per level (policy.rego)</text>
+                <rect x="20" y="50" width="120" height="40" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="32" y="75">site</text>
+                <rect x="156" y="56" width="44" height="28" rx="14" fill="#f3dfdc" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="178" y="75" text-anchor="middle">−1</text>
+                <rect x="208" y="56" width="44" height="28" rx="14" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="230" y="75" text-anchor="middle">0</text>
+                <rect x="260" y="56" width="44" height="28" rx="14" fill="#dfede5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="282" y="75" text-anchor="middle">+1</text>
+                <text class="svg-note" x="320" y="75">+1 alone is enough</text>
+                <line x1="440" y1="70" x2="466" y2="70" stroke="#252525" stroke-width="2"/>
+                <rect x="20" y="112" width="120" height="40" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="32" y="137">user</text>
+                <rect x="156" y="118" width="44" height="28" rx="14" fill="#f3dfdc" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="178" y="137" text-anchor="middle">−1</text>
+                <rect x="208" y="118" width="44" height="28" rx="14" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="230" y="137" text-anchor="middle">0</text>
+                <rect x="260" y="118" width="44" height="28" rx="14" fill="#dfede5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="282" y="137" text-anchor="middle">+1</text>
+                <rect x="318" y="118" width="118" height="28" rx="3" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-sub" x="377" y="137" text-anchor="middle">site ≠ −1</text>
+                <line x1="440" y1="132" x2="466" y2="132" stroke="#252525" stroke-width="2"/>
+                <rect x="20" y="174" width="120" height="40" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="32" y="199">org</text>
+                <rect x="156" y="180" width="44" height="28" rx="14" fill="#fff" stroke="#deded9" stroke-dasharray="3 3"/>
+                <text class="svg-sub" x="178" y="199" text-anchor="middle" fill="#b8b8b1">−1</text>
+                <rect x="208" y="180" width="44" height="28" rx="14" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="230" y="199" text-anchor="middle">0</text>
+                <rect x="260" y="180" width="44" height="28" rx="14" fill="#dfede5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="282" y="199" text-anchor="middle">+1</text>
+                <rect x="318" y="180" width="118" height="28" rx="3" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-sub" x="377" y="199" text-anchor="middle">site ≠ −1</text>
+                <line x1="440" y1="194" x2="466" y2="194" stroke="#252525" stroke-width="2"/>
+                <rect x="20" y="236" width="120" height="40" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="32" y="261">org-member</text>
+                <rect x="156" y="242" width="44" height="28" rx="14" fill="#fff" stroke="#deded9" stroke-dasharray="3 3"/>
+                <text class="svg-sub" x="178" y="261" text-anchor="middle" fill="#b8b8b1">−1</text>
+                <rect x="208" y="242" width="44" height="28" rx="14" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="230" y="261" text-anchor="middle">0</text>
+                <rect x="260" y="242" width="44" height="28" rx="14" fill="#dfede5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="282" y="261" text-anchor="middle">+1</text>
+                <rect x="318" y="242" width="118" height="28" rx="3" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-sub" x="377" y="261" text-anchor="middle">site, org ≠ −1</text>
+                <line x1="440" y1="256" x2="466" y2="256" stroke="#252525" stroke-width="2"/>
+                <line x1="466" y1="70" x2="466" y2="256" stroke="#252525" stroke-width="2"/>
+                <text class="svg-note" x="156" y="312">known org since v2.37.0: deny folded in as a set difference</text>
+                <path d="M466,256 L466,300 L80,300 L80,328" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p1-vote-ladder-ar)"/>
+                <rect x="20" y="330" width="150" height="52" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="30" y="352">role_allow</text>
+                <text class="svg-sub" x="30" y="371">any level +1</text>
+                <text class="svg-step" x="182" y="361">or</text>
+                <rect x="206" y="330" width="160" height="52" rx="5" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="216" y="352">ACL grant</text>
+                <text class="svg-sub" x="216" y="371">org members only</text>
+                <text class="svg-step" x="378" y="361">and</text>
+                <rect x="410" y="330" width="170" height="52" rx="5" fill="#f7e3c8" stroke="#b8b8b1"/>
+                <text class="svg-step" x="420" y="352">scope_allow</text>
+                <text class="svg-sub" x="420" y="371">key's allow-list</text>
+                <line x1="580" y1="356" x2="604" y2="356" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-vote-ladder-ar)"/>
+                <rect x="608" y="330" width="84" height="52" rx="5" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="618" y="352">allow</text>
+                <text class="svg-sub" x="618" y="371"></text>
+                <text class="svg-lane" x="600" y="30">Three cases</text>
+                <text class="svg-sub" x="600" y="64">case</text>
+                <text class="svg-sub" x="790" y="64">site</text>
+                <text class="svg-sub" x="846" y="64">user</text>
+                <text class="svg-sub" x="902" y="64">org</text>
+                <text class="svg-sub" x="966" y="64">org-mem</text>
+                <line x1="600" y1="74" x2="1066" y2="74" stroke="#b8b8b1"/>
+                <text class="svg-step" x="600" y="100">Owner reads</text>
+                <text class="svg-step" x="600" y="118">any workspace</text>
+                <text class="svg-sub" x="790" y="108" fill="#367f59">+1</text>
+                <text class="svg-sub" x="846" y="108" fill="#252525">·</text>
+                <text class="svg-sub" x="902" y="108" fill="#252525">·</text>
+                <text class="svg-sub" x="966" y="108" fill="#252525">·</text>
+                <text class="svg-note" x="790" y="134">→ allow</text>
+                <line x1="600" y1="146" x2="1066" y2="146" stroke="#deded9"/>
+                <text class="svg-step" x="600" y="172">Member, own</text>
+                <text class="svg-step" x="600" y="190">workspace in org</text>
+                <text class="svg-sub" x="790" y="180" fill="#252525">0</text>
+                <text class="svg-sub" x="846" y="180" fill="#252525">n/a</text>
+                <text class="svg-sub" x="902" y="180" fill="#252525">0</text>
+                <text class="svg-sub" x="966" y="180" fill="#367f59">+1</text>
+                <text class="svg-note" x="790" y="206">→ allow</text>
+                <line x1="600" y1="218" x2="1066" y2="218" stroke="#deded9"/>
+                <text class="svg-step" x="600" y="244">Owner creates in an</text>
+                <text class="svg-step" x="600" y="262">org with creation ban</text>
+                <text class="svg-sub" x="790" y="252" fill="#367f59">+1</text>
+                <text class="svg-sub" x="846" y="252" fill="#252525">·</text>
+                <text class="svg-sub" x="902" y="252" fill="#ad4b43">0*</text>
+                <text class="svg-sub" x="966" y="252" fill="#ad4b43">0*</text>
+                <text class="svg-note" x="600" y="312">* the ban's −1 is subtracted from the org's allow set: +1 → 0</text>
+                <text class="svg-note" x="790" y="278">→ allow (D18)</text>
+                <line x1="600" y1="290" x2="1066" y2="290" stroke="#deded9"/>
+                <text class="svg-note" x="720" y="350">user-level grants never apply</text>
+                <text class="svg-note" x="720" y="368">to org-owned objects</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The levels are not peers. A site grant short-circuits everything below it, so an organization can ban workspace
+              creation for its members but not for an Owner. Read from <code>coder/coderd/rbac/policy.rego:57-63</code>,
+              <code>:284-311</code>, <code>:440-475</code> and <code>coder/coderd/rbac/roles.go:694-726</code>.
+            </p>
+          </figure>
+
+          <p>
+            The third case is a finding. The built-in role <code>organization-workspace-creation-ban</code> works only through
+            negative org-level permissions on workspace create, delete, <code>create_agent</code> and
+            <code>delete_agent</code>. It blocks org and org-member grants, but a site <code>workspace:create</code>, from Owner or
+            a custom site role, still allows (a gotcha, <a href="../ai-and-project/#D18">D18</a>).
+            The ban works by set difference: its negated permissions are taken out of the org's allow set, so the org and
+            org-member votes fall from +1 to 0 (<code>policy.rego:228-239</code>). Two more consequences of the
+            object model: when a workspace goes dormant its RBAC type switches to <code>workspace_dormant</code> with no ACLs, so
+            sharing grants stop applying (<a href="../ai-and-project/#D22">D22</a>); and agent RPCs authorize against a workspace
+            object cached for five minutes, so a changed owner or dormancy can leave a stale allow for that long
+            (<a href="../ai-and-project/#D23">D23</a>, synthesised from the code, not tested).
+          </p>
+
+          <h3>Lists become SQL</h3>
+          <p>
+            Authorizing a thousand rows one by one would be slow, so list queries compile the policy. dbauthz prepares a partial
+            authorizer for the actor, the action and the type. OPA then does partial evaluation: it runs the policy with five object fields left
+            unknown and returns the residue, the conditions on those fields that would still have to hold. <code>regosql</code> maps the residue's variables onto columns, and the fragment replaces a
+            comment in sqlc's query text. <code>coder/coderd/database/modelqueries.go:1249-1255</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>func insertAuthorizedFilter(query string, replaceWith string) (string, error) {
+	if !strings.Contains(query, authorizedQueryPlaceholder) {
+		return "", xerrors.Errorf("query does not contain authorized replace string, this is not an authorized query")
+	}
+	filtered := strings.ReplaceAll(query, authorizedQueryPlaceholder, replaceWith)
+	return filtered, nil
+}</code></pre>
+
+          <figure class="figure wide" id="fig-p1-rego-to-sql">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title"><code>GetWorkspaces</code> for a member: from partial evaluation to a WHERE clause</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 345" style="min-width: 700px" role="img" aria-label="GetWorkspaces for a member: dbauthz prepares a SQL filter; OPA partially evaluates the policy with id, owner, org_owner, acl_user_list and acl_group_list unknown; regosql maps id to id::text, owner to owner_id::text, org_owner to workspaces.organization_id::text and the ACL lists to the user_acl and group_acl JSONB columns; the fragment replaces the -- @authorize_filter comment in workspaces.sql. Special outcomes: an empty residue means always true and Rego is skipped; no queries means always deny; since v2.37.0 organizations compile to organization_id = ANY(ARRAY[...]).">
+                <defs>
+                  <marker id="fig-p1-rego-to-sql-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-rego-to-sql-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <rect x="20" y="40" width="220" height="150" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="32" y="64">GetWorkspaces</text>
+                <text class="svg-sub" x="32" y="86">actor: a member</text>
+                <text class="svg-sub" x="32" y="104">action: read</text>
+                <text class="svg-sub" x="32" y="122">type: workspace (known)</text>
+                <text class="svg-sub" x="32" y="140">dbauthz: prepareSQLFilter</text>
+                <rect x="290" y="40" width="330" height="150" rx="5" fill="#f7e3c8" stroke="#b8b8b1"/>
+                <text class="svg-step" x="302" y="64">Prepare: partial evaluation</text>
+                <text class="svg-sub" x="302" y="86">five unknowns in input.object:</text>
+                <text class="svg-sub" x="302" y="104">id, owner, org_owner,</text>
+                <text class="svg-sub" x="302" y="122">acl_user_list, acl_group_list</text>
+                <text class="svg-sub" x="302" y="140">→ residual Rego queries</text>
+                <text class="svg-sub" x="302" y="158">(not cached)</text>
+                <rect x="670" y="40" width="390" height="150" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="682" y="64">regosql: variables → columns</text>
+                <text class="svg-sub" x="682" y="86">id → id :: text</text>
+                <text class="svg-sub" x="682" y="104">owner → owner_id :: text</text>
+                <text class="svg-sub" x="682" y="122">org_owner → workspaces.organization_id :: text</text>
+                <text class="svg-sub" x="682" y="140">acl lists → workspaces.user_acl,</text>
+                <text class="svg-sub" x="682" y="158">and workspaces.group_acl (JSONB)</text>
+                <line x1="240" y1="115" x2="286" y2="115" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-rego-to-sql-ar)"/>
+                <line x1="620" y1="115" x2="666" y2="115" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-rego-to-sql-ar)"/>
+                <rect x="670" y="236" width="390" height="96" rx="5" fill="#fff" stroke="#252525"/>
+                <text class="svg-step" x="682" y="260">workspaces.sql</text>
+                <text class="svg-sub" x="682" y="282">WHERE … -- @authorize_filter</text>
+                <text class="svg-sub" x="682" y="300">strings.ReplaceAll → one SQL query</text>
+                <line x1="865" y1="190" x2="865" y2="232" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-rego-to-sql-ab)"/>
+                <text class="svg-note" x="875" y="216">SQL fragment</text>
+                <rect x="20" y="236" width="190" height="96" rx="5" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="32" y="260">empty residue</text>
+                <text class="svg-sub" x="32" y="282">always true:</text>
+                <text class="svg-sub" x="32" y="300">Rego skipped</text>
+                <rect x="230" y="236" width="190" height="96" rx="5" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="242" y="260">no queries</text>
+                <text class="svg-sub" x="242" y="282">always deny</text>
+                <rect x="440" y="236" width="200" height="96" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="452" y="260">since v2.37.0</text>
+                <text class="svg-sub" x="452" y="282">organization_id</text>
+                <text class="svg-sub" x="452" y="300">= ANY(ARRAY[…])</text>
+                <path d="M455,190 L455,212 L115,212 L115,232" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none"/>
+                <line x1="325" y1="212" x2="325" y2="232" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4"/>
+                <line x1="540" y1="212" x2="540" y2="232" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4"/>
+                <line x1="455" y1="212" x2="540" y2="212" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4"/>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The type stays known, so one prepared query serves every workspace; the placeholder appears 21 times in 9 query
+              files <span class="recon">measured here</span> (<code>grep -c authorize_filter queries/*.sql</code>). Read from <code>coder/coderd/rbac/authz.go:359-370</code>,
+              <code>:576-581</code>, <code>:676-685</code> and <code>coder/coderd/rbac/regosql/configs.go:43-55</code>.
+            </p>
+          </figure>
+
+          <p>
+            Figure {{fig-p1-rego-to-sql}} traces that path for <code>GetWorkspaces</code> called by a member.
+            An empty residue means the subject may read every object of that type, and Rego is skipped from then on; no queries
+            at all means deny. Since v2.37.0, organizations compile to <code>organization_id = ANY(ARRAY[...])</code> rather than
+            one branch per org. Single decisions are cached across requests for one minute in a 64×1024-entry cache; prepared
+            queries are never cached. Go-side filtering switches to a prepared query once a list reaches ten objects (<code>rbac/authz.go:214-220</code>, <code>:795-826</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>System subjects and dbcrypt</h3>
+          <p>
+            Background code has no user, so it acts as one of 22 hand-written system subjects. The broadest,
+            <code>subjectSystemRestricted</code>, can read every resource type and fully manage users, API keys and role
+            assignment; the doc comment on <code>AsSystemRestricted</code> says "DO NOT USE THIS UNLESS YOU HAVE ABSOLUTELY NO OTHER CHOICE"
+            (<code>dbauthz.go:521-556</code>, <code>:973-979</code>). Non-test code calls <code>dbauthz.AsSystemRestricted(</code> at 246 sites in 81
+            files <span class="recon">measured here</span> (<code>measure.out</code>, which also counts the 22 subjects). A ruleguard lint calls a system context "essentially 'sudo'" but only
+            demands a <code>nolint</code> justification (a gotcha, <a href="../ai-and-project/#D21">D21</a>). Even building a user's
+            subject runs under it.
+          </p>
+          <p>
+            dbcrypt encrypts columns with AES-256-GCM, a random nonce and no associated data. A key's ID is the first seven hex
+            characters of <code>sha256("aes256gcm" || key)</code>, 28 bits; the docs say "first 7 bytes" and name a
+            <code>revoked_key_id</code> column that is really <code>revoked_key_digest</code>
+            (<a href="../ai-and-project/#D6">D6</a>). The schema has 15 columns with a foreign key to <code>dbcrypt_keys</code>,
+            among them AI provider keys, MCP credentials and user secrets, while the docs list 7 and the package comment 4
+            (doc drift, <a href="../ai-and-project/#D5">D5</a>) <span class="recon">measured here</span> (<code>grep REFERENCES</code> over <code>dump.sql</code>). A NULL key ID means
+            plaintext, so enabling a key encrypts nothing already stored until <code>dbcrypt rotate</code> runs.
+          </p>

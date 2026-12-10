@@ -1,0 +1,191 @@
+          <h2 id="p4-deadline"><span class="secnum">{{S}}</span>When “stop” is decided: deadline, max_deadline, activity</h2>
+          <p>
+            Nothing in the workspace decides when it stops. The agent does not count down and the container has no timer. The
+            stop time is a column on the build row, <code>workspace_builds.deadline</code>, written when the build completes.
+            Activity only nudges it forward, in one SQL statement behind a 5 % gate. On Premium a second column,
+            <code>max_deadline</code>, is a ceiling that the same statement and a CHECK constraint enforce.
+          </p>
+          <p>
+            Coder ships an AGPL core and a licensed Premium tier, and half of what follows depends on which. In this part,
+            <code>max_deadline</code> and quiet hours, <code>failure_ttl</code>, dormancy and auto-delete, workspace proxies,
+            prebuilds and running several coderd replicas are Premium. On AGPL the template store reads the Premium schedule
+            fields as zero and allows every day, while <code>default_ttl</code>, the activity bump and the reminder lead still
+            apply (<code>coder/coderd/schedule/template.go:182-205</code>) <span class="src">from the code</span>. The running
+            example is AGPL, so <code>my-ws</code> has no <code>max_deadline</code>.
+          </p>
+          <h3>Written once, at completion</h3>
+          <p>
+            When the build job of <a href="../provisioning/#p2-state-to-rows">Part 2</a> completes, provisionerdserver (coderd's
+            end of the provisioner job protocol) calls
+            <code>CalculateAutostop</code> with the completion time as its anchor
+            (<code>coder/coderd/provisionerdserver/provisionerdserver.go:2193-2232</code>). Prebuilt workspaces (a warm pool,
+            <a href="#p4-months">the last section</a>) get zero for both columns (<code>:2191-2196</code>). The rule for <code>deadline</code> is
+            <code>coder/coderd/schedule/autostop.go:126-146</code>: completion plus the TTL, the workspace's own time-to-live
+            setting; if that crosses the next autostart,
+            the next autostart plus the TTL instead. The code's own example is a 9:00 autostart with a 12-hour TTL: a workspace
+            started by hand at 21:45 would otherwise stop at 09:45, so its deadline moves to 21:00 the next day. If the template
+            disallows user autostop, the template's <code>default_ttl</code> replaces the workspace's own
+            (<code>:258-272</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The value is fixed in the row. Each executor tick compares against it, so changing the TTL later does not move a
+            running build's deadline (<code>coder/coderd/autobuild/lifecycle_executor.go:180-191</code>). "No deadline" is not
+            NULL but Go's zero time, <code>0001-01-01 00:00:00+00</code>, as the SQL below shows. In the running example the
+            template's TTL is three hours: the build completed at 09:00, so <code>deadline</code> reads 12:00
+            <span class="recon">reconstruction</span>.
+          </p>
+          <h3>max_deadline: a ceiling on Premium</h3>
+          <p>
+            Coder's comments describe <code>deadline</code> as a cost-saving soft limit and <code>max_deadline</code> as a
+            compliance cap; only <code>deadline</code> drives the executor (<code>autostop.go:95-105</code>).
+            <code>max_deadline</code> exists only when the template has an autostop requirement (a bitmap of days on which a
+            workspace must stop) <em>and</em> a quiet-hours schedule (the user's nightly stop window) is available, which means
+            Premium. It is the next quiet-hours time on an allowed day
+            (<code>:149-236</code>). Quiet hours are a daily cron with a single time, default <code>CRON_TZ=UTC 0 0 * * *</code>,
+            and users may set their own unless <code>CODER_ALLOW_CUSTOM_QUIET_HOURS=false</code>; AGPL builds have no quiet
+            hours, so no <code>max_deadline</code> (<code>coder/enterprise/coderd/schedule/user.go:55-66</code>;
+            <code>coder/coderd/schedule/user.go:56-63</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Two constants shape the cap (<code>autostop.go:15-41</code>). A two-hour leeway skips today's stop window if the build
+            finished within two hours of it, and a −15-minute buffer avoids missing a window that falls exactly at the start. When
+            <code>max_deadline</code> is earlier than <code>deadline</code>, or <code>deadline</code> is unset,
+            <code>deadline</code> is clamped to it (<code>:239-249</code>). Since migration 000356 (v2.26.0) Postgres also
+            enforces <code>deadline &lt;= max_deadline</code> with a CHECK constraint. Every-N-weeks requirements count weeks from
+            Monday 2023-01-02, with N capped at 16. Day bitmaps run Monday to Sunday so weekends are contiguous, and the database
+            stores the <em>inverse</em> of allowed autostart days. Comments in <code>autostop.go</code> still speak of "&lt;1h" and
+            "an hour of leeway" against the two-hour constant, one of several stale comments in this area
+            (<a href="../ai-and-project/#D120">D120</a>, class C; main rewrote those lines on 2026-12-08, unreleased) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The ceiling can move under a running build, but only from the template side. A Premium template-schedule write
+            recomputes <code>max_deadline</code> for every active build and keeps the existing <code>deadline</code> unless the
+            new TTL is zero; the new ceiling never lands sooner than now plus two hours, and builds already within two hours of
+            theirs are skipped (<code>coder/enterprise/coderd/schedule/template.go:218-223</code>, <code>:336-339</code>, <code>:404-411</code>).
+            Disabling user autostop overwrites the <code>ttl</code> of every workspace on the template (<code>:202-216</code>).
+            A user who changes their own quiet hours deliberately triggers no recompute, so nobody can keep a workspace up
+            forever by moving the window (<code>user.go:117-122</code>). The AGPL store ignores the Premium columns on read and
+            preserves them on write, so a licence lapse does not erase them
+            (<code>coder/coderd/schedule/template.go:182-236</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>Activity: one UPDATE</h3>
+          <p>
+            The agent reports stats every 30 seconds. On this workspace, whose agent is <strong>v2.36.4, older than the
+            pin</strong>, 1,391 of 1,392 gaps between "got stats callback" log lines round to 30 s
+            (<code>lab/results/lifecycle-schedule/agent_stats_interval.txt</code>) <span class="recon">observed here</span>.
+            When a report shows at least one session, coderd runs <code>ActivityBumpWorkspace</code> with a 15-second timeout
+            (<code>coder/coderd/workspacestats/reporter.go:156-167</code>; <code>activitybump.go:54-57</code>). SSH, IDE and terminal sessions count, and so do AI
+            app-status updates and chat heartbeats. Prebuilds never bump. The whole bump is one statement. The excerpt is
+            <code>coder/coderd/database/queries/activitybump.sql:63-84</code>:
+          </p>
+<pre><code>UPDATE
+	workspace_builds wb
+SET
+	updated_at = NOW(),
+	deadline = CASE
+		WHEN l.build_max_deadline = '0001-01-01 00:00:00+00'
+		-- Never reduce the deadline from activity.
+		THEN GREATEST(wb.deadline, NOW() + l.ttl_interval)
+		ELSE LEAST(GREATEST(wb.deadline, NOW() + l.ttl_interval), l.build_max_deadline)
+	END
+FROM latest l
+WHERE wb.id = l.build_id
+AND l.job_completed_at IS NOT NULL
+-- We only bump if the template has an activity bump duration set.
+AND l.activity_bump &gt; 0
+AND l.build_transition = 'start'
+-- We only bump if the raw interval is positive and non-zero.
+AND l.ttl_interval &gt; '0 seconds'::interval
+-- We only bump if workspace shutdown is manual.
+AND l.build_deadline != '0001-01-01 00:00:00+00'
+-- We only bump when 5% of the deadline has elapsed.
+AND l.build_deadline - (l.ttl_interval * 0.95) &lt; NOW()</code></pre>
+          <p>
+            <code>ttl_interval</code> is the template's activity bump, one hour by default. <code>GREATEST</code> means the
+            deadline never moves backwards, and <code>LEAST</code> caps it at <code>max_deadline</code>. The last line is the gate:
+            the statement writes only once less than 95 % of the bump remains, that is with under 57 minutes left
+            <span class="src">from the code</span>. So most reports write nothing. In the running example the first write comes
+            after 11:03; while the developer keeps working, the deadline steps forward about every three minutes, and when they
+            stop at 11:30 it rests at about 12:30. Figure {{fig-p4-deadline-week}} draws the day
+            <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            If the bump would cross the next autostart, <code>ttl_interval</code> becomes "until autostart, plus the full TTL"
+            (<code>activitybump.sql:28-41</code>). That branch reads <code>workspaces.ttl</code> when user autostop is allowed. If
+            that column is NULL, the interval is NULL, the <code>&gt; '0 seconds'</code> test is not true and no bump happens.
+            The case is reachable when a deadline exists only because of <code>max_deadline</code>; whether any UI path produces
+            it is unverified (<a href="../ai-and-project/#D125">D125</a>, class D, plausible). The AI app-status caller passes a
+            zero next-autostart, so its bumps never take that branch at all (<code>coder/coderd/agentapi/apps.go:215-220</code>) <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-deadline-week">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The running example's day: a deadline written at 09:00, bumped after 11:03, reached after lunch</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 440" style="min-width: 700px" role="img" aria-label="Timeline of day one from 08:30 to 13:30 and the next morning. The build completes at 09:00 and deadline is written as 12:00 with a 3 hour TTL. Sessions run until 11:30. The bump gate opens at 11:03 when under 57 minutes remain; the deadline steps forward to about 12:30. The reminder is enqueued at about 12:00, 30 minutes before, since the user has been idle 15 minutes. The executor stops the workspace at the first tick after the deadline. A dashed ceiling stands for max_deadline, which exists only on Premium and is not set for this AGPL example; on Premium it would sit at quiet hours, midnight UTC by default, off this scale. Next morning the autostart cron at 08:00 starts a build whose completion writes a new deadline three hours later.">
+                <defs>
+                  <marker id="fig-p4-deadline-week-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-deadline-week-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="60" y="24" class="svg-lane">DAY 1 (TTL 3 H, ACTIVITY BUMP 1 H, REMINDER 30 MIN)</text>
+                <text x="840" y="24" class="svg-lane">NEXT MORNING</text>
+                <rect x="410" y="40" width="140" height="250" fill="#f7e3c8" opacity="0.55"/>
+                <text x="416" y="80" class="svg-sub">bump gate open</text>
+                <text x="416" y="96" class="svg-sub">&lt; 57 min left</text>
+                <rect x="138" y="112" width="342" height="22" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="148" y="128" class="svg-sub">SSH + VS Code sessions; stats every 30 s</text>
+                <path d="M130,90 L130,290" stroke="#252525" stroke-width="2.5"/>
+                <text x="136" y="160" class="svg-step">09:00 build completes</text>
+                <text x="136" y="178" class="svg-sub">deadline = 12:00</text>
+                <path d="M550,150 L550,290" stroke="#b8b8b1" stroke-width="1.5" stroke-dasharray="4 4"/>
+                <text x="556" y="166" class="svg-sub">12:00 old deadline</text>
+                <path d="M424,210 L452,204 L480,198 L620,198" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p4-deadline-week-state)"/>
+                <text x="300" y="226" class="svg-sub">each write: NOW()+1h</text>
+                <path d="M620,186 L620,290" stroke="#d98226" stroke-width="2.5"/>
+                <text x="626" y="200" class="svg-step">~12:30 deadline</text>
+                <text x="626" y="218" class="svg-sub">after the last bump, 11:30</text>
+                <rect x="540" y="240" width="20" height="20" rx="3" fill="#ece6f3" stroke="#765b98"/>
+                <text x="534" y="256" class="svg-sub" text-anchor="end">~12:00 reminder (idle 15+ min)</text>
+                <rect x="616" y="270" width="80" height="20" rx="3" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="622" y="285" class="svg-sub">stop</text>
+                <text x="626" y="310" class="svg-sub">first tick after the deadline</text>
+                <path d="M60,290 L760,290" stroke="#252525" stroke-width="1"/>
+                <text x="60" y="330" class="svg-sub">08:30</text>
+                <text x="200" y="330" text-anchor="middle" class="svg-sub">09:30</text>
+                <text x="340" y="330" text-anchor="middle" class="svg-sub">10:30</text>
+                <text x="480" y="330" text-anchor="middle" class="svg-sub">11:30</text>
+                <text x="620" y="330" text-anchor="middle" class="svg-sub">12:30</text>
+                <text x="760" y="330" text-anchor="end" class="svg-sub">13:30</text>
+                <path d="M60,54 L760,54" stroke="#765b98" stroke-width="1.5" stroke-dasharray="7 5"/>
+                <text x="70" y="47" class="svg-sub">max_deadline: Premium only, unset for my-ws (AGPL); else quiet hours, midnight UTC, off scale</text>
+
+                <path d="M820,290 L1080,290" stroke="#252525" stroke-width="1"/>
+                <text x="830" y="330" class="svg-sub" text-anchor="middle">07:30</text>
+                <text x="950" y="330" class="svg-sub" text-anchor="middle">08:30</text>
+                <path d="M890,120 L890,290" stroke="#252525" stroke-width="2.5"/>
+                <text x="898" y="134" class="svg-step">08:00 autostart</text>
+                <text x="898" y="156" class="svg-sub">cron, allowed day</text>
+                <text x="898" y="174" class="svg-sub">reason autostart</text>
+                <text x="898" y="210" class="svg-sub">on completion:</text>
+                <text x="898" y="228" class="svg-sub">deadline = +3 h</text>
+                <text x="60" y="372" class="svg-note">Times are the running example's, illustrative. Mechanism from activitybump.sql, autostop.go and lifecycle_executor.go.</text>
+                <text x="60" y="394" class="svg-note">A deadline that would cross the next autostart becomes autostart + TTL, at build completion and in the bump alike.</text>
+                <text x="60" y="416" class="svg-note">Leeway: a build within 2 h of quiet hours skips that window; the requirement moves to the next allowed day.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The day is decided by two writes to one row: the build's completion and the last bump. The agent's
+              30-second reports mostly change nothing; the 5 % gate turns them into about one write every three minutes of
+              activity. Mechanism <span class="src">from the code</span>; the times are a
+              <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+          <p>
+            One more column moves with use but is not the deadline. <code>last_used_at</code> is written by a separate usage
+            tracker that flushes every 60 s and never moves the timestamp backwards
+            (<code>coder/coderd/workspacestats/tracker.go:20</code>; <code>coder/coderd/database/queries/workspaces.sql:724-733</code>). It drives dormancy, the subject of the last section. A
+            shared user's session bumps the owner's deadline like the owner's own, because nothing in this code distinguishes the
+            two (<code>reporter.go:194</code>) <span class="src">from the code</span>.
+          </p>

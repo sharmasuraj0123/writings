@@ -1,0 +1,157 @@
+          <h2 id="p2-template"><span class="secnum">{{S}}</span>What a template is: a Terraform module and a provider with no client</h2>
+          <p>
+            The job row from <a href="#p2-front-door">§01</a> points at a template version through a file ID. That file is
+            the whole template, and the template is an ordinary Terraform module. There is no Coder template language.
+          </p>
+          <h3>Bytes in a row</h3>
+          <p>
+            A version's source is uploaded to <code>POST /api/v2/files</code> as tar or zip, at most 100 MiB
+            (<code>10 * (10 &lt;&lt; 20)</code>). A zip is converted to tar first, and its expanded size gets the same cap.
+            Files are content-addressed per uploader: the SHA-256 of the tar plus <code>created_by</code>. A duplicate
+            answers 200 with the existing ID, a new file 201. The bytes are stored in the <code>files</code> row's
+            <code>Data</code> column, in Postgres, not in object storage (<code>coder/coderd/files.go:27-33</code>,
+            <code>:83-154</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Creating the version inserts a <code>template_version_import</code> job in the same transaction as the version
+            row. Before queuing it, coderd parses provisioner tags out of the archive, with <code>coder/preview</code> for
+            dynamic-parameter templates and <code>tfparse</code> for classic ones, and rejects invalid presets early
+            (<code>coder/coderd/templateversions.go:1647-1793</code>, <code>:1854-1930</code>). The import job runs plan
+            twice, as "Detecting persistent resources" (start) and "Detecting ephemeral resources" (stop), to learn what
+            survives a stop (<code>coder/provisionerd/runner/runner.go:710-715</code>). When it completes, coderd keeps the
+            plan JSON, a tar of the downloaded <code>.terraform/modules</code> as another <code>files</code> row, and the
+            provisionerd API version in <code>template_version_terraform_values</code>; presets become
+            <code>template_version_presets</code> rows (<code>coder/coderd/provisionerdserver/provisionerdserver.go:2063-2135</code>,
+            <code>:2908-2981</code>) <span class="src">from the code</span>. Those cached artefacts matter below.
+          </p>
+          <h3>A provider that talks to nobody</h3>
+          <p>
+            Most Terraform providers wrap an API client. <code>coder/coder</code> v2.19.0 does not have one. Its only
+            configuration attribute is <code>url</code>, defaulting from <code>CODER_AGENT_URL</code>, and it is used for
+            string substitution, not for requests (<code>terraform-provider-coder/provider/provider.go:24-34</code>). Every
+            resource's Create sets UUIDs and computed values and returns
+            (<code>terraform-provider-coder/provider/agent.go:28-53</code>) <span class="src">from the code</span>. The provider is a
+            typed way to write facts into Terraform state for coderd to read back. coderd even imports it as a Go library at
+            the same version, to compute the variable names it must set (<code>coder/go.mod:157</code>). Its configure
+            function also reads a <code>host</code> attribute the schema never declares, so that branch is dead
+            (<a href="../ai-and-project/#D49">D49</a>, class A, harmless).
+          </p>
+          <p>
+            It registers 9 resources and 8 data sources <span class="src">from the code</span>. Figure
+            {{fig-p2-provider-board}} lays them out with the environment variables each one reads. Almost everything a template learns about its
+            workspace arrives that way: coderd sets variables, the provider reads them, and HCL refers to the result.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-provider-board">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The 17 provider types at v2.19.0 and what each reads from Terraform's environment</p>
+            </div>
+            <div class="figure-body">
+              <table>
+                <thead>
+                  <tr><th>Type</th><th>Kind</th><th>Reads from the environment</th><th>Mints or does</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>coder_agent</code></td><td style="background: var(--blue-soft)">resource</td><td style="background: var(--orange-soft)"><code>CODER_AGENT_SCRIPT_&lt;os&gt;_&lt;arch&gt;</code>; on a prebuild claim the running-token variable</td><td>ID and token (<code>uuid.NewString()</code>), <code>init_script</code></td></tr>
+                  <tr><td><code>coder_app</code> †</td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>slug, URL, sharing (owner by default)</td></tr>
+                  <tr><td><code>coder_script</code> †</td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>a UUID per script; 6-field cron</td></tr>
+                  <tr><td><code>coder_metadata</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>items shown on a resource</td></tr>
+                  <tr><td><code>coder_ai_task</code> †</td><td style="background: var(--blue-soft)">resource</td><td><code>CODER_TASK_ID</code>, <code>CODER_TASK_PROMPT</code></td><td>task ID, else a random one</td></tr>
+                  <tr><td><code>coder_devcontainer</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td><code>subagent_id</code> UUID</td></tr>
+                  <tr><td><code>coder_env</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>one variable for the agent</td></tr>
+                  <tr><td><code>coder_agent_instance</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>instance ID for cloud identity auth</td></tr>
+                  <tr><td><code>coder_external_agent</code></td><td style="background: var(--blue-soft)">resource</td><td>none</td><td>one <code>agent_id</code> (Premium)</td></tr>
+                  <tr><td><code>coder_parameter</code></td><td style="background: var(--green-soft)">data</td><td><code>CODER_PARAMETER_&lt;sha256&gt;</code>, <code>…_PREVIOUS_&lt;sha256&gt;</code></td><td>validates the value</td></tr>
+                  <tr><td><code>coder_workspace</code></td><td style="background: var(--green-soft)">data</td><td><code>CODER_WORKSPACE_TRANSITION</code>, <code>_NAME</code>, <code>_ID</code>, prebuild flags</td><td><code>start_count</code> 1 or 0</td></tr>
+                  <tr><td><code>coder_workspace_owner</code></td><td style="background: var(--green-soft)">data</td><td style="background: var(--red-soft)">owner name, email, groups, roles; <strong>session token, OIDC token, SSH private key</strong></td><td>marks secrets <code>Sensitive</code></td></tr>
+                  <tr><td><code>coder_workspace_preset</code></td><td style="background: var(--green-soft)">data</td><td>none</td><td>preset values, prebuild count</td></tr>
+                  <tr><td><code>coder_external_auth</code></td><td style="background: var(--green-soft)">data</td><td style="background: var(--red-soft)"><code>CODER_EXTERNAL_AUTH_ACCESS_TOKEN_&lt;id&gt;</code></td><td>exposes the token</td></tr>
+                  <tr><td><code>coder_provisioner</code></td><td style="background: var(--green-soft)">data</td><td>none (Go's <code>GOOS</code>, <code>GOARCH</code>)</td><td><code>arm</code> renamed <code>armv7</code></td></tr>
+                  <tr><td><code>coder_task</code> †</td><td style="background: var(--green-soft)">data</td><td><code>CODER_TASK_ID</code>, <code>CODER_TASK_PROMPT</code></td><td>task fields</td></tr>
+                  <tr><td><code>coder_workspace_tags</code></td><td style="background: var(--green-soft)">data</td><td>none</td><td>provisioner tags, read at import</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Nothing in the provider makes a network call. The variables are <span class="src">from the code</span>
+              (<code>terraform-provider-coder/provider/*.go</code>). Red cells carry live owner credentials; the orange cell
+              is a credential the build mints or reuses, the agent token. † changed since the pin in provider v2.20.0 (2 November 2026):
+              <code>coder_ai_task</code> and <code>coder_task</code> deprecated, external app URLs validated, and a ninth data
+              source, <code>coder_script_order</code>, added.
+            </p>
+          </figure>
+
+          <p>
+            The variable that does the most is <code>CODER_WORKSPACE_TRANSITION</code>. The excerpt is
+            <code>terraform-provider-coder/provider/workspace.go:22-29</code>:
+          </p>
+<pre><code>			transition := helpers.OptionalEnvOrDefault("CODER_WORKSPACE_TRANSITION", "start") // Default to start!
+			_ = rd.Set("transition", transition)
+
+			count := 0
+			if transition == "start" {
+				count = 1
+			}
+			_ = rd.Set("start_count", count)</code></pre>
+          <p>
+            A template puts <code>count = data.coder_workspace.me.start_count</code> on its compute. Stopping a workspace is
+            then an ordinary apply in which the container's count goes to zero. In the docker example the home volume has no
+            count and <code>ignore_changes = all</code>, so it survives (<code>coder/examples/templates/docker/main.tf:147-152</code>,
+            <code>:174-175</code>) <span class="src">from the code</span>. The same example does not pin the provider's
+            version, so every push picks up the newest release (<a href="../ai-and-project/#D68">D68</a>, class D).
+          </p>
+          <h3>Parameters are hashed variables</h3>
+          <p>
+            Parameter values reach Terraform as <code>CODER_PARAMETER_</code> plus the hex SHA-256 of the parameter's name,
+            because names may contain spaces; the previous build's value comes in a <code>_PREVIOUS_</code> twin
+            (<code>terraform-provider-coder/provider/parameter.go:685-700</code>). A parameter is immutable unless the
+            template sets <code>mutable = true</code>, and an ephemeral one (a value for this build only, not carried to the next) must be mutable and have a default
+            (<code>:134-140</code>, <code>:212-217</code>) <span class="src">from the code</span>. A bad validation regex is
+            reported with the nil compiled value instead of the pattern (<a href="../ai-and-project/#D48">D48</a>, class A,
+            cosmetic).
+          </p>
+          <p>
+            Which values a build gets is decided in coderd. A template's <code>use_classic_parameter_flow</code> flag picks
+            classic or dynamic resolution (<code>coder/coderd/wsbuilder/wsbuilder.go:1436-1446</code>). In dynamic
+            resolution the order is previous build, then this build's input, then preset. The excerpt is
+            <code>coder/coderd/dynamicparameters/resolver.go:49-57</code>:
+          </p>
+<pre><code>	// Add build values (overwrite previous values if they exist)
+	for _, buildValue := range buildValues {
+		values[buildValue.Name] = parameterValue{Source: sourceBuild, Value: buildValue.Value}
+	}
+
+	// Add preset values (overwrite previous and build values if they exist)
+	for _, preset := range presetValues {
+		values[preset.Name] = parameterValue{Source: sourcePreset, Value: preset.Value}
+	}</code></pre>
+          <p>
+            So a preset value overwrites what the user typed for the same build
+            (<a href="../ai-and-project/#D61">D61</a>, class D). Defaults the user never touched are saved as build values,
+            so changing a default in a new version does not move existing workspaces
+            (<a href="../ai-and-project/#D62">D62</a>, class D). An immutable parameter <em>added</em> in a later version may still be
+            set once by existing workspaces, which the code calls an "opinionated choice"
+            (<a href="../ai-and-project/#D63">D63</a>, class D). The resolver keeps an <code>originalInputValues</code> map it never
+            reads, and the version-create response's <code>warnings</code> list is always empty
+            (<a href="../ai-and-project/#D66">D66</a>, class D, dead code).
+          </p>
+          <h3>Dynamic parameters never run Terraform</h3>
+          <p>
+            The create form in the dashboard is a WebSocket at
+            <code>GET /api/v2/templateversions/{id}/dynamic-parameters</code>. Each message re-renders the whole form, and
+            a session is capped at 30 minutes (<code>coder/coderd/parameters.go:47</code>, <code>:132</code>). A render
+            overlays the cached module tar on the template archive and calls <code>preview.Preview</code> with the cached
+            plan JSON, the user's inputs and owner data. That is static HCL evaluation in coderd's memory; no Terraform
+            process runs per keystroke (<code>coder/coderd/dynamicparameters/render.go:195-202</code>, <code>:249-260</code>)
+            <span class="src">from the code</span>. The owner data excludes the session token, OIDC token and private key
+            that real builds receive (<code>:366-375</code>). Until the import finishes, rendering answers 425 Too Early.
+          </p>
+          <p>
+            Three edges follow from the caches. Versions imported by provisionerd API older than 1.6, or with nothing
+            cached, always render statically with a warning until re-imported (<a href="../ai-and-project/#D67">D67</a>, class D).
+            At import, template variables are passed to preview as strings, while the form types them as numbers and bools,
+            so tag parsing and the form can disagree (<a href="../ai-and-project/#D65">D65</a>, class D). And
+            <code>coder_script.cron</code> takes six fields with seconds while preset prebuild schedules take five
+            (<a href="../ai-and-project/#D64">D64</a>, class D).
+          </p>

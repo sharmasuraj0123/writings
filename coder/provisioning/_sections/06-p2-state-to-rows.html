@@ -1,0 +1,264 @@
+          <h2 id="p2-state-to-rows"><span class="secnum">{{S}}</span>From state to rows: the token, the agents, CompleteJob</h2>
+          <p>
+            Terraform has run. The state now describes a container and a <code>coder_agent</code>. coderd has to turn that
+            into rows it can serve: resources, agents, apps and the credential the agent will present when it dials in. That
+            credential is the surprising part. coderd does not issue it.
+          </p>
+          <h3>The token is born in Terraform</h3>
+          <p>
+            When Terraform creates <code>coder_agent</code>, the provider gives it a random UUID as its ID and a token from
+            <code>agentAuthToken</code>. The excerpt is <code>terraform-provider-coder/provider/agent.go:510-527</code>:
+          </p>
+<pre><code>func agentAuthToken(ctx context.Context, agentID string) string {
+	existingToken := helpers.OptionalEnv(RunningAgentTokenEnvironmentVariable(agentID))
+	if existingToken == "" {
+		// Most of the time, we will generate a new token for the agent.
+		// In the case of a prebuilt workspace being claimed, we will override with
+		// an existing token provided below.
+		token := uuid.NewString()
+		return token
+	}
+
+	// An existing token was provided for this agent. That means that this
+	// is a prebuilt workspace in the process of being claimed.
+	// We should reuse the token.
+	tflog.Info(ctx, "using provided agent token for prebuild", map[string]interface{}{
+		"agent_id": agentID,
+	})
+	return existingToken
+}</code></pre>
+          <p>
+            By default the agent credential is <code>uuid.NewString()</code>, run inside the Terraform process. The only
+            exception is a prebuild claim, where coderd passes build 1's token back in so that a token baked into an
+            immutable VM or container attribute does not force a replacement
+            (<code>coder/coderd/provisionerdserver/provisionerdserver.go:872-897</code>). The variable's name is
+            <code>CODER_RUNNING_WORKSPACE_AGENT_TOKEN_</code> plus the SHA-256 of the agent ID, and the ID passed today is
+            always empty, "unused for now" (<code>agent.go:538-542</code>). The read path calls
+            <code>agentAuthToken</code> too, with the same empty ID, so refreshing an existing agent really draws a new UUID
+            (<code>agent.go:55-60</code>) <span class="src">from the code</span>. Every build runs plan with
+            <code>-refresh=true</code>, so every build gets a new token. That fits the rest of the pipeline: each build
+            inserts new agent rows that adopt the state's token, and the docker template recreates its container on each
+            start, so the new container carries the new token <span class="recon">reconstruction</span>. What happens to a
+            template whose compute resource outlives a build was not traced. Almost every <code>coder_agent</code>
+            attribute is also <code>ForceNew</code> (a change destroys and recreates the resource): editing a startup script
+            replaces the agent, with a new ID (<code>agent.go:84-366</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The same resource fills <code>init_script</code>. The provider does not contain the bootstrap script; it reads
+            <code>CODER_AGENT_SCRIPT_&lt;os&gt;_&lt;arch&gt;</code> from the environment of <a href="#p2-terraform">§05</a>
+            and substitutes <code>${ACCESS_URL}</code> and <code>${AUTH_TYPE}</code> (<code>agent.go:494-503</code>). coderd
+            embeds three scripts (PowerShell, Linux sh, Darwin sh) and exports them for seven pairs
+            (<code>coder/provisionersdk/agent.go:14-54</code>). The provider accepts any of three operating systems with any
+            of three architectures, so <code>windows</code> or <code>darwin</code> with <code>armv7</code> passes
+            validation and gets an empty <code>init_script</code> with no error
+            (<a href="../ai-and-project/#D60">D60</a>, class D). The same scripts are served unauthenticated at
+            <code>GET /api/v2/init-script/{os}/{arch}</code> for agents started outside Terraform. That endpoint's
+            <code>Content-Digest</code> header is <code>%x</code> of the <em>base64 string</em> of the SHA-256, which is
+            neither plain hex nor RFC 9530, and nothing in Coder checks it (<a href="../ai-and-project/#D52">D52</a>, class
+            C).
+          </p>
+          <p>
+            The docker template wires both values into the container. The excerpt is
+            <code>coder/examples/templates/docker/main.tf:174-183</code>:
+          </p>
+<pre><code>resource "docker_container" "workspace" {
+  count = data.coder_workspace.me.start_count
+  image = "codercom/example-base:ubuntu"
+  # Uses lower() to avoid Docker restriction on container names.
+  name = "coder-${data.coder_workspace_owner.me.name}-${lower(data.coder_workspace.me.name)}"
+  # Hostname makes the shell more user friendly: coder@my-workspace:~$
+  hostname = data.coder_workspace.me.name
+  # Use the docker gateway if the access URL is 127.0.0.1
+  entrypoint = ["sh", "-c", replace(coder_agent.main.init_script, "/localhost|127\\.0\\.0\\.1/", "host.docker.internal")]
+  env        = ["CODER_AGENT_TOKEN=${coder_agent.main.token}"]</code></pre>
+          <p>
+            The entrypoint is the init script, with <code>localhost</code> rewritten to <code>host.docker.internal</code>;
+            the token goes into <code>CODER_AGENT_TOKEN</code>. On the coderd side, the agent row adopts whatever the state
+            says. The excerpt is <code>coder/coderd/provisionerdserver/provisionerdserver.go:3099-3105</code>:
+          </p>
+<pre><code>		authToken := uuid.New()
+		if prAgent.GetToken() != "" {
+			authToken, err = uuid.Parse(prAgent.GetToken())
+			if err != nil {
+				return xerrors.Errorf("invalid auth token format; must be uuid: %w", err)
+			}
+		}</code></pre>
+          <p>
+            coderd falls back to its own UUID only when the state carries none. Figure {{fig-p2-token-birth}} traces the
+            whole path. The token is in Terraform state, in the plan output, in the container's configuration and in
+            <code>workspace_agents.auth_token</code>, where it is stored unhashed. Anyone who can read the state, the plan or
+            <code>docker inspect</code> holds the agent's credential (<a href="../ai-and-project/#D55">D55</a>, class D, by
+            design). <a href="../identity-and-scale/">Part 5</a> compares it with the hashed keys humans get.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-token-birth">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Where the agent token is born, and every place it is copied to</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 330" style="min-width: 700px" role="img" aria-label="Top row: the provider's agentAuthToken mints uuid.NewString on create and on every refresh; the token lands in terraform.tfstate as a Sensitive attribute; coderd's CompleteJob parses it from the state; it becomes workspace_agents.auth_token, stored as a plain UUID. Bottom row: Terraform apply puts it in the docker container's env as CODER_AGENT_TOKEN; the container's entrypoint runs the init script, which downloads the coder binary from coderd and execs coder agent; the agent presents the token and coderd matches it to the row. A side branch at the left: on a prebuild claim coderd passes build 1's token back through CODER_RUNNING_WORKSPACE_AGENT_TOKEN and the provider reuses it.">
+                <defs>
+                  <marker id="fig-p2-token-birth-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-token-birth-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-token-birth-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="26" class="svg-lane">TERRAFORM RUN</text>
+                <text x="540" y="26" class="svg-lane">CODERD, POSTGRES</text>
+                <rect x="20" y="40" width="230" height="72" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="64" class="svg-step">provider: agentAuthToken</text>
+                <text x="32" y="84" class="svg-sub">uuid.NewString()</text>
+                <text x="32" y="100" class="svg-sub">on create and on refresh</text>
+                <rect x="280" y="40" width="230" height="72" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="292" y="64" class="svg-step">terraform.tfstate</text>
+                <text x="292" y="84" class="svg-sub">coder_agent.main.token</text>
+                <text x="292" y="100" class="svg-sub">Sensitive: hidden in CLI</text>
+                <rect x="540" y="40" width="230" height="72" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="552" y="64" class="svg-step">CompleteJob</text>
+                <text x="552" y="84" class="svg-sub">uuid.Parse(GetToken())</text>
+                <text x="552" y="100" class="svg-sub">fallback only if empty</text>
+                <rect x="800" y="40" width="280" height="72" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="812" y="64" class="svg-step">workspace_agents.auth_token</text>
+                <text x="812" y="84" class="svg-sub">plain UUID, not hashed</text>
+                <text x="812" y="100" class="svg-sub">fresh agent ID each build</text>
+                <path d="M250,76 L276,76" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p2-token-birth-state)"/>
+                <path d="M510,76 L536,76" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p2-token-birth-state)"/>
+                <path d="M770,76 L796,76" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-token-birth-data)"/>
+
+                <text x="280" y="166" class="svg-lane">THE CONTAINER</text>
+                <path d="M395,112 L395,176" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-token-birth-data)"/>
+                <rect x="280" y="180" width="230" height="72" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="292" y="204" class="svg-step">docker_container env</text>
+                <text x="292" y="224" class="svg-sub">CODER_AGENT_TOKEN=…</text>
+                <text x="292" y="240" class="svg-sub">visible to docker inspect</text>
+                <rect x="540" y="180" width="230" height="72" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="552" y="204" class="svg-step">entrypoint: init_script</text>
+                <text x="552" y="224" class="svg-sub">GET bin/coder-linux-&lt;arch&gt;</text>
+                <text x="552" y="240" class="svg-sub">exec coder agent</text>
+                <rect x="800" y="180" width="280" height="72" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="812" y="204" class="svg-step">coder agent dials coderd</text>
+                <text x="812" y="224" class="svg-sub">presents the token</text>
+                <text x="812" y="240" class="svg-sub">Part 3 starts here</text>
+                <path d="M510,216 L536,216" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-token-birth-ctl)"/>
+                <path d="M770,216 L796,216" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-token-birth-ctl)"/>
+                <path d="M940,180 L940,116" stroke="#3c6f97" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#fig-p2-token-birth-data)"/>
+                <text x="950" y="152" class="svg-sub">must match</text>
+
+                <rect x="20" y="180" width="230" height="72" rx="6" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="5 3"/>
+                <text x="32" y="204" class="svg-step">prebuild claim only</text>
+                <text x="32" y="224" class="svg-sub">build 1's token passed in</text>
+                <text x="32" y="240" class="svg-sub">as RUNNING_…_TOKEN_</text>
+                <path d="M135,180 L135,116" stroke="#3c6f97" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#fig-p2-token-birth-data)"/>
+                <text x="20" y="300" class="svg-note">Red: the row where coderd keeps the token, unhashed. The state, the container env and the row all hold the same value.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The credential that lets a process act as the workspace agent is generated by a Terraform provider, written
+              to state and copied into the container; coderd adopts it. <span class="src">from the code</span>:
+              <code>provider/agent.go</code>, <code>provisionerdserver.go</code>, <code>examples/templates/docker/main.tf</code>,
+              <code>provisionersdk/scripts/bootstrap_linux.sh</code>.
+            </p>
+          </figure>
+
+          <h3>Which resource owns which agent</h3>
+          <p>
+            Graph, the last step of the session, runs <code>terraform show -json</code> and <code>terraform graph</code>.
+            <code>ConvertState</code> parses the DOT output and attaches each agent to the closest managed,
+            non-<code>coder_*</code> resource that depends on it; ties at the same depth go to the alphabetically smaller
+            label (<code>coder/provisioner/terraform/resources.go:404-421</code>) <span class="src">from the code</span>.
+            Figure {{fig-p2-agent-placement}} uses Coder's own fixtures. In <code>conflicting-resources</code> two
+            <code>null_resource</code>s depend on <code>coder_agent.main</code> at the same depth, so the agent lands on
+            <code>first</code> and <code>second</code> is agentless. In <code>chaining-resources</code> the agent lands on
+            <code>b</code>, one hop away, not on <code>a</code>, two hops away
+            (each fixture's <code>converted_state.state.golden</code>, under <code>coder/provisioner/terraform/testdata/resources/</code>; <code>python3 -I ~/coder-ref/lab/results/provisioner/golden_resources.py</code> over 32 fixtures →
+            <code>golden_resources.out</code>) <span class="src">golden file</span>; the count of 32 is <span class="recon">measured here</span>. The fixtures were generated with provider
+            2.15.0, older than the pinned 2.19.0 (<a href="../ai-and-project/#D59">D59</a>, class D).
+          </p>
+
+          <figure class="figure" id="fig-p2-agent-placement">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Agent placement by graph depth: a tie, a chain, and an agent nothing depends on</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 700 290" style="min-width: 700px" role="img" aria-label="Three panels. Left, the conflicting-resources golden fixture: null_resource.first and null_resource.second both depend on coder_agent.main at depth 1; the agent goes to first, the alphabetically smaller, and second has no agent. Middle, the chaining-resources fixture: a depends on b, b depends on the agent; the agent goes to b at depth 1, not a at depth 2. Right: an agent that no resource depends on is skipped without an error.">
+                <defs>
+                  <marker id="fig-p2-agent-placement-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="14" y="30" class="svg-lane">A TIE</text>
+                <rect x="40" y="56" width="150" height="34" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="52" y="78" class="svg-sub">coder_agent.main</text>
+                <rect x="14" y="160" width="100" height="44" rx="5" fill="#dfede5" stroke="#367f59" stroke-width="2"/>
+                <text x="24" y="180" class="svg-sub">first</text>
+                <text x="24" y="196" class="svg-sub">agent here</text>
+                <rect x="126" y="160" width="100" height="44" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="136" y="180" class="svg-sub">second</text>
+                <text x="136" y="196" class="svg-sub">no agent</text>
+                <path d="M64,160 L90,94" stroke="#252525" stroke-width="1.5" marker-end="url(#fig-p2-agent-placement-ctl)"/>
+                <path d="M176,160 L150,94" stroke="#252525" stroke-width="1.5" marker-end="url(#fig-p2-agent-placement-ctl)"/>
+                <text x="14" y="232" class="svg-sub">depth 1 tie:</text>
+                <text x="14" y="248" class="svg-sub">smaller label wins</text>
+
+                <text x="254" y="30" class="svg-lane">A CHAIN</text>
+                <rect x="280" y="56" width="150" height="34" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="292" y="78" class="svg-sub">coder_agent.main</text>
+                <rect x="304" y="120" width="100" height="40" rx="5" fill="#dfede5" stroke="#367f59" stroke-width="2"/>
+                <text x="314" y="144" class="svg-sub">b: depth 1</text>
+                <rect x="304" y="190" width="100" height="40" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="314" y="214" class="svg-sub">a: depth 2</text>
+                <path d="M354,120 L354,94" stroke="#252525" stroke-width="1.5" marker-end="url(#fig-p2-agent-placement-ctl)"/>
+                <path d="M354,190 L354,164" stroke="#252525" stroke-width="1.5" marker-end="url(#fig-p2-agent-placement-ctl)"/>
+                <text x="254" y="256" class="svg-sub">nearest dependent wins</text>
+
+                <text x="494" y="30" class="svg-lane">NO DEPENDENT</text>
+                <rect x="520" y="56" width="150" height="34" rx="5" fill="#f3dfdc" stroke="#ad4b43" stroke-dasharray="5 3"/>
+                <text x="532" y="78" class="svg-sub">coder_agent.dev</text>
+                <rect x="544" y="160" width="100" height="44" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="554" y="180" class="svg-sub">container</text>
+                <text x="554" y="196" class="svg-sub">no depends_on</text>
+                <text x="494" y="122" class="svg-note">no edge to the agent</text>
+                <text x="494" y="232" class="svg-sub">agent skipped:</text>
+                <text x="494" y="248" class="svg-sub">continue, no error</text>
+                <text x="14" y="282" class="svg-note">Arrows point from the dependent resource to what it depends on, as in Terraform's DOT graph.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Placement is a graph walk, not a declaration. The left and middle panels are Coder's own fixtures,
+              <code>conflicting-resources</code> and <code>chaining-resources</code> <span class="src">golden file</span>; the right panel is a <span class="recon">reconstruction</span> of
+              <code>resources.go:423-425</code>.
+            </p>
+          </figure>
+
+          <p>
+            The right-hand case is the one that bites: an agent that no compute resource depends on is skipped with a bare
+            <code>continue</code>, not an error. If it was the template's only agent, the build succeeds and the workspace has
+            no agent to connect to <span class="recon">reconstruction</span> (<a href="../ai-and-project/#D56">D56</a>, class D). The legacy <code>startup_script</code> attribute is turned
+            into a synthetic script here too, logging to <code>coder-startup-script.log</code>
+            (<code>resources.go:354-374</code>). Scripts have a provider-side trap: a <code>coder_script</code> with
+            <code>timeout = 0</code>, which the docs call the default, is rejected by the provider's own validation
+            (<a href="../ai-and-project/#D53">D53</a>, class C).
+          </p>
+          <h3>CompleteJob: one transaction</h3>
+          <p>
+            <code>CompleteJob</code> first refuses a job whose <code>worker_id</code> is not this daemon ("you don't own this
+            job"). Then, in one transaction, it marks the job complete, stores the new state, sets the autostop
+            <code>deadline</code> and <code>max_deadline</code> (zero for prebuilds), inserts resources, agents, apps and
+            modules, and soft-deletes the agents of prior builds
+            (<code>coder/coderd/provisionerdserver/provisionerdserver.go:1827-1829</code>, <code>:2175-2341</code>)
+            <span class="src">from the code</span>. Agents get fresh database IDs on every build, ignoring any provider ID, so
+            an agent's identity changes at each start (the other half of <a href="../ai-and-project/#D56">D56</a>). Old agents are retired only now, at completion, not when the
+            build was queued; the comment says waiting "avoids bricking running workspaces" (issue #25155). On STOP and DELETE any agents Terraform
+            still reports are dropped, and only a successful DELETE sets <code>workspaces.deleted</code>. Presets are written
+            in their own transactions; one helper nil-checks a preset pointer and then dereferences it anyway, unreachable
+            today (<a href="../ai-and-project/#D50">D50</a>, class A). How the deadline is computed is
+            <a href="../using-a-workspace/#p4-deadline">Part 4</a>'s story.
+          </p>
+          <p>
+            This machine shows the result from the inside. The workspace this research ran in has a Coder agent,
+            <strong>v2.36.4, older than the pin</strong>, running as <code>./coder agent --no-reap</code>. Its environment
+            holds exactly three <code>CODER_*</code> names: <code>CODER_AGENT_AUTH</code>, <code>CODER_AGENT_TOKEN</code> and
+            <code>CODER_AGENT_URL</code>, the shape the template and bootstrap script produce; no values were read
+            (<code>lab/results/templates-provider/live_env_names.out</code>) <span class="recon">observed here</span>. It runs
+            two scripts, the legacy startup script and one from a module (<code>live_scripts.out</code>) <span class="recon">observed here</span>.
+            <a href="../agent-and-network/#p3-bootstrap">Part 3</a> starts at the init script.
+          </p>

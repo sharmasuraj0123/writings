@@ -1,0 +1,236 @@
+          <h2 id="p2-way-back"><span class="secnum">{{S}}</span>The way back: build logs and the watch stream</h2>
+          <p>
+            While Terraform runs, the user watches <code>==&gt; ⧗ Running</code> scroll past. Those lines travel from a
+            daemon that may be on another machine, through coderd, to a terminal or a browser. They take the same route
+            the job took in: a row in Postgres and a notification that says "look again". <a href="../control-plane/">Part
+            1</a> built the pubsub; this section uses it twice.
+          </p>
+          <h3>Logs are rows</h3>
+          <p>
+            Log lines ride the <code>UpdateJob</code> heartbeat from <a href="#p2-envelope-session">§04</a>. Each batch is
+            converted and bulk-inserted with one <code>unnest</code> INSERT into <code>provisioner_job_logs</code>, a narrow
+            append-only table keyed by a global <code>bigint</code> sequence, indexed on <code>(job_id, id)</code>
+            (<code>coder/coderd/database/dump.sql:2893-2901</code>) <span class="src">from the code</span>. A job may write
+            1 MiB of output. The line that would cross the cap becomes a WARN "Provisioner logs exceeded the max size of
+            1MB", <code>logs_overflowed</code> is set, and the rest of that batch and every later one is dropped. A database CHECK constraint
+            backs the limit (<code>coder/coderd/provisionerdserver/provisionerdserver.go:1155-1208</code>).
+            <code>UpdateJob</code> opens no transaction, and <code>logs_length = logs_length + $2</code> runs before the
+            separate insert, so a failed insert still counts against the cap (<a href="../ai-and-project/#D77">D77</a>,
+            class D).
+          </p>
+          <p>
+            Then the doorbell. The excerpt is <code>coder/coderd/provisionerdserver/provisionerdserver.go:1234-1254</code>:
+          </p>
+<pre><code>		logs, err := s.Database.InsertProvisionerJobLogs(ctx, insertParams)
+		if err != nil {
+			s.Logger.Error(ctx, "failed to insert job logs", slog.F("job_id", parsedID), slog.Error(err))
+			return nil, xerrors.Errorf("insert job logs: %w", err)
+		}
+
+		// Publish by the lowest log ID inserted so the log stream will fetch
+		// everything from that point.
+		lowestID := logs[0].ID
+		s.Logger.Debug(ctx, "inserted job logs", slog.F("job_id", parsedID))
+		data, err := json.Marshal(provisionersdk.ProvisionerJobLogsNotifyMessage{
+			CreatedAfter: lowestID - 1,
+		})
+		if err != nil {
+			return nil, xerrors.Errorf("marshal: %w", err)
+		}
+		err = s.Pubsub.Publish(provisionersdk.ProvisionerJobLogsNotifyChannel(parsedID), data)
+		if err != nil {
+			s.Logger.Error(ctx, "failed to publish job logs", slog.F("job_id", parsedID), slog.Error(err))
+			return nil, xerrors.Errorf("publish job logs: %w", err)
+		}</code></pre>
+          <p>
+            A failed publish fails the <code>UpdateJob</code> call, and by <a href="#p2-envelope-session">§04</a> that fails the
+            job. <code>FailJob</code> and <code>CompleteJob</code> publish <code>{"end_of_logs": true}</code> on the same
+            channel.
+          </p>
+          <h3>The follower re-reads</h3>
+          <p>
+            The CLI follows <code>GET /api/v2/workspacebuilds/{id}/logs?follow</code> (after 0 adds no <code>after</code> parameter) over a WebSocket with
+            compression off (<code>coder/codersdk/provisionerdaemons.go:240-266</code>). On the server, the follower
+            subscribes to the job's channel <em>before</em> it re-reads the job's status and before its first query, so
+            nothing written between "history" and "live" is lost; if the job is already complete it skips the subscription
+            (<code>coder/coderd/provisionerjobs.go:534-594</code>) <span class="src">from the code</span>. Every
+            notification is only a wake-up. The follower ignores <code>created_after</code>, which is a row ID, not a time,
+            and re-queries <code>id &gt; cursor</code> with its own cursor (<a href="../ai-and-project/#D73">D73</a>, class
+            D). The end is handled differently. The excerpt is <code>coder/coderd/provisionerjobs.go:633-640</code>:
+          </p>
+<pre><code>		case n := &lt;-f.notifications:
+			if n.EndOfLogs {
+				// safe to return here because we started the subscription,
+				// and then queried at least once, so we will have already
+				// gotten all logs prior to the start of our subscription.
+				return
+			}
+			err = f.query(watchCtx)</code></pre>
+          <p>
+            The comment's reasoning holds for <code>CompleteJob</code> and <code>FailJob</code>: every earlier batch was
+            announced with its own message before <code>end_of_logs</code>. It does not hold for the hung-job reaper
+            <span class="recon">reconstruction</span>. The
+            reaper inserts its own error lines and then sends a <em>single</em> message carrying both
+            <code>created_after</code> and <code>end_of_logs</code>. A live follower returns on <code>EndOfLogs</code> without
+            querying, so it can close without showing the reaper's lines; they stay in the table and in
+            <code>job.Error</code> (<code>coder/coderd/jobreaper/detector.go:284-307</code>, <code>:387-399</code>;
+            <a href="../ai-and-project/#D44">D44</a>, class A, plausible, not reproduced). On a dropped or corrupt
+            notification the server closes with an internal error instead of guessing.
+          </p>
+          <p>
+            In the terminal, <code>cliui.ProvisionerJob</code> merges two loops in one <code>select</code>: a job poll every
+            second for status (Queued, then Running once <code>started_at</code> is set) and the log channel. Every new
+            <code>stage</code> value closes the previous stage with ✔ or ✘ and its duration and opens the next, printed as
+            <code>==&gt; ⧗ &lt;stage&gt;</code> and <code>=== ✔ &lt;stage&gt; [&lt;ms&gt;ms]</code>
+            (<code>coder/cli/cliui/provisionerjob.go:57-95</code>, <code>:222-266</code>). The job ends when the server closes
+            the socket; one last fetch decides between success, cancelled and an error carrying <code>job.Error</code>.
+            For the running example the screen reads, in outline, "Planning workspace...", the preview, "Confirm create?",
+            Queued, Running, the Terraform stages, then "The my-ws workspace has been created"; that transcript is assembled
+            from the format strings, not captured <span class="recon">reconstruction</span>.
+            Figure {{fig-p2-doorbell}} draws both streams, build logs and workspace state, with pubsub as the doorbell and Postgres as the mailbox.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-doorbell">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Pubsub is the doorbell, Postgres is the mailbox: build logs and workspace state</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 410" style="min-width: 700px" role="img" aria-label="Two lanes. Lane one, build logs: UpdateJob carries a log batch on the five-second heartbeat; coderd inserts rows into provisioner_job_logs, capped at 1 MiB per job; it notifies provisioner-log-logs for the job with created_after; the follower ignores that value and selects rows with id greater than its own cursor; the CLI prints stage blocks. Below, the reaper inserts error lines and sends one message with created_after and end_of_logs, which makes the follower return without a final query. Lane two, workspace state: provisionerdserver on acquire, fail and complete, and the agent API, notify workspace_owner for the owner with kind and workspace_id; the watch-ws handler drops events for other workspaces and otherwise re-reads the whole workspace from Postgres and sends the full Workspace JSON.">
+                <defs>
+                  <marker id="fig-p2-doorbell-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-doorbell-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-doorbell-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p2-doorbell-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <text x="20" y="28" class="svg-lane">LANE 1: BUILD LOGS</text>
+                <rect x="20" y="44" width="200" height="80" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="68" class="svg-step">UpdateJob</text>
+                <text x="32" y="88" class="svg-sub">log batch on the</text>
+                <text x="32" y="104" class="svg-sub">5 s heartbeat</text>
+                <rect x="250" y="44" width="200" height="80" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="262" y="68" class="svg-step">INSERT rows</text>
+                <text x="262" y="88" class="svg-sub">provisioner_job_logs</text>
+                <text x="262" y="104" class="svg-sub">≤ 1 MiB per job</text>
+                <rect x="480" y="44" width="200" height="80" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="492" y="68" class="svg-step">NOTIFY</text>
+                <text x="492" y="88" class="svg-sub">provisioner-log-logs:</text>
+                <text x="492" y="104" class="svg-sub">&lt;job&gt; {created_after}</text>
+                <rect x="710" y="44" width="180" height="80" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="722" y="68" class="svg-step">follower</text>
+                <text x="722" y="88" class="svg-sub">SELECT id &gt; cursor</text>
+                <text x="722" y="104" class="svg-sub">payload ignored</text>
+                <rect x="920" y="44" width="160" height="80" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="932" y="68" class="svg-step">CLI, build page</text>
+                <text x="932" y="88" class="svg-sub">==&gt; opens a stage</text>
+                <text x="932" y="104" class="svg-sub">=== closes it [ms]</text>
+                <path d="M220,84 L246,84" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-doorbell-data)"/>
+                <path d="M450,84 L476,84" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-doorbell-ctl)"/>
+                <path d="M680,84 L706,84" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p2-doorbell-state)"/>
+                <path d="M890,84 L916,84" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-doorbell-data)"/>
+                <path d="M350,124 L350,146 L800,146 L800,128" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p2-doorbell-data)"/>
+                <text x="362" y="162" class="svg-sub">the mailbox: rows re-read by id</text>
+                <rect x="480" y="182" width="260" height="56" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="492" y="204" class="svg-step">reaper: error lines, then</text>
+                <text x="492" y="224" class="svg-sub">one msg: created_after + EOL</text>
+                <path d="M740,200 L836,200 L836,130" stroke="#ad4b43" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#fig-p2-doorbell-red)"/>
+                <text x="848" y="176" class="svg-sub">returns, no</text>
+                <text x="848" y="192" class="svg-sub">final query (D44)</text>
+
+                <line x1="20" y1="256" x2="1080" y2="256" stroke="#deded9"/>
+                <text x="20" y="282" class="svg-lane">LANE 2: WORKSPACE STATE</text>
+                <rect x="20" y="298" width="200" height="80" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="322" class="svg-step">publishers</text>
+                <text x="32" y="342" class="svg-sub">acquire, fail, complete;</text>
+                <text x="32" y="358" class="svg-sub">agent lifecycle, conn.</text>
+                <rect x="250" y="298" width="200" height="80" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="262" y="322" class="svg-step">NOTIFY</text>
+                <text x="262" y="342" class="svg-sub">workspace_owner:&lt;id&gt;</text>
+                <text x="262" y="358" class="svg-sub">{kind, workspace_id}</text>
+                <rect x="480" y="298" width="200" height="80" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="492" y="322" class="svg-step">/watch-ws handler</text>
+                <text x="492" y="342" class="svg-sub">other workspace: drop</text>
+                <text x="492" y="358" class="svg-sub">this one: re-read all</text>
+                <rect x="710" y="298" width="180" height="80" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="722" y="322" class="svg-step">Postgres</text>
+                <text x="722" y="342" class="svg-sub">GetWorkspaceByID</text>
+                <text x="722" y="358" class="svg-sub">+ workspaceData</text>
+                <rect x="920" y="298" width="160" height="80" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="932" y="322" class="svg-step">dashboard, ssh</text>
+                <text x="932" y="342" class="svg-sub">ssh: ends on stop</text>
+                <text x="932" y="358" class="svg-sub">full JSON each time</text>
+                <path d="M220,338 L246,338" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-doorbell-ctl)"/>
+                <path d="M450,338 L476,338" stroke="#765b98" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fig-p2-doorbell-state)"/>
+                <path d="M680,338 L706,338" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-doorbell-data)"/>
+                <path d="M890,338 L916,338" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p2-doorbell-data)"/>
+                <text x="20" y="400" class="svg-note">Purple dashed: a notification with no data worth trusting. Blue: data read from rows.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Both streams treat a notification as "something changed" and read the truth from Postgres. That makes a lost
+              or duplicated message harmless to correctness; the reaper's combined message is the one place the pattern is
+              broken. <span class="src">from the code</span>: <code>provisionerdserver.go</code>,
+              <code>provisionerjobs.go</code>, <code>workspaces.go</code>, <code>jobreaper/detector.go</code>.
+            </p>
+          </figure>
+
+          <h3>Workspace state uses the same pattern</h3>
+          <p>
+            The dashboard learns that the build finished from <code>GET /api/v2/workspaces/{id}/watch-ws</code>, a one-way
+            WebSocket (<code>coder/coderd/workspaces.go:2104-2108</code>). The handler subscribes to the <em>owner's</em> channel,
+            <code>workspace_owner:&lt;ownerID&gt;</code>, and to <code>template:&lt;id&gt;</code> so "outdated" can flip. Messages
+            carry only <code>{kind, workspace_id, agent_id?}</code>. Events for other workspaces are dropped by ID before any
+            read, but every event for this workspace costs a full <code>GetWorkspaceByID</code> plus
+            <code>workspaceData</code> per open watcher (<code>:2129-2213</code>;
+            <a href="../ai-and-project/#D75">D75</a>, class D). After subscribing, the handler sends a <code>ping</code> and
+            one unconditional update, so a late client still sees the current state <span class="src">from the code</span>.
+            If converting the workspace fails, <code>sendUpdate</code> sends an error event, does not return, and sends a
+            data event with a zero workspace after it (<code>:2178-2190</code>; <a href="../ai-and-project/#D43">D43</a>,
+            class A, still on main).
+          </p>
+          <p>
+            During a create, provisionerdserver publishes <code>state_change</code> on acquire, on failure and on
+            completion, and a failed publish at acquire fails the job. After a successful start it also schedules one
+            <code>agt_timeout</code> per distinct agent connection timeout, from timers in coderd's memory that a restart loses (<code>coder/coderd/provisionerdserver/provisionerdserver.go:2536</code>). The
+            agent's own lifecycle and connection events arrive on the same channel from the agent API. The SDK's
+            <code>WatchWorkspace</code> reads into a 256-slot channel and closes it silently on any read or JSON error;
+            <code>coder ssh</code>, which watches so it can end the session when the workspace stops or a new build starts,
+            retries, and other consumers must too (<code>coder/cli/ssh.go:948-1000</code>;
+            <code>coder/codersdk/workspaces.go:248-293</code>;
+            <a href="../ai-and-project/#D76">D76</a>, class D). The dashboard page never reconnects its socket
+            (<a href="../ai-and-project/#D32">D32</a>, Part 1).
+          </p>
+          <h3>Where this part stops</h3>
+          <p>
+            <code>coder create</code> never calls <code>WatchWorkspace</code>. It exits when the job ends, and Ctrl+C during
+            that wait does not cancel the build (<a href="../ai-and-project/#D71">D71</a>). Waiting for the agent belongs to
+            <code>coder ssh</code> and <code>coder open</code> through <code>cliui.Agent</code>, which does not use the watch
+            stream either: it polls the agent from 500 ms, backing off to 8 s after ten minutes
+            (<code>coder/cli/cliui/agent.go:398-411</code>). Whether it blocks on startup scripts is <code>--wait</code>'s
+            business. <a href="../agent-and-network/#p3-bootstrap">Part 3</a> follows the container's init script to a
+            connected agent; <a href="../using-a-workspace/#p4-ssh">Part 4</a> picks up <code>coder ssh</code>.
+          </p>
+          <div class="callout">
+            <span class="k">What this means if you run it</span>
+            <ul>
+              <li>Postgres holds every workspace's Terraform state, so a database backup is the state backup
+                (<a href="#p2-terraform">§05</a>).</li>
+              <li>Built-in daemons, three by default, can run three <code>terraform</code> processes at once inside coderd, with coderd's environment,
+                cloud credentials included (<a href="#p2-terraform">§05</a>).</li>
+              <li>Template authors can read the session token, OIDC token and SSH key of whoever builds; treat template
+                push as an admin right (<a href="../ai-and-project/#D54">D54</a>).</li>
+              <li>The agent token sits unhashed in Postgres, state and the container config
+                (<a href="../ai-and-project/#D55">D55</a>).</li>
+              <li>A cancelled build can hold its daemon for ten minutes (<a href="#p2-envelope-session">§04</a>).</li>
+              <li>Tags decide which daemon, and which credentials, build which template; mixing tagged and untagged
+                daemons can add up to 30 s per build (<a href="#p2-queue">§03</a>).</li>
+            </ul>
+          </div>
+          <h3>Since the pin</h3>
+          <p>
+            Provider v2.20.0 (2 November 2026) deprecates <code>coder_ai_task</code> and <code>coder_task</code>,
+            un-deprecates <code>coder_agent.dir</code>, validates external app URLs and adds <code>coder_script_order</code>.
+            Coder itself validates app URLs on the server on the 2.37 patch line from v2.37.11 (10 November), and on mainline
+            fails builds on unsafe <code>coder_app</code> schemes from v2.39.0 (3 November), which also adds Beta script
+            ordering (release notes, checked 10 December 2026). None of this part's findings is fixed upstream as of 10 December 2026.
+          </p>

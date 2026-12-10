@@ -1,0 +1,215 @@
+          <h2 id="p5-records"><span class="secnum">{{S}}</span>Audit, connection logs, proxies, and proof at scale</h2>
+          <p>
+            What happened to <code>my-ws</code> is written down twice. The stop at lunch and the start next morning are
+            <code>workspace_build</code> rows in the audit log; the <code>coder ssh</code> session is a row in
+            <code>connection_logs</code>. One log is written per event and strict about its schema, the other is batched and
+            can lose rows. Figure {{fig-p5-two-log-paths}} puts them side by side.
+          </p>
+
+          <h3>The audit log: a table checked at init</h3>
+          <p>
+            Every auditable database struct must declare, for every JSON field, one of three actions: <code>track</code>,
+            <code>ignore</code> or <code>secret</code>. A secret field records that it changed but stores zero values for old and
+            new (<code>coder/enterprise/audit/table.go:49-56</code>, <code>diff.go:80-84</code>). At the pin the table covers 38
+            resource types and 441 field declarations: 255 track, 174 ignore, 12 secret
+            (<code>audit_table_count.py</code> → <code>~/coder-ref/lab/results/enterprise-scale/audit_table_count.out</code>)
+            <span class="recon">measured here</span>. The table is checked by reflection when the package loads
+            (<code>coder/enterprise/audit/table.go:646-652</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/audit/table.go:646-652-->
+<pre><code>		jsonTag = strings.TrimSuffix(jsonTag, ",omitempty")
+		if _, ok := fcpy[jsonTag]; !ok {
+			_, _ = fmt.Fprintf(os.Stderr, "ERROR: Audit table entry missing action for field %q in type %q\nPlease update the auditable resource types in: %s\n", d.FieldType.Name, name, self())
+			//nolint:revive
+			os.Exit(1)
+		}
+		delete(fcpy, jsonTag)</code></pre>
+          <p>
+            A new column on any audited struct without an entry makes every enterprise binary exit before it serves anything.
+            That is intended. A developer cannot forget to classify a field, but a stale table is a crash, not a gap
+            (<a href="../ai-and-project/#D159">D159</a>, class D). Most of the 12 secret fields are expected,
+            <code>GitSSHKey.private_key</code>, <code>User.hashed_password</code>, <code>WorkspaceProxy.token_hashed_secret</code>,
+            <code>UserSecret.value</code>; <code>Chat.title</code> is not, "may contain sensitive content", so renaming a chat shows
+            as a change with empty values (<code>table.go:467</code>; <a href="../ai-and-project/#D160">D160</a>, class D).
+            <a href="../ai-and-project/#p6-chats">Part 6</a> owns what chats are.
+          </p>
+          <p>
+            The lunch stop never passes through an HTTP handler. The lifecycle executor starts it with reason
+            <code>autostop</code>, no initiator set, so the workspace owner, and an audit IP of <code>127.0.0.1</code> carried as
+            baggage (<code>coder/coderd/autobuild/lifecycle_executor.go:360-381</code>,
+            <code>coder/coderd/wsbuilder/wsbuilder.go:411-412</code>). The audit row is written when the provisioner job
+            completes, by <code>BackgroundAudit</code>, with the build reason in its extra fields
+            (<code>coder/coderd/provisionerdserver/provisionerdserver.go:2636-2665</code>) <span class="src">from the code</span>.
+            A manual <code>coder stop</code> takes the same path with the caller's IP
+            (<code>coder/coderd/workspacebuilds.go:359</code>). Other HTTP mutations, a template edit or a login, use a deferred
+            commit. Diffs are computed only for status below 400 and for non-login actions; requests
+            with no resource are skipped except login and logout, and requests with no user are dropped
+            (<code>coder/coderd/audit/request.go:526-569</code>). The write happens synchronously in the handler's deferred
+            function, on a fresh <code>context.Background()</code>, so a client that disconnects cannot cancel it
+            (<code>:521</code>, <code>:597</code>) <span class="src">from the code</span>. Enterprise wires a Postgres backend and
+            a slog backend behind a default filter, the store-or-export decision, that keeps everything, and without the <code>audit_log</code> entitlement the
+            auditor is a no-op (<code>coder/enterprise/cli/server.go:75-79</code>, <code>coder/enterprise/coderd/coderd.go:1012-1017</code>).
+          </p>
+
+          <figure class="figure wide" id="fig-p5-two-log-paths">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Two logs for one workspace: the audit row is written per event, the connection row in a batch</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="Audit path: the lifecycle executor starts the autostop or autostart build with audit IP 127.0.0.1; when the job completes, BackgroundAudit computes the diff through the reflection table of track, ignore and secret, the filter decides store and export, and the row is written to audit_logs and exported to slog synchronously. Connection log path: the coder ssh session calls Upsert, which enqueues to a channel and blocks if it is full; a batcher flushes every 1000 rows or 5 seconds; a failed batch is retried three times at one-second intervals through a retry queue of ten batches; beyond that it is dropped. Both are kept forever by default. Since v2.39.0 connection_logs is rewritten under a lock on upgrade.">
+                <defs>
+                  <marker id="fig-p5-two-log-paths-ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p5-two-log-paths-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="30">audit: autostop / autostart build</text>
+                <rect x="20" y="44" width="180" height="56" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="34" y="68">lifecycle executor</text>
+                <text class="svg-sub" x="34" y="88">autostop, IP 127.0.0.1</text>
+                <rect x="240" y="44" width="220" height="56" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="254" y="68">job done: diff via table</text>
+                <text class="svg-sub" x="254" y="88">track / ignore / secret</text>
+                <rect x="500" y="44" width="180" height="56" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="514" y="68">filter</text>
+                <text class="svg-sub" x="514" y="88">store / export decision</text>
+                <rect x="720" y="44" width="340" height="56" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="734" y="68">audit_logs + slog</text>
+                <text class="svg-sub" x="734" y="88">BackgroundAudit, owner as user</text>
+                <text class="svg-note" x="20" y="124">A manual coder stop: same path, caller's IP. Other HTTP mutations: deferred commit in the handler.</text>
+                <line x1="200" y1="72" x2="236" y2="72" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="460" y1="72" x2="496" y2="72" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="680" y1="72" x2="716" y2="72" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+
+                <text class="svg-lane" x="20" y="150">connection log: coder ssh</text>
+                <rect x="20" y="164" width="180" height="56" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="34" y="188">Upsert</text>
+                <text class="svg-sub" x="34" y="208">blocks if chan full</text>
+                <rect x="240" y="164" width="220" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="254" y="188">batcher</text>
+                <text class="svg-sub" x="254" y="208">1000 rows or 5 s</text>
+                <rect x="500" y="164" width="180" height="56" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="514" y="188">retry ×3, 1 s</text>
+                <text class="svg-sub" x="514" y="208">queue of 10 batches</text>
+                <rect x="720" y="164" width="340" height="56" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="734" y="188">connection_logs</text>
+                <text class="svg-sub" x="734" y="208">deduplicated by connection ID</text>
+                <line x1="200" y1="192" x2="236" y2="192" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="460" y1="192" x2="496" y2="192" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="680" y1="192" x2="716" y2="192" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="590" y1="220" x2="590" y2="256" stroke="#ad4b43" stroke-width="1.5" marker-end="url(#fig-p5-two-log-paths-ar)"/>
+                <rect x="500" y="260" width="180" height="34" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="514" y="282">dropped</text>
+                <text class="svg-note" x="20" y="282">Both kept forever by default (retention 0).</text>
+                <text class="svg-note" x="720" y="250">v2.39.0: table rewritten under a lock,</text>
+                <text class="svg-note" x="720" y="272">≈50 s per 10M rows; bytes, duration added</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The build's audit row is written when its job completes, with no request involved; the connection row waits for a
+              batch, and a batch that keeps failing is dropped. <span class="src">from the code</span>:
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/autobuild/lifecycle_executor.go:360-381</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/provisionerdserver/provisionerdserver.go:2636-2665</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/audit/table.go:49-652</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/coderd/connectionlog/connectionlog.go:23-202</code>;
+              the v2.39.0 note is from its release notes.
+            </p>
+          </figure>
+
+          <h3>The connection log: batched, and lossy under failure</h3>
+          <p>
+            Since v2.32.0 connection-log writes are batched to avoid lock contention
+            (<code>coder/enterprise/coderd/connectionlog/connectionlog.go:23-44</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/coderd/connectionlog/connectionlog.go:23-44-->
+<pre><code>	defaultBatchSize = 1000
+
+	// defaultFlushInterval is how frequently to flush batched connection
+	// log entries to the database. Five seconds balances near-real-time
+	// audit visibility with write efficiency.
+	defaultFlushInterval = 5 * time.Second
+
+	// retryQueueSize is the capacity of the bounded retry channel.
+	// Failed batches beyond this limit are dropped.
+	retryQueueSize = 10
+
+	// shutdownWriteTimeout bounds how long a final write attempt
+	// can take during shutdown when the batcher context is already
+	// canceled.
+	shutdownWriteTimeout = 10 * time.Second
+
+	// maxRetries is the number of times to retry a failed batch
+	// write before dropping it and moving on.
+	maxRetries = 3
+
+	// retryInterval is the fixed delay between retry attempts.
+	retryInterval = time.Second</code></pre>
+          <p>
+            <code>Upsert</code>'s comment says it "blocks if the internal buffer is full, ensuring no logs are dropped"
+            (<code>:192-194</code>). That holds for enqueueing. A batch whose write fails is retried three times, and once the
+            ten-batch retry queue is full, further failed batches are dropped
+            (<a href="../ai-and-project/#D157">D157</a>, class C; still on main). Connection logging is gated by its own
+            entitlement, exactly like audit (<code>coder/enterprise/coderd/coderd.go:1020-1025</code>). Both logs default to a
+            retention of 0, which means forever; the help suggests at least a year for audit. Only legacy connection rows still in
+            <code>audit_logs</code>, from before v2.25.0, are purged after a hard-coded 90 days
+            (<code>coder/codersdk/deployment.go:4902-4917</code>, <code>coder/coderd/database/dbpurge/dbpurge.go:22-26</code>;
+            <a href="../ai-and-project/#D161">D161</a>, class D) <span class="src">from the code</span>. <strong>Since the pin:</strong> v2.39.0 (2026-11-03) rewrites
+            <code>connection_logs</code> under a lock, about 50 s per 10 million rows by its notes, and adds bytes, duration and a
+            client session ID (<a href="../ai-and-project/#D166">D166</a>, class E).
+          </p>
+
+          <h3>Workspace proxies are replica rows</h3>
+          <p>
+            A workspace proxy, a regional relay for app and terminal traffic, is a separate process that registers with coderd on start, with a fresh replica UUID each boot, and
+            takes the DERP mesh key from the response (<code>coder/enterprise/wsproxy/wsproxy.go:268-290</code>). coderd upserts it
+            as a non-primary row in the same <code>replicas</code> table (<code>coder/enterprise/coderd/workspaceproxy.go:669-690</code>).
+            Re-registration runs every 5 s, and a proxy that keeps failing it kills itself with <code>Logger.Fatal</code>
+            (<code>wsproxy.go:622-623</code>); the interval, the give-up rule and the comment that disagrees with them are in
+            <a href="../using-a-workspace/#p4-code-server-proxies">Part 4</a> (<a href="../ai-and-project/#D106">D106</a>, class C). Every registration triggers a pubsub publish and a synchronous replica sync on the handling coderd, so each
+            proxy replica causes a full sync every 5 s (<code>workspaceproxy.go:712-719</code>;
+            <a href="../ai-and-project/#D162">D162</a>, class D; cost at scale not measured) <span class="src">from the code</span>.
+            Proxy apps and their tokens are
+            <a href="../using-a-workspace/#p4-code-server-proxies">Part 4</a>'s.
+          </p>
+
+          <h3>Metrics, support bundles, and Coder's own load tests</h3>
+          <p>
+            coderd's Prometheus endpoint is off by default and binds to localhost when enabled; the Helm chart binds
+            <code>0.0.0.0:2112</code> (<code>coder/codersdk/deployment.go:2621-2633</code>, <code>coder/helm/coder/templates/_coder.tpl:64-69</code>) <span class="src">from the code</span>.
+            The tree defines 126 metrics in the <code>coderd</code> namespace across 31 non-test files
+            (<code>count_metrics.sh</code> → <code>count_metrics.out</code>) <span class="recon">measured here</span>. This
+            workspace's agent listens on 127.0.0.1 for pprof (6060), Prometheus (2112, 162 metric families, mostly tailscale
+            internals) and a debug server (2113), and it computed a stats report every 30.0 s over 1,430 reports
+            (<code>live_agent_metrics.out</code>, <code>live_agent_stats.out</code>) <span class="recon">observed here</span>, on
+            the v2.36.4 agent, older than the pin.
+          </p>
+          <p>
+            <code>coder support bundle</code> collects deployment config, health, licences, network debug, one workspace and
+            agent, logs, a template and pprof. Redaction blanks only agent environment values; build parameters, build logs and
+            the full template source go in verbatim (<code>coder/support/support.go:1284-1289</code>,
+            <code>coder/cli/support.go:482</code>, <code>:561-562</code>; <a href="../ai-and-project/#D163">D163</a>, class D) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <code>coder exp scaletest</code> has 15 subcommands, plus an enterprise <code>agentfake</code> that runs fake agents in
+            process (<code>coder/cli/exp_scaletest.go:60-75</code>) <span class="src">from the code</span>; Coder's scale-utility doc drives it (<code>coder/docs/admin/infrastructure/scale-utility.md:57-61</code>) <span class="src">from the docs</span>. <a href="../ai-and-project/#p6-gateway">Part 6</a> picks up the licensed AI Gateway.
+          </p>
+
+          <h3>If you run it</h3>
+          <p>
+            Operator notes, with the release that changes each, as of 10 December 2026:
+          </p>
+          <table>
+            <thead><tr><th>What bites</th><th>Act</th><th>Fixed in</th></tr></thead>
+            <tbody>
+              <tr><td><code>--disable-password-auth</code> blocks owners too</td><td>keep <code>create-admin-user</code> at hand (<a href="../ai-and-project/#D140">D140</a>)</td><td>help text on main only</td></tr>
+              <tr><td>the <code>coder login</code> key never expires if used weekly</td><td>prefer <code>coder tokens create</code>; prune keys (<a href="../ai-and-project/#D141">D141</a>)</td><td>still on main</td></tr>
+              <tr><td>OAuth2 provider tokens are <code>coder:all</code></td><td>upgrade (<a href="../ai-and-project/#D143">D143</a>)</td><td>admin scope limits v2.38.0</td></tr>
+              <tr><td>group sync drops hand-added groups; cross-org add</td><td>manage groups in the IdP (<a href="../ai-and-project/#D145">D145</a>, <a href="../ai-and-project/#D144">D144</a>)</td><td>cross-org: v2.37.10</td></tr>
+              <tr><td>a bad roles claim locks out every OIDC user</td><td>keep a password owner (<a href="../ai-and-project/#D146">D146</a>)</td><td>still on main</td></tr>
+              <tr><td>IdP tokens in <code>user_links</code> are plaintext without dbcrypt</td><td>configure dbcrypt (<a href="#p5-login">§03</a>)</td><td>by design</td></tr>
+              <tr><td>first-user race</td><td>upgrade (<a href="../ai-and-project/#D153">D153</a>)</td><td>v2.37.15</td></tr>
+              <tr><td>HA needs the licence, not only shared Postgres</td><td>one replica unless entitled (<a href="../ai-and-project/#D156">D156</a>)</td><td>doc drift, open</td></tr>
+              <tr><td>mesh traffic is plain HTTP; NATS needs TCP 6222</td><td>network policy between pods (<a href="../ai-and-project/#D158">D158</a>, <a href="../ai-and-project/#D165">D165</a>)</td><td>6222: v2.38.0</td></tr>
+              <tr><td>both logs kept forever</td><td><code>--audit-logs-retention</code>, <code>--connection-logs-retention</code> (<a href="../ai-and-project/#D161">D161</a>)</td><td>table rewrite at v2.39.0</td></tr>
+              <tr><td>support bundles carry template source and parameters</td><td>read before sharing (<a href="../ai-and-project/#D163">D163</a>)</td><td>still on main</td></tr>
+              <tr><td>agent token can fetch the owner's git tokens</td><td><code>api_key_scope = "no_user_data"</code> (<a href="../ai-and-project/#D90">D90</a>)</td><td>by design</td></tr>
+            </tbody>
+          </table>

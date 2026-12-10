@@ -1,0 +1,1592 @@
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              Everything here is read at one pin: <code>coder</code> v2.37.8 (<code>7ac93cffea82</code>, 2026-10-28), with
+              <code>terraform-provider-coder</code> v2.19.0 (<code>fd21951c</code>), <code>envbuilder</code> v1.3.0
+              (<code>da95f80e</code>) and <code>code-server</code> v4.144.0 (<code>ee31cdbe</code>). Paths are relative to each
+              checkout, so <code>coder/coderd/apikey.go</code> means <code>coderd/apikey.go</code> in the coder repository.
+              <strong>No coderd, Terraform, Postgres or Go code ran for this collection.</strong> No login, token, licence or
+              audit traffic was captured.
+            </p>
+            <p>
+              <span class="src">from the code</span> marks a fact read in the pinned source, cited as <code>repo/path:lines</code>.
+              <span class="src">from the docs</span> marks Coder's own documentation at the pin, or a release note or security advisory
+              published after it, restated and not reproduced.
+              <span class="src">golden file</span> marks Coder's own test fixtures, recorded upstream.
+              <span class="recon">measured here</span> marks a count computed on the research machine over the pinned tree, or a lookup in
+              the pinned repository's git history, with its script and result file under <code>~/coder-ref/lab/results/</code>.
+              <span class="recon">observed here</span> marks a read-only look at the real Coder agent that runs the research machine, itself a Coder
+              workspace (&ldquo;this workspace&rdquo; always means that machine, never the running example's <code>my-ws</code>).
+              That agent is <strong>v2.36.4, older than the pin</strong>, and every use says so; only variable names were read, never values.
+              <span class="recon">reconstruction</span> marks a mechanism traced through the code by hand, not run.
+              Findings carry a global id (D1 to D191), a class (A latent bug, B security, C doc or comment drift, D gotcha or design
+              consequence, E behaviour change) and an upstream status from the freshness pass of 10 December 2026 (releases and advisories; "on main" means
+              <code>eba39ae25209</code>, fetched 30 October 2026). Each id links to its row in the
+              findings register at the end of Part 6. Nothing was reported upstream.
+            </p>
+            <p>
+              This is Part 5 of 6 of <a href="../">Coder, taken apart</a>. <a href="../control-plane/">Part 1</a> reads
+              coderd, Postgres and RBAC; <a href="../provisioning/">Part 2</a> turns a template into infrastructure;
+              <a href="../agent-and-network/">Part 3</a> goes inside the workspace to the agent and the tailnet;
+              <a href="../using-a-workspace/">Part 4</a> follows SSH, apps and a workspace's schedule; this part covers who you
+              are and running Coder at scale; <a href="../ai-and-project/">Part 6</a> reads the AI features, envbuilder and the
+              project, and ends with the findings register.
+            </p>
+          </div>
+
+          <h2 id="p5-tokens"><span class="secnum">01</span>One object: the API key</h2>
+          <p class="lede">
+            Every human credential in Coder is one row in one table, <code>api_keys</code>, plus a string the client holds. The
+            browser session, the key <code>coder login</code> saves, a token made with <code>coder tokens create</code> and the
+            access token Coder hands an OAuth2 client are all the same object, and one column, the login type, decides how each
+            ages. Scale has an equally plain shape: running Coder big means more copies of one binary against one Postgres, with
+            a licence switching the shared parts on, so Postgres is the thing you size. This part takes identity first: which
+            user and which key <code>coder create my-ws --template docker</code> and <code>coder ssh my-ws</code> run as, what the
+            browser holds for VS Code in the browser, and what answers git inside <code>my-ws</code>. Then it takes scale: what
+            changes when coderd runs as several replicas, and where the autostop at lunch and the SSH session are written down.
+            The halves meet in the database, where every login, key, replica and log entry is a row.
+          </p>
+          <p>
+            <a href="../control-plane/">Part 1</a> showed how a request becomes an <code>rbac.Subject</code> and how dbauthz, the
+            authorization wrapper around every database call, asks a Rego (Open Policy Agent) policy about each query. This part
+            stops before that. It says only which roles and scopes a key carries into the subject that the API-key middleware
+            builds with <code>UserRBACSubject</code>. Upstream status below means releases and advisories as of 10 December 2026
+            and, where it says "on main", upstream main as fetched on 30 October 2026.
+          </p>
+
+          <h3>What the row says</h3>
+          <p>
+            The <code>api_keys</code> table stores the ID, <code>hashed_secret</code>, the login type, a lifetime (default 86,400
+            seconds), the creator's IP, a token name, scopes and an allow-list. A CHECK keeps the allow-list non-empty. A schema
+            comment warns that the hash doubles as key material for app-proxy encryption
+            (<code>coder/coderd/database/dump.sql:1799-1816</code>) <span class="src">from the code</span>. New keys record the
+            creator's remote address as a /32 or /128, fall back to <code>0.0.0.0</code>, and start with <code>last_used</code>
+            at the Unix epoch (<code>apikey/apikey.go:71-76</code>, <code>:109-116</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The login type has six values: <code>password</code>, <code>github</code>, <code>oidc</code>, <code>token</code>,
+            <code>none</code> and <code>oauth2_provider_app</code>. The <code>api_key_scope</code> enum has 248 values. Nine are
+            high-level <code>coder:*</code> composites such as <code>coder:all</code>, <code>coder:workspaces.operate</code> and
+            <code>coder:apikeys.manage_self</code>, and the rest are resource:action pairs
+            (<code>count.py</code> → <code>~/coder-ref/lab/results/identity-auth/count.out</code>) <span class="recon">measured here</span>.
+            A key minted with no scopes is <code>coder:all</code>, and an empty allow-list becomes the wildcard <code>*:*</code>.
+            The legacy strings <code>all</code> and <code>application_connect</code> are rewritten to their <code>coder:</code>
+            names (<code>apikey/apikey.go:67-96</code>). Expiry resolves in order: an explicit <code>ExpiresAt</code>, else
+            <code>LifetimeSeconds</code>, else the caller's default (<code>:131-145</code>) <span class="src">from the code</span>.
+            The keys in the running example carry no scopes, so they are full-power.
+          </p>
+
+          <h3>A key minted from a key can only narrow</h3>
+          <p>
+            A key can ask for another key. <code>createAPIKey</code> then runs <code>InheritWithinCaller</code>. Requested scopes
+            and allow-list entries must be covered by the caller's own, and it refuses rather than trims; the handler answers
+            with <code>writeExceedsCaller</code> (<code>coder/coderd/apikey/apikey.go:169-203</code>,
+            <code>coder/coderd/apikey.go:583-589</code>). If the caller is not full-power, the child's expiry is capped at the
+            parent's and its type is forced to <code>token</code>, so it can never slide past the parent
+            (<code>coder/coderd/apikey/apikey.go:205-215</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/apikey/apikey.go:205-215-->
+<pre><code>	if !caller.Scopes.Has(database.ApiKeyScopeCoderAll) || !slices.Contains(caller.AllowList, rbac.AllowListAll()) {
+		params.ExpiresAt, params.LifetimeSeconds = params.expiry()
+		if params.ExpiresAt.After(caller.ExpiresAt) {
+			params.ExpiresAt = caller.ExpiresAt
+			params.LifetimeSeconds = int64(time.Until(caller.ExpiresAt).Seconds())
+		}
+		params.LoginType = database.LoginTypeToken
+		if params.TokenName == "" {
+			params.TokenName = namesgenerator.NameDigitWith("_")
+		}
+	}</code></pre>
+          <p>
+            This rule is a recent fix. GHSA-x3gf-xv6p-56hf (medium, published 2026-10-29), "Scoped API keys and OAuth tokens can
+            create API keys broader than themselves", lists 2.37.8 as patched. So the pin already carries the refusal
+            (<a href="../ai-and-project/#D167">D167</a>, class B; fixed in v2.37.8). The OAuth2 provider applies the same idea
+            from the other side: it refuses to authorize an app when the user's own session is not full-power, so a scoped token
+            cannot be turned into an unrestricted grant (<code>coder/coderd/oauth2provider/authorize.go:39-47</code>).
+          </p>
+
+          <h3>Ten characters, a hyphen, twenty-two characters</h3>
+          <p>
+            The string itself is minted in one function. <code>coder/coderd/apikey/apikey.go:54-60</code> <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/apikey/apikey.go:54-60-->
+<pre><code>	keyID, err := cryptorand.String(10)
+	if err != nil {
+		return database.InsertAPIKeyParams{}, "", xerrors.Errorf("generate API key ID: %w", err)
+	}
+
+	// Length of an API Key secret.
+	keySecret, hashedSecret, err := GenerateSecret(22)</code></pre>
+          <p>
+            Both halves are base62 (<code>coder/cryptorand/strings.go:25-26</code>); the client receives <code>ID-SECRET</code>,
+            33 characters, and the secret carries about 131 bits (22 × log2(62), arithmetic, not a constant in the source). The
+            server keeps one SHA-256 of the secret, no salt, no iterations, compared in constant time
+            (<code>coder/coderd/apikey/apikey.go:157-166</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/apikey/apikey.go:157-166-->
+<pre><code>func ValidateHash(hashedSecret []byte, secret string) bool {
+	hash := HashSecret(secret)
+	return subtle.ConstantTimeCompare(hashedSecret, hash) == 1
+}
+
+// HashSecret is the single function used to hash API key secrets.
+// Use this to ensure a consistent hashing algorithm.
+func HashSecret(secret string) []byte {
+	hash := sha256.Sum256([]byte(secret))
+	return hash[:]</code></pre>
+          <p>
+            For a password that would be wrong; for 131 random bits nobody chose, a salt and a slow hash add nothing. The ID half is
+            not secret; it is the primary key. <code>SplitAPIToken</code> rejects anything but 10 + 22 before any database lookup,
+            then the middleware loads the row as the system actor, coderd's internal identity rather than any user, and checks the
+            hash. Unknown ID and wrong secret are both 401 (<code>coder/coderd/httpmw/apikey.go:978-997</code>,
+            <code>:532-563</code>) <span class="src">from the code</span>.
+            Figure 1 draws one key three ways: the string the client holds, the row coderd keeps, and the places a request may carry it.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-token-anatomy">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">One API key: the string the client holds, the row coderd keeps, and where a request may carry it</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 430" style="min-width: 700px" role="img" aria-label="An API key string is a 10-character ID, a hyphen and a 22-character secret, both base62. The ID is the primary key of the api_keys row. The secret goes through one unsalted SHA-256 into hashed_secret. The row also holds login type, lifetime, expiry, scopes, allow-list, IP and token name. Below, the five places a token is read in priority order: the coder_session_token cookie, which wins, then the coder_session_token query parameter, the Coder-Session-Token header, an Authorization Bearer header, and the access_token query parameter.">
+                <defs>
+                  <marker id="fig-p5-token-anatomy-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p5-token-anatomy-ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="30">The string the client holds</text>
+                <rect x="20" y="44" width="150" height="40" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="95" y="69" text-anchor="middle">10 chars: ID</text>
+                <text class="svg-step" x="182" y="71" text-anchor="middle">-</text>
+                <rect x="194" y="44" width="300" height="40" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="344" y="69" text-anchor="middle">22 chars: secret, ≈131 bits</text>
+                <text class="svg-note" x="20" y="236">base62 from cryptorand Default; 33 characters in all</text>
+
+                <rect x="194" y="140" width="300" height="40" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="344" y="165" text-anchor="middle">sha256.Sum256(secret)</text>
+                <text class="svg-note" x="344" y="198" text-anchor="middle">one hash, no salt, no iterations</text>
+                <line x1="344" y1="84" x2="344" y2="136" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-token-anatomy-ab)"/>
+
+                <text class="svg-lane" x="620" y="30">The api_keys row</text>
+                <rect x="620" y="44" width="440" height="230" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="636" y="70">id               (the 10-char ID)</text>
+                <text class="svg-sub" x="636" y="94">hashed_secret    (32 bytes)</text>
+                <text class="svg-sub" x="636" y="118">login_type       password | github | oidc |</text>
+                <text class="svg-sub" x="636" y="138">                 token | none | oauth2_provider_app</text>
+                <text class="svg-sub" x="636" y="162">lifetime_seconds (default 86400), expires_at</text>
+                <text class="svg-sub" x="636" y="186">scopes  (empty → coder:all)</text>
+                <text class="svg-sub" x="636" y="210">allow_list (empty → *:*)</text>
+                <text class="svg-sub" x="636" y="234">ip_address (/32), token_name, last_used</text>
+                <text class="svg-note" x="636" y="260">login_type decides how the key ages (§02)</text>
+                <path d="M95,84 L95,124 L580,124 L580,70 L612,70" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p5-token-anatomy-ab)"/>
+                <path d="M494,160 L560,160 L560,94 L612,94" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p5-token-anatomy-ab)"/>
+
+                <text class="svg-lane" x="20" y="316">Where a request may carry it, in the order APITokenFromRequest looks</text>
+                <rect x="20" y="332" width="190" height="52" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-num" x="34" y="354">1</text>
+                <text class="svg-sub" x="50" y="354">cookie</text>
+                <text class="svg-sub" x="34" y="374">coder_session_token</text>
+                <rect x="232" y="332" width="190" height="52" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="246" y="354">2</text>
+                <text class="svg-sub" x="262" y="354">query parameter</text>
+                <text class="svg-sub" x="246" y="374">coder_session_token</text>
+                <rect x="444" y="332" width="190" height="52" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="458" y="354">3</text>
+                <text class="svg-sub" x="474" y="354">header</text>
+                <text class="svg-sub" x="458" y="374">Coder-Session-Token</text>
+                <rect x="656" y="332" width="190" height="52" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="670" y="354">4</text>
+                <text class="svg-sub" x="686" y="354">header</text>
+                <text class="svg-sub" x="670" y="374">Authorization: Bearer</text>
+                <rect x="868" y="332" width="190" height="52" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-num" x="882" y="354">5</text>
+                <text class="svg-sub" x="898" y="354">query parameter</text>
+                <text class="svg-sub" x="882" y="374">access_token</text>
+                <line x1="210" y1="358" x2="228" y2="358" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-token-anatomy-ak)"/>
+                <line x1="422" y1="358" x2="440" y2="358" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-token-anatomy-ak)"/>
+                <line x1="634" y1="358" x2="652" y2="358" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-token-anatomy-ak)"/>
+                <line x1="846" y1="358" x2="864" y2="358" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-token-anatomy-ak)"/>
+                <text class="svg-note" x="20" y="412">The first non-empty value wins. A stale cookie beats a valid Bearer header.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The client holds the only copy of the secret; the row holds its hash and every property that matters. The order of
+              the five places is fixed, and the cookie comes first. <span class="src">from the code</span>:
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/apikey/apikey.go:54-166</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/httpmw/apikey.go:938-970</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/database/dump.sql:1799-1816</code>.
+            </p>
+          </figure>
+
+          <h3>Five places to look, and the cookie wins</h3>
+          <p>
+            <code>APITokenFromRequest</code> searches five places in a fixed order: the <code>coder_session_token</code> cookie,
+            a <code>coder_session_token</code> query parameter, the <code>Coder-Session-Token</code> header, an
+            <code>Authorization: Bearer</code> header, and an <code>access_token</code> query parameter. The comments call the
+            last two "fallback methods" for RFC 6750 (<code>coder/coderd/httpmw/apikey.go:938-970</code>)
+            <span class="src">from the code</span>. The first non-empty value is the token. A browser that holds a stale cookie
+            and also sends a valid Bearer header is judged by the cookie, not the header <span class="recon">reconstruction</span>.
+            The CLI sends <code>Coder-Session-Token</code>, so in the running example <code>coder create</code> is place 3 and the
+            browser is place 1. On a 401 or 403 the middleware sets an RFC 6750 / RFC 9728 <code>WWW-Authenticate</code> header
+            (<code>httpmw/apikey.go:590</code>, <code>:839-840</code>).
+          </p>
+          <p>
+            Two more checks ride on the key. Tokens of type <code>oauth2_provider_app</code> must match the request's RFC 8707
+            audience, the resource the token was issued for, and a mismatch is a 403 with no detail
+            (<code>httpmw/apikey.go:662-670</code>). A dormant user, a status an enterprise job sets on accounts inactive past a
+            dormancy period (<code>coder/enterprise/coderd/dormancy/</code>), is re-activated by their next authenticated request,
+            because the main API-key middleware carries an <code>ActivateDormantUser</code> hook
+            (<code>coder/coderd/coderd.go:1087</code>); any other non-active status is a 401 (<code>httpmw/apikey.go:673-693</code>)
+            <span class="src">from the code</span>. Validation can run once in an outer <code>PrecheckAPIKey</code> and be reused
+            by the route's <code>ExtractAPIKey</code> (<code>:611-634</code>). The next question is time: when does a key stop
+            working?
+          </p>
+
+          <h2 id="p5-lifetimes"><span class="secnum">02</span>Sliding windows and the key that never dies</h2>
+          <p>
+            A key's expiry is a column, <code>expires_at</code>, and the middleware moves it. An expired key is rejected with a
+            401 before anything else, and the detail names the expiry time (<code>coder/coderd/httpmw/apikey.go:263-272</code>).
+            Every request that gets past that check may also push the expiry forward. The rule is eleven lines
+            (<code>coder/coderd/httpmw/apikey.go:427-437</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/httpmw/apikey.go:427-437-->
+<pre><code>	// Only apply sliding-window expiry refresh to interactive login
+	// sessions. Programmatic API tokens (LoginTypeToken, created via
+	// `coder tokens create`) honor a fixed, finite lifetime and must not be
+	// silently extended to now+lifetime on each authenticated request.
+	if !cfg.DisableSessionExpiryRefresh &amp;&amp; key.LoginType != database.LoginTypeToken {
+		apiKeyLifetime := time.Duration(key.LifetimeSeconds) * time.Second
+		if key.ExpiresAt.Sub(now) &lt;= apiKeyLifetime-time.Hour {
+			key.ExpiresAt = now.Add(apiKeyLifetime)
+			changed = true
+		}
+	}</code></pre>
+          <p>
+            Once less than (lifetime − 1 h) remains, which means about an hour after the last reset, the next request moves
+            <code>expires_at</code> to now + lifetime. Only <code>token</code> is exempt, and only since v2.35.0, which added the
+            exemption that the comment explains. A deployment-wide flag, <code>--disable-session-expiry-refresh</code>, turns the
+            window off for everything. The same block writes <code>last_used</code> and the client IP at most once an hour, not
+            on every request, and when either changes it also bumps the user's <code>last_seen_at</code>
+            (<code>:410-426</code>, <code>:438-460</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Put numbers on it for the running example. The browser session behind VS Code in the browser has a 24-hour lifetime.
+            The first request more than an hour after the last reset moves its end to 24 hours from now. A developer who uses the
+            dashboard on consecutive days stays signed in; a weekend, more than 24 hours, sends them back to the login page on
+            Monday <span class="recon">reconstruction</span>. The knob is <code>--session-duration</code>
+            (<code>CODER_SESSION_DURATION</code>, <code>coder/codersdk/deployment.go:3787-3788</code>).
+          </p>
+          <p>
+            For <code>github</code> and <code>oidc</code> keys every request also loads the user's <code>user_links</code> row.
+            A missing link signs the user out. If the stored IdP access token has expired, coderd tries the refresh token inline,
+            during the request. With no refresh token the session ends with a soft 401, and a refused refresh is a hard 401. A
+            successful refresh rewrites the tokens but keeps the old claims, so group and role sync are not re-run
+            (<code>httpmw/apikey.go:275-395</code>) <span class="src">from the code</span>. Whether the expiry-refresh flag also
+            stops this inline IdP refresh was not tested here; the code reads the flag only for the sliding window.
+          </p>
+
+          <h3>The cookie lasts a year</h3>
+          <p>
+            The browser's cookie is <code>coder_session_token</code>, <code>Path=/</code>, <code>HttpOnly</code>, with a fixed
+            <code>MaxAge</code> of one year (<code>coder/coderd/apikey.go:607-626</code>). The comment above it explains why. The
+            server slides <code>ExpiresAt</code> without re-setting the cookie, so a cookie tied to the key's lifetime would
+            vanish from the browser while the key was still valid. The server checks <code>expires_at</code> on every request,
+            so the cookie's age is not the limit <span class="src">from the code</span>. The same cookie
+            config shapes it and the CSRF cookie of <a href="../control-plane/#p1-web-ui">Part 1</a>: <code>Secure</code> defaults
+            to true only when the access URL is <code>https</code>, and <code>SameSite</code> defaults to <code>lax</code>
+            (<code>coder/codersdk/deployment.go:1159-1169</code>) <span class="src">from the code</span>.
+            Figure 2 lays five credentials over two weeks and marks which expiries move when they are used.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-sliding-window">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">Five credentials over two weeks: which expiries move when they are used</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 400" style="min-width: 700px" role="img" aria-label="A two-week time axis. Over the top runs a one-year cookie bar. Browser password session, 24 hours, used daily for five days, slides and then expires a day after the last use. OIDC session, the same, plus inline IdP refresh. The coder login key, typed password with a 7-day lifetime, used on days 0, 5 and 10, slides each time and runs off the right edge. A coder tokens create key, typed token, 7 days, used on days 2 and 5, expires on day 7 regardless. An OAuth2 provider access token, 24 hours, slides on use and is bounded by a 30-day refresh token. Caps: owner tokens 7 days, member tokens about 100 years.">
+                <defs>
+                  <marker id="fig-p5-sliding-window-ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text class="svg-sub" x="220" y="30" text-anchor="middle">day 0</text>
+                <text class="svg-sub" x="500" y="30" text-anchor="middle">day 5</text>
+                <text class="svg-sub" x="612" y="30" text-anchor="middle">day 7</text>
+                <text class="svg-sub" x="780" y="30" text-anchor="middle">day 10</text>
+                <text class="svg-sub" x="1004" y="30" text-anchor="middle">day 14</text>
+                <line x1="220" y1="38" x2="220" y2="350" stroke="#deded9"/>
+                <line x1="500" y1="38" x2="500" y2="350" stroke="#deded9"/>
+                <line x1="612" y1="38" x2="612" y2="350" stroke="#deded9"/>
+                <line x1="780" y1="38" x2="780" y2="350" stroke="#deded9"/>
+                <line x1="1004" y1="38" x2="1004" y2="350" stroke="#deded9"/>
+
+                <text class="svg-lane" x="20" y="64">browser cookie</text>
+                <rect x="220" y="50" width="840" height="20" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="232" y="65">coder_session_token, MaxAge 365 d (runs on for a year)</text>
+
+                <text class="svg-lane" x="20" y="112">password, 24 h</text>
+                <rect x="220" y="98" width="280" height="20" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="512" y="113">expired 24 h after the last use (day 4)</text>
+
+                <text class="svg-lane" x="20" y="160">oidc, 24 h</text>
+                <rect x="220" y="146" width="280" height="20" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="512" y="161">same, plus inline IdP refresh</text>
+
+                <text class="svg-lane" x="20" y="208">coder login, 7 d</text>
+                <rect x="220" y="194" width="840" height="20" rx="3" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="512" y="209">type password, slides: never expires</text>
+                <path d="M612,226 Q700,240 780,226" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p5-sliding-window-ap)"/>
+                <path d="M892,226 Q980,240 1060,226" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p5-sliding-window-ap)"/>
+                <text class="svg-note" x="620" y="252">expiry day 7 → 12 → 17 …</text>
+
+                <text class="svg-lane" x="20" y="288">token, 7 d</text>
+                <rect x="220" y="274" width="392" height="20" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="624" y="289">fixed: expires on day 7 whatever the use (v2.35.0+)</text>
+
+                <text class="svg-lane" x="20" y="336">oauth2 app, 24 h</text>
+                <rect x="220" y="322" width="112" height="20" rx="3" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="344" y="337">slides like a browser session; refresh token 30 d, rotates</text>
+
+                <g fill="#252525">
+                  <circle cx="220" cy="108" r="4"/><circle cx="276" cy="108" r="4"/><circle cx="332" cy="108" r="4"/><circle cx="388" cy="108" r="4"/><circle cx="444" cy="108" r="4"/>
+                  <circle cx="220" cy="156" r="4"/><circle cx="276" cy="156" r="4"/><circle cx="332" cy="156" r="4"/><circle cx="388" cy="156" r="4"/><circle cx="444" cy="156" r="4"/>
+                  <circle cx="220" cy="204" r="4"/><circle cx="500" cy="204" r="4"/><circle cx="780" cy="204" r="4"/>
+                  <circle cx="332" cy="284" r="4"/><circle cx="500" cy="284" r="4"/>
+                  <circle cx="220" cy="332" r="4"/><circle cx="276" cy="332" r="4"/>
+                </g>
+                <text class="svg-note" x="20" y="384">Dots are uses. Caps on coder tokens create: owner 7 d (max-admin-token-lifetime), member 100 × 365 d + 25 d.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Only the <code>token</code> lane has an end that use cannot move. The key <code>coder login</code> stores is not a
+              <code>token</code>, so a CLI used at least weekly holds one key forever. A <span class="recon">reconstruction</span>
+              from <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/httpmw/apikey.go:427-437</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/apikey.go:229-259</code>,
+              <code>:607-626</code> and <code style="white-space: normal; overflow-wrap: anywhere">coder/codersdk/deployment.go:3456-3499</code>; no key was observed sliding.
+            </p>
+          </figure>
+
+          <h3>The key behind <code>coder login</code></h3>
+          <p>
+            In the running example the developer ran <code>coder login</code> once, and every later <code>coder create</code> and
+            <code>coder ssh</code> uses the key it saved. That key comes from <code>POST /users/{user}/keys</code>
+            (<code>coder/coderd/apikey.go:229-236</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/apikey.go:229-236-->
+<pre><code>	cookie, key, err := api.createAPIKey(ctx, httpmw.APIKey(r), apikey.CreateParams{
+		UserID:          user.ID,
+		DefaultLifetime: api.DeploymentValues.Sessions.DefaultTokenDuration.Value(),
+		LoginType:       database.LoginTypePassword,
+		RemoteAddr:      r.RemoteAddr,
+	})
+	if errors.Is(err, apikey.ErrExceedsCaller) {
+		writeExceedsCaller(ctx, rw, err)</code></pre>
+          <p>
+            It is typed <code>password</code> and given the 7-day <em>token</em> default. The handler deliberately sets no cookie,
+            so logging out of the browser does not kill the CLI key (<code>:229-259</code>). Put that next to the sliding rule.
+            The type is not <code>token</code>, so the key slides, and a 7-day key used at least once a week never expires
+            (<a href="../ai-and-project/#D141">D141</a>, class D; still on main). The v2.35.0 fixed-lifetime change
+            covers only keys made with <code>coder tokens create</code>. A laptop that runs <code>coder ssh my-ws</code> every
+            working day holds one key for as long as it keeps doing so <span class="recon">reconstruction</span>. Browser login
+            (<code>POST /users/login</code>) mints a <code>password</code> key too, with the 24-hour session duration, sets the
+            cookie and returns the token in the JSON body (<code>coder/coderd/userauth.go:535-555</code>).
+          </p>
+          <p>
+            Logout expires the cookie and deletes the current key row. It also deletes <em>all</em> of the user's
+            <code>application_connect</code> keys, the subdomain app tokens, rather than only those belonging to this browser
+            (<code>userauth.go:703-738</code>) <span class="src">from the code</span>. Signing out in one browser therefore takes
+            the key from VS Code in the browser in every other browser too, and each must go through the app token dance again
+            (<a href="../using-a-workspace/#fig-p4-token-dance">Part 4</a>) <span class="recon">reconstruction</span>.
+          </p>
+
+          <h3>Owners get the tighter cap</h3>
+          <p>
+            <code>coder tokens create</code> keys default to 7 days. A requested lifetime must be positive and no longer than the
+            user's cap (<code>coder/coderd/apikey.go:536-554</code>). The member cap defaults to 100 × 365 days + 25 days. If the
+            user's expanded roles include <code>owner</code>, <code>getMaxTokenLifetime</code> switches to
+            <code>--max-admin-token-lifetime</code>, 7 days by default (<code>coder/codersdk/deployment.go:3456-3489</code>,
+            <code>coder/coderd/apikey.go:558-577</code>) <span class="src">from the code</span>. The people with the most power
+            get the shortest tokens, which is the intent, but an owner asking for 30 days is refused while a member gets a
+            century (<a href="../ai-and-project/#D142">D142</a>, class D). The lifetimes and their flags
+            (<code>coder/codersdk/deployment.go:3456-3499</code>, <code>:3787-3788</code>) <span class="src">from the code</span>:
+          </p>
+          <table>
+            <thead><tr><th>Lifetime</th><th>Flag</th><th>Default</th></tr></thead>
+            <tbody>
+              <tr><td>browser and OIDC/GitHub session</td><td><code>--session-duration</code></td><td>24 h</td></tr>
+              <tr><td>new token, and the <code>coder login</code> key</td><td><code>--default-token-lifetime</code></td><td>7 d</td></tr>
+              <tr><td>longest token a member may ask for</td><td><code>--max-token-lifetime</code></td><td>100 × 365 d + 25 d</td></tr>
+              <tr><td>longest token an owner may ask for</td><td><code>--max-admin-token-lifetime</code></td><td>7 d</td></tr>
+              <tr><td>OAuth2 provider refresh token</td><td><code>--default-oauth-refresh-lifetime</code></td><td>30 d</td></tr>
+            </tbody>
+          </table>
+          <p>
+            Each flag has a <code>CODER_</code> environment variable of the same name.
+          </p>
+          <p>
+            Coder's own source admits these settings are tangled. A TODO above the session options says they "were created back
+            when coder only had api keys", and lists "cli based api keys ignore all settings" first
+            (<code>coder/codersdk/deployment.go:899-904</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h2 id="p5-login"><span class="secnum">03</span>Passwords, OIDC and GitHub: who gets a row</h2>
+          <p>
+            The login methods differ in how they decide to mint a key, and in nothing else. Each ends with an
+            <code>api_keys</code> row of the matching type. The interesting part is what each method checks before it writes,
+            and what it changes in the same transaction.
+          </p>
+
+          <h3>Passwords: slow on purpose, and the flag that binds owners too</h3>
+          <p>
+            Passwords are hashed with PBKDF2-HMAC-SHA256 at 65,535 iterations, a 16-byte random salt and a 64-byte output, stored
+            as <code>$pbkdf2-sha256$&lt;iter&gt;$&lt;salt&gt;$&lt;hash&gt;</code>. The comment gives the reason: FIPS 140-2, tuned to be
+            "about as fast as bcrypt" (<code>coder/coderd/userpassword/userpassword.go:25-39</code>, <code>:72-74</code>, <code>:125-136</code>)
+            <span class="src">from the code</span>. The iteration count is read back from the stored string, so old hashes keep
+            verifying if the default changes. Nothing re-hashes on login (<code>:96-107</code>). For an unknown user or an SSO
+            user with an empty hash, <code>Compare</code> hashes against a lazily generated random hash, so a failure costs the
+            same time either way (<code>:41-51</code>, <code>:76-81</code>). Policy is an entropy threshold of 52 bits plus a
+            64-character maximum (<code>:140-151</code>). A password reset sends a UUIDv4 passcode, stores only its PBKDF2 hash
+            for 20 minutes, always answers 204, and on use revokes every key the user has
+            (<code>coder/coderd/userauth.go:256-290</code>, <code>:389-435</code>).
+          </p>
+          <p>
+            <code>POST /users/login</code> looks the user up by email <em>or</em> username, compares the hash first, and only
+            then checks <code>--disable-password-auth</code>, the login type and the status. Wrong password and unknown user share
+            one message (<code>userauth.go:565-614</code>). The comment on that message is stale. It still says "Attackers still
+            could with a timing attack" (<code>userauth.go:591-592</code>), although the simulated hash above now closes that gap
+            (<a href="../ai-and-project/#D152">D152</a>, class C; not re-checked on main). The disable check itself
+            (<code>coder/coderd/userauth.go:599-606</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/userauth.go:599-606-->
+<pre><code>	// If password authentication is disabled and the user does not have the
+	// owner role, block the request.
+	if api.DeploymentValues.DisablePasswordAuth {
+		httpapi.Write(ctx, rw, http.StatusForbidden, codersdk.Response{
+			Message: "Password authentication is disabled.",
+		})
+		return user, rbac.Subject{}, false
+	}</code></pre>
+          <p>
+            The comment says owners are exempt. The code blocks everyone, and has since commit <code>51f17b182</code>
+            (2023-02-14, "fix: allow disabling all password auth even if owner"). At the pin the flag's help text still says
+            "Any user with the owner role will be able to sign in with their password regardless of this setting", and names a
+            recovery command, <code>coder server create-admin</code>, that does not exist; the real one is
+            <code>create-admin-user</code> (<code>coder/codersdk/deployment.go:3807</code>,
+            <code>coder/cli/server_createadminuser.go:37</code>). An operator who trusts the help can lock every owner out
+            (<a href="../ai-and-project/#D140">D140</a>, class B; the help text is fixed on main, not in v2.37.8, and the fix
+            was not traced to a tagged release; the code comment was not re-checked on main).
+          </p>
+
+          <h3>OIDC: the dance, then one gate</h3>
+          <p>
+            In the running example the developer opens the dashboard and signs in through the company IdP. Figure
+            3 follows the request. <code>ExtractOAuth2</code> generates a 32-character random
+            <code>state</code>, stores it in an <code>oauth_state</code> cookie, stores the return path in
+            <code>oauth_redirect</code>, and answers 307 to the IdP (<code>coder/coderd/httpmw/oauth2.go:164-229</code>). If the
+            IdP advertises S256 in its discovery document, a PKCE verifier goes into <code>oauth_pkce_verifier</code> and is
+            replayed on exchange; GitHub is hard-coded as S256 (<code>oauth2.go:203-212</code>,
+            <code>coder/cli/server.go:266-272</code>) <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-oidc-dance">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">An OIDC login: three cookies, a callback and its checks, one gate, one transaction, one key</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 560" style="min-width: 700px" role="img" aria-label="Sequence between browser, coderd and the IdP. 1: the browser asks coderd to start; coderd sets oauth_state, oauth_redirect and, when the IdP supports S256, oauth_pkce_verifier cookies and redirects 307 to the IdP. 2: the user authenticates at the IdP, which redirects back with code and state. 3: coderd checks state equals the cookie, exchanges the code with the verifier, verifies the ID token, rejects an empty sub, merges claims and requires email_verified. 4: it looks up the linked ID issuer||sub, then falls back to email, blocked with 403 Account already linked if that user has a different linked ID. 5: one transaction: signup gate, user_links upsert, then organization, group and role sync. 6: a 24-hour oidc key and the cookie.">
+                <defs>
+                  <marker id="fig-p5-oidc-dance-ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p5-oidc-dance-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                  <marker id="fig-p5-oidc-dance-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text class="svg-lane" x="110" y="28" text-anchor="middle">browser</text>
+                <text class="svg-lane" x="560" y="28" text-anchor="middle">coderd</text>
+                <text class="svg-lane" x="980" y="28" text-anchor="middle">IdP</text>
+                <line x1="110" y1="38" x2="110" y2="540" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+                <line x1="560" y1="38" x2="560" y2="540" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+                <line x1="980" y1="38" x2="980" y2="540" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+
+                <text class="svg-num" x="20" y="66">1</text>
+                <line x1="110" y1="60" x2="552" y2="60" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="130" y="54">GET /api/v2/users/oidc/callback (no code yet)</text>
+                <text class="svg-note" x="130" y="76">one endpoint: without a code it starts the flow, with one it finishes it</text>
+                <line x1="560" y1="110" x2="118" y2="110" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="150" y="104">307 + Set-Cookie: oauth_state, oauth_redirect, oauth_pkce_verifier</text>
+
+                <text class="svg-num" x="20" y="136">2</text>
+                <line x1="110" y1="130" x2="972" y2="130" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="600" y="124">authenticate</text>
+                <line x1="980" y1="160" x2="568" y2="160" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="600" y="154">redirect via browser: ?code=…&amp;state=…</text>
+
+                <text class="svg-num" x="20" y="206">3</text>
+                <rect x="330" y="180" width="460" height="96" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="346" y="202">callback checks</text>
+                <text class="svg-sub" x="346" y="222">① state == oauth_state cookie, else 401</text>
+                <text class="svg-sub" x="346" y="240">② id_token verified  ③ sub non-empty</text>
+                <text class="svg-sub" x="346" y="258">④ email_verified truthy  ⑤ email domain allowed</text>
+                <line x1="790" y1="200" x2="972" y2="200" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-oidc-dance-ab)"/>
+                <text class="svg-sub" x="800" y="194">code + verifier</text>
+                <line x1="980" y1="226" x2="798" y2="226" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-oidc-dance-ab)"/>
+                <text class="svg-sub" x="800" y="246">id_token, access, refresh</text>
+
+                <text class="svg-num" x="20" y="318">4</text>
+                <rect x="330" y="294" width="460" height="74" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="346" y="316">findLinkedUser</text>
+                <text class="svg-sub" x="346" y="336">by linked ID issuer||sub, then by email</text>
+                <text class="svg-sub" x="346" y="354">email user has another linked ID → 403</text>
+                <line x1="330" y1="350" x2="118" y2="350" stroke="#ad4b43" stroke-width="1.2" marker-end="url(#fig-p5-oidc-dance-ar)"/>
+                <text class="svg-sub" x="130" y="344">Account already linked</text>
+
+                <text class="svg-num" x="20" y="410">5</text>
+                <rect x="330" y="388" width="460" height="92" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="346" y="410">one transaction</text>
+                <text class="svg-sub" x="346" y="430">signup gate (first user may always sign up)</text>
+                <text class="svg-sub" x="346" y="448">user_links upsert: IdP tokens, claims</text>
+                <text class="svg-sub" x="346" y="466">sync: organizations → groups → roles</text>
+
+                <text class="svg-num" x="20" y="520">6</text>
+                <line x1="560" y1="514" x2="118" y2="514" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="150" y="508">api_keys row type oidc, 24 h; cookie; SafeRedirectPath</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The checks are ordinary OAuth. The Coder-specific part is step 4, where identity is the IdP's subject and email
+              is only a fallback that cannot steal an existing link. <span class="src">from the code</span>:
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/httpmw/oauth2.go:164-268</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/userauth.go:1244-1445</code>,
+              <code>:1890-2091</code>, <code>:2194-2283</code>; the order is a <span class="recon">reconstruction</span>, not a
+              captured trace.
+            </p>
+          </figure>
+
+          <p>
+            The callback needs <code>state</code> to equal the cookie exactly, else 401 "State mismatched."
+            (<code>oauth2.go:232-251</code>). It requires an <code>id_token</code> and verifies it with go-oidc, rejects an empty
+            <code>sub</code>, and merges claims from the ID token and userinfo, where userinfo wins
+            (<code>coder/coderd/userauth.go:1244-1330</code>). <code>email_verified</code> must be truthy unless the operator
+            turns that off, and a missing claim counts as unverified (<code>:1374-1404</code>). If the IdP sends a non-string
+            email, the error message uses the boolean verb, <code>fmt.Sprintf("… Got: %t", emailRaw)</code>, so it prints
+            <code>%!t(float64=123)</code> (<code>:1367</code>; <a href="../ai-and-project/#D148">D148</a>, class A; still on main) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Identity is a "linked ID": <code>issuer||subject</code> for OIDC, the numeric user ID for GitHub
+            (<code>userauth.go:2194-2202</code>). <code>findLinkedUser</code> looks up by linked ID first and then falls back to
+            email. Since v2.35.0 the fallback is gated (<code>coder/coderd/userauth.go:2274-2283</code>)
+            <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/userauth.go:2274-2283-->
+<pre><code>	// Block email fallback when an existing link has a different linked_id.
+	// Prevents account takeover via IdP email reuse; first-time and legacy
+	// (empty linked_id) links pass through. The INSECURE
+	// allowInsecureLinkedIDMismatch escape hatch keeps the existing link
+	// (and its original linked_id) and lets the login proceed.
+	if err == nil &amp;&amp; link.LinkedID != "" &amp;&amp; link.LinkedID != linkedID &amp;&amp; !allowInsecureLinkedIDMismatch {
+		return database.User{}, database.UserLink{}, errLinkedIDAlreadyBound
+	}
+
+	return user, link, nil</code></pre>
+          <p>
+            An IdP that reuses an email for a new subject cannot take over the old account; the user sees 403 "Account already
+            linked" unless an INSECURE option is on. A deleted user's link is ignored, so the same IdP identity gets a fresh
+            account (<code>:2233-2243</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>One transaction, then a key</h3>
+          <p>
+            <code>oauthLogin</code> does the rest in one transaction. OIDC allows signups by default and GitHub does not; in both
+            the first user may always sign up and becomes owner (<code>coder/codersdk/deployment.go:2757-2791</code>). An existing
+            account of another login type is refused, never silently linked (<code>userauth.go:1801-1803</code>). Username
+            collisions get up to 10 random suffixes, then 409. New users land in the default organization first. Suspended users
+            are rejected inside the transaction, and dormant ones are re-activated with an audit entry
+            (<code>:1815-1921</code>). The <code>user_links</code> row takes the IdP access and refresh tokens, encrypted only if
+            dbcrypt, Coder's optional at-rest encryption of selected columns with a key you supply, is configured, plus the raw claims (<code>:1923-1955</code>). Then sync runs in fixed order: organizations,
+            groups, roles (<code>:1986-2002</code>). The IdP is authoritative for email, name and avatar on every login but not
+            for username, because renaming can delete per-user infrastructure such as home volumes named after the user
+            (<code>:2004-2024</code>). The key is type <code>oidc</code> or <code>github</code> with the 24-hour session duration,
+            and the redirect passes <code>SafeRedirectPath</code> (<code>:2077-2091</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            GitHub login requires a verified primary email and enforces org and team allow-lists unless
+            <code>AllowEveryone</code> is set (<code>userauth.go:907-1041</code>). A brand-new deployment, zero users at first
+            boot, gets a Coder-managed GitHub OAuth app, <code>Iv1.6a2b4b4aec4f4fe7</code>, with device flow and allow-everyone
+            enabled. Eligibility is computed once and stored, so upgraded deployments never get it
+            (<code>coder/cli/server.go:2139-2183</code>; <a href="../ai-and-project/#D150">D150</a>, class D) <span class="src">from the code</span>. Signups stay off
+            by default for GitHub, so the button lets existing users in, not strangers.
+          </p>
+
+          <h3>The first user, and a race</h3>
+          <p>
+            Before any of this there is the first user. <code>postFirstUser</code> counts users and refuses with 409 if any exist
+            (<code>coder/coderd/users.go:186-202</code>), then creates the owner later in the handler
+            (<code>:248</code>) <span class="src">from the code</span>. Nothing locks between the check and the insert.
+            GHSA-x9fv-q3m2-9q9h (high, 2026-12-01) describes exactly that shape as a race that lets an unauthenticated caller
+            create an extra owner. It is fixed in v2.37.15 ("Let only one request create the first user"), and v2.40.0 adds a
+            setup token for deployments on a tunnel. The pin is affected. The race is the advisory's claim and was not reproduced
+            here (<a href="../ai-and-project/#D153">D153</a>, class B).
+          </p>
+
+          <h2 id="p5-sync"><span class="secnum">04</span>IdP sync and SCIM: organizations, groups, roles from outside</h2>
+          <p>
+            One binary, two code trees. The <code>coder</code> release binary and image are built from
+            <code>enterprise/cmd/coder</code>, so they contain the enterprise code; only a build made with
+            <code>--agpl</code> leaves it out (<code>coder/scripts/build_go.sh:195-198</code>). In the release binary a feature
+            runs when a licence grants its <em>entitlement</em>, a named feature the licence pays for, checked at runtime
+            (<a href="#p5-replicas">§06</a>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Step 5 of Figure 3 ends with sync. Without the entitlement it does nothing. IdP sync is one
+            interface with an AGPL implementation whose group, organization and role sync all report "not entitled"; the
+            enterprise implementation turns each on by licence feature (<code>coder/coderd/idpsync/idpsync.go:25-69</code>,
+            <code>coder/enterprise/coderd/enidpsync/groups.go:12-13</code>, <code>role.go:20-22</code>)
+            <span class="src">from the code</span>. Every sync runs as the system actor inside its own nested transaction
+            (<code>coder/coderd/idpsync/group.go:126-129</code>). A claim must be a JSON array of strings or a single string;
+            a comma-separated string is rejected as a misconfiguration (<code>idpsync.go:179-221</code>).
+          </p>
+
+          <h3>Groups: the IdP wins</h3>
+          <p>
+            Group sync settings are per organization. They apply only to organizations the user is already in, inferred from
+            group membership because every member is in the org's "Everyone" group. An org with no claim field is left alone
+            (<code>group.go:136-177</code>). For each IdP group name the code applies a legacy rename, then a regex filter, then
+            an explicit mapping to group UUIDs; unmapped names are matched by group <em>name</em> in the org
+            (<code>:366-404</code>). Missing groups are created only when <code>AutoCreateMissing</code> is on
+            (<code>:411-455</code>). Then the reconciliation, in three lines (<code>coder/coderd/idpsync/group.go:212-214</code>)
+            <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/idpsync/group.go:212-214-->
+<pre><code>			add, remove := slice.SymmetricDifferenceFunc(existingGroupsTyped, expectedGroups, func(a, b ExpectedGroup) bool {
+				return a.Equal(b)
+			})</code></pre>
+          <p>
+            The existing set is <em>all</em> of the user's groups in that org, not only the ones sync created. So once sync is on
+            for an org, a group an admin added by hand and the claim does not justify is removed at the user's next login
+            (<a href="../ai-and-project/#D145">D145</a>, class D; still on main). If the claim fails to parse for one org,
+            group sync for that org is skipped with a Debug log, and a TODO says admins are never told (<code>:181-192</code>).
+            Figure 4 draws the symmetric difference for one organization.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-group-diff">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">Group sync for one organization: a symmetric difference, and the pin's cross-organization add</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 360" style="min-width: 700px" role="img" aria-label="Organization A. Current groups of the user: devs, platform and ops-oncall, the last added by hand. Groups derived from the IdP claim: devs, platform and sre. Remove is current minus claim: ops-oncall, struck out. Add is claim minus current: sre. A red arrow shows that at the pin a mapping in org A's settings that names a group UUID from organization B is inserted too, because InsertUserGroupsByID has no organization filter; fixed by 296da93f6b53, GHSA-5hmg-j55q-cx5p.">
+                <defs>
+                  <marker id="fig-p5-group-diff-ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p5-group-diff-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="30">Organization A</text>
+                <rect x="20" y="44" width="280" height="150" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="36" y="68">current groups (database)</text>
+                <text class="svg-sub" x="36" y="96">devs</text>
+                <text class="svg-sub" x="36" y="120">platform</text>
+                <text class="svg-sub" x="36" y="144">ops-oncall</text>
+                <text class="svg-note" x="36" y="172">added by hand</text>
+
+                <rect x="340" y="44" width="280" height="150" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="356" y="68">expected (from the claim)</text>
+                <text class="svg-sub" x="356" y="96">devs</text>
+                <text class="svg-sub" x="356" y="120">platform</text>
+                <text class="svg-sub" x="356" y="144">sre</text>
+                <text class="svg-note" x="356" y="172">regex, mapping, name match</text>
+
+                <rect x="160" y="214" width="320" height="34" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="320" y="236" text-anchor="middle">SymmetricDifferenceFunc</text>
+                <line x1="160" y1="194" x2="200" y2="210" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-group-diff-ak)"/>
+                <line x1="480" y1="194" x2="440" y2="210" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-group-diff-ak)"/>
+                <path d="M480,231 L650,231 L650,76 L676,76" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p5-group-diff-ak)"/>
+                <path d="M650,160 L676,160" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p5-group-diff-ak)"/>
+                <rect x="680" y="44" width="380" height="64" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="696" y="68">remove = current − expected</text>
+                <text class="svg-sub" x="696" y="94">ops-oncall</text>
+                <line x1="692" y1="90" x2="784" y2="90" stroke="#ad4b43" stroke-width="2"/>
+                <rect x="680" y="128" width="380" height="64" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="696" y="152">add = expected − current</text>
+                <text class="svg-sub" x="696" y="178">sre → InsertUserGroupsByID</text>
+
+                <text class="svg-lane" x="680" y="340">Organization B</text>
+                <rect x="680" y="250" width="380" height="64" rx="6" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="696" y="274">group billing-admins (org B)</text>
+                <text class="svg-sub" x="696" y="300">user is not a member of org B</text>
+                <path d="M870,192 L870,246" stroke="#ad4b43" stroke-width="2" fill="none" marker-end="url(#fig-p5-group-diff-ar)"/>
+                <text class="svg-sub" x="860" y="216" text-anchor="end">bug at v2.37.8:</text>
+                <text class="svg-sub" x="860" y="236" text-anchor="end">inserted, not in org B</text>
+                <text class="svg-note" x="20" y="290">At the pin, a UUID from org B in org A's mapping is inserted too:</text>
+                <text class="svg-note" x="20" y="312">the query selects groups by ID only. Fixed by 296da93f6b53 (GHSA-5hmg-j55q-cx5p).</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Sync does not add to what is there; it makes the database equal the claim, so the hand-added group goes. The add path
+              trusted the mapping's UUIDs. <span class="src">from the code</span>: <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/idpsync/group.go:136-287</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/database/queries/groupmembers.sql:175-187</code>; group names are illustrative.
+            </p>
+          </figure>
+
+          <h3>The add path had no organization filter</h3>
+          <p>
+            The add calls <code>InsertUserGroupsByID</code> (<code>group.go:284-287</code>). The query behind it
+            (<code>coder/coderd/database/queries/groupmembers.sql:175-187</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/database/queries/groupmembers.sql:175-187-->
+<pre><code>-- name: InsertUserGroupsByID :many
+WITH groups AS (
+	SELECT
+		id
+	FROM
+		groups
+	WHERE
+		groups.id = ANY(@group_ids :: uuid [])
+)
+INSERT INTO
+	group_members (user_id, group_id)
+SELECT
+	@user_id,</code></pre>
+          <p>
+            It selects groups by ID alone. So group-sync settings for one organization could add a user to a group in another,
+            or name deleted IDs. Upstream fixed it in <code>296da93f6b53</code> (#30706, merged 2026-10-28, after the pin's
+            commit) with <code>PartitionOutInvalidSettings</code>, and published it as GHSA-5hmg-j55q-cx5p (medium, 2026-12-09).
+            The advisory lists 2.38.6 and 2.34.18 as patched; on the pinned 2.37 line the fix ships in v2.37.10 (2026-11-03), whose
+            notes carry it (<a href="../ai-and-project/#D144">D144</a>, class B).
+          </p>
+
+          <h3>Organizations and roles</h3>
+          <p>
+            Organization sync uses only the explicit claim-to-org mapping, plus an optional <code>AssignDefault</code> that always
+            keeps the default org, and then adds and removes memberships by the same symmetric difference
+            (<code>coder/coderd/idpsync/organization.go:136-283</code>). Exactly one organization can be the default, enforced by a
+            partial unique index. While org sync is on, manual membership edits for OIDC users are refused
+            (<code>coder/coderd/members.go:615-623</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Site-wide role sync replaces the user's site roles wholesale with the default roles plus the claim's roles. Names
+            that are not built-in roles are dropped silently, and an absent claim means "member only"
+            (<code>coder/enterprise/coderd/enidpsync/role.go:45-91</code>). A roles claim of the wrong type is handled
+            differently from a bad groups claim. It blocks login: "Login disabled until site wide OIDC config is fixed"
+            (<code>role.go:55-70</code>). One misconfigured IdP attribute, for example an object where a list was expected, locks
+            every OIDC user out, owners included (<a href="../ai-and-project/#D146">D146</a>, class D; still on main).
+          </p>
+
+          <h3>SCIM: suspend, never delete</h3>
+          <p>
+            SCIM is enterprise-only and off unless <code>CODER_SCIM_AUTH_HEADER</code> is set. Since v2.35.0 it uses an
+            elimity-com/scim 2.0 handler and keeps the old one behind a legacy flag (<code>coder/enterprise/coderd/scimroutes.go:16-73</code>).
+            Authentication is one shared static bearer secret compared in constant time (<code>scim/scim.go:116-126</code>).
+            SCIM-created users are type <code>oidc</code>. SCIM carries no groups or roles, so real sync waits for the first OIDC
+            login (<code>scim/users.go:131-170</code>). Coder never deletes a user through SCIM: DELETE and
+            <code>active:false</code> suspend, and re-activation sets <em>dormant</em>, which becomes active at the next login
+            (<code>:106-108</code>, <code>:389-410</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            One case is surprising. A SCIM create that collides with a suspended user by email <em>or</em> username re-activates
+            and returns that existing user instead of creating one (<code>scim/users.go:100-124</code>). Suspend
+            <code>alice</code>, then have the IdP push a different person whose username is also <code>alice</code>, and the old
+            account comes back, dormant (<a href="../ai-and-project/#D149">D149</a>, class D; still on main). Replace and
+            Patch honour only <code>active</code> and drop every other attribute (<code>:310-320</code>).
+          </p>
+
+          <h2 id="p5-in-workspace"><span class="secnum">05</span>Credentials inside the workspace, and Coder as an IdP</h2>
+          <p>
+            Inside <code>my-ws</code> the developer's API key is nowhere. The workspace holds a different credential, the agent
+            token, and every process inherits it. The agent builds the environment of every child it starts
+            (<code>coder/agent/agent.go:1702-1707</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/agent/agent.go:1702-1707-->
+<pre><code>		// Specific Coder subcommands require the agent token exposed!
+		"CODER_AGENT_TOKEN": a.client.GetSessionToken(),
+
+		// Git on Windows resolves with UNIX-style paths.
+		// If using backslashes, it's unable to find the executable.
+		"GIT_SSH_COMMAND": fmt.Sprintf("%s gitssh --", unixExecutablePath),</code></pre>
+          <p>
+            The token is not an API key. It is a bare UUID in <code>workspace_agents.auth_token</code>, compared directly in
+            SQL and not hashed, and the middleware reads it from the same places as user keys
+            (<code>coder/coderd/httpmw/workspaceagent.go:78-95</code>,
+            <code>coder/coderd/database/queries/workspaceagents.sql:440-466</code>). So any process in the workspace, every SSH
+            session and every script, can act as the agent (<a href="../ai-and-project/#D90">D90</a>, class D, by design;
+            <a href="../agent-and-network/#p3-surface">Part 3</a> reads the agent's side). What the agent can do is narrow but
+            not small: its scope is an allow-list naming this one workspace, its template, and the owner user
+            (<code>coder/coderd/rbac/scopes.go:26-75</code>), and by default that includes the owner's git provider tokens and
+            Coder SSH key, the subject of the rest of this section. A template can set the agent's
+            <code>api_key_scope = "no_user_data"</code> to block the <code>/external-auth</code>, <code>/gitsshkey</code> and
+            <code>/gitauth</code> routes (<code>terraform-provider-coder/provider/agent.go:84-94</code>)
+            <span class="src">from the code</span>. On cloud VMs an agent can instead trade
+            a signed instance identity from Azure, AWS or Google for its token, matched by instance ID
+            (<code>coder/coderd/workspaceresourceauth.go:32-141</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            This workspace shows the same thing. Its shell has <code>CODER_AGENT_TOKEN</code>, <code>CODER_AGENT_URL</code>,
+            <code>CODER_AGENT_AUTH</code>, <code>GIT_ASKPASS</code> and <code>GIT_SSH_COMMAND</code> among its variables
+            (<code>envnames.sh</code> → <code>~/coder-ref/lab/results/identity-auth/envnames.out</code>; names only, no value was
+            read) <span class="recon">observed here</span>, on the live agent, which is v2.36.4, older than the pin. The agent
+            exposes no identity metrics: of its Prometheus names, only two tailscale portmapper counters match
+            <code>auth|token|oauth|login</code> (<code>metrics-auth-names.out</code>) <span class="recon">observed here</span>,
+            same v2.36.4 agent.
+          </p>
+
+          <h3>git asks, coder answers</h3>
+          <p>
+            Two of those variables turn git into a client of coderd. <code>GIT_ASKPASS</code> is the bare path of the
+            <code>coder</code> binary (<code>coder/cli/agent.go:248-250</code>). git runs it with one argument, the prompt, and no
+            flags. So <code>coder</code>'s root command looks for a <code>Username </code> or <code>Password </code> prompt and a
+            <code>GIT_PREFIX=</code> variable, and diverts to the hidden <code>gitaskpass</code> command
+            (<code>coder/cli/root.go:271-277</code>). <code>ParseAskpass</code> takes the URL from the prompt
+            (<code>Username for 'https://github.com':</code>), accepts only http and https, and splits off any embedded username
+            (<code>coder/cli/gitauth/askpass.go:34-69</code>) <span class="src">from the code</span>. Figure
+            5 follows a <code>git clone</code> in the running example.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-git-relay">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">A git clone inside my-ws: askpass relays to coderd with the agent token, never the user's key</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 470" style="min-width: 700px" role="img" aria-label="Inside my-ws, git clone https://github.com/org/repo runs GIT_ASKPASS, the coder binary, with a Username prompt. The root command sniffs the prompt and GIT_PREFIX and runs gitaskpass, which calls coderd with CODER_AGENT_TOKEN. coderd matches the host: providers the template declares first, then a deployment-wide scan where the last matching regex wins; 404 makes git fall back to its own behaviour. If the user has not linked the provider, an external-auth URL is printed and polled. If linked, the token is refreshed if needed under a singleflight and a row lease that a second replica waits on, then returned in a per-provider shape: GitHub token as username, GitLab oauth2 and token, Bitbucket x-token-auth and token. A side path: GIT_SSH_COMMAND runs coder gitssh, which fetches the user's Ed25519 key into a temp file and runs ssh.">
+                <defs>
+                  <marker id="fig-p5-git-relay-ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p5-git-relay-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p5-git-relay-ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="28">inside my-ws</text>
+                <rect x="20" y="40" width="230" height="64" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-num" x="32" y="62">1</text>
+                <text class="svg-step" x="50" y="62">git clone https://…</text>
+                <text class="svg-sub" x="32" y="86">execs $GIT_ASKPASS "Username…"</text>
+                <rect x="290" y="40" width="230" height="64" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-num" x="302" y="62">2</text>
+                <text class="svg-step" x="320" y="62">coder (root sniff)</text>
+                <text class="svg-sub" x="302" y="86">prompt + GIT_PREFIX → gitaskpass</text>
+                <line x1="250" y1="72" x2="286" y2="72" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-git-relay-ak)"/>
+                <rect x="560" y="40" width="230" height="64" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-num" x="572" y="62">3</text>
+                <text class="svg-step" x="590" y="62">gitaskpass</text>
+                <text class="svg-sub" x="572" y="86">host from prompt; agent token</text>
+                <line x1="520" y1="72" x2="556" y2="72" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-git-relay-ak)"/>
+                <rect x="830" y="40" width="230" height="64" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="846" y="62">unlinked user</text>
+                <text class="svg-sub" x="846" y="86">print /external-auth/&lt;id&gt;; poll</text>
+
+                <text class="svg-lane" x="290" y="150">coderd</text>
+                <text class="svg-lane" x="20" y="150">inside my-ws</text>
+                <rect x="290" y="162" width="500" height="88" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-num" x="302" y="184">4</text>
+                <text class="svg-step" x="320" y="184">match the host to a provider</text>
+                <text class="svg-sub" x="302" y="206">providers the template declares, first; ambiguous → 404</text>
+                <text class="svg-sub" x="302" y="228">else scan every provider: no break, the last regex wins</text>
+                <line x1="675" y1="104" x2="675" y2="158" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-git-relay-ab)"/>
+                <text class="svg-sub" x="684" y="136">GET with CODER_AGENT_TOKEN</text>
+                <path d="M790,200 L945,200 L945,108" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p5-git-relay-ab)"/>
+                <text class="svg-sub" x="830" y="192">not linked</text>
+                <rect x="20" y="162" width="230" height="88" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="32" y="186">gitaskpass on 404:</text>
+                <text class="svg-sub" x="32" y="206">"canceled"; git falls back</text>
+                <text class="svg-sub" x="32" y="226">to its own helpers</text>
+                <text class="svg-sub" x="272" y="200" text-anchor="middle">404</text>
+                <line x1="290" y1="206" x2="254" y2="206" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-git-relay-ab)"/>
+
+                <rect x="290" y="286" width="500" height="70" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-num" x="302" y="308">5</text>
+                <text class="svg-step" x="320" y="308">refresh if expired</text>
+                <text class="svg-sub" x="302" y="330">singleflight provider:user; row lease refresh_lease_expires_at</text>
+                <line x1="540" y1="250" x2="540" y2="282" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-git-relay-ak)"/>
+                <rect x="830" y="286" width="230" height="70" rx="4" fill="#fff" stroke="#765b98" stroke-dasharray="5 4"/>
+                <text class="svg-step" x="846" y="308">another replica (§06)</text>
+                <text class="svg-sub" x="846" y="330">check_violation → back off</text>
+                <text class="svg-sub" x="846" y="348">50–500 ms, re-read the row</text>
+                <line x1="826" y1="320" x2="794" y2="320" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#fig-p5-git-relay-ap)"/>
+
+                <rect x="290" y="390" width="500" height="64" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-num" x="302" y="412">6</text>
+                <text class="svg-step" x="320" y="412">answer in the provider's shape</text>
+                <text class="svg-sub" x="302" y="436">GitHub: token as user · GitLab oauth2: · Bitbucket x-token-auth:</text>
+                <line x1="540" y1="356" x2="540" y2="386" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-git-relay-ak)"/>
+                <path d="M290,422 L270,422 L270,124 L135,124 L135,108" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p5-git-relay-ab)"/>
+                <text class="svg-sub" x="258" y="300" text-anchor="end">to git</text>
+
+                <rect x="830" y="390" width="230" height="64" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="846" y="412">GIT_SSH_COMMAND</text>
+                <text class="svg-sub" x="846" y="436">coder gitssh: temp Ed25519 key</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The user's Coder key never enters the workspace; the agent token stands in for it, and coderd answers with a
+              provider token it holds. A <span class="recon">reconstruction</span> from <code style="white-space: normal; overflow-wrap: anywhere">coder/cli/gitaskpass.go:77-133</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/workspaceagents.go:2160-2276</code>, <code>:2636-2657</code> and
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/externalauth/externalauth.go:265-438</code>; no clone was traced.
+            </p>
+          </figure>
+
+          <p>
+            <code>gitaskpass</code> asks coderd, with the agent token, for a credential that matches the host. Matching first
+            narrows to the providers the workspace's <em>template</em> declares; ambiguity, or a declared provider that is not
+            configured, returns 404 rather than a guess (<code>coder/coderd/workspaceagents.go:2160-2207</code>). Without a
+            declaration coderd scans every configured provider, and the loop has no <code>break</code>
+            (<code>coder/coderd/workspaceagents.go:2210-2214</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/workspaceagents.go:2210-2214-->
+<pre><code>			for _, extAuth := range api.ExternalAuthConfigs {
+				if extAuth.Regex == nil || !extAuth.Regex.MatchString(match) {
+					continue
+				}
+				externalAuthConfig = extAuth</code></pre>
+          <p>
+            If two providers' regexes both match <code>github.com</code>, the last one configured wins
+            (<a href="../ai-and-project/#D147">D147</a>, class D; still on main). A 404 makes <code>gitaskpass</code> warn
+            and return "canceled", so git falls back to its usual helpers instead of failing the clone
+            (<code>coder/cli/gitaskpass.go:84-97</code>). If the user has not linked the provider, it prints an
+            <code>/external-auth/&lt;id&gt;</code> URL and polls every 250 ms to 10 s until a token appears (<code>:77-123</code>).
+            The answer's shape depends on the provider (<code>coder/coderd/workspaceagents.go:2636-2657</code>), and nine
+            "enhanced" provider types exist, from <code>github</code> to <code>gitea</code> (<code>count.out</code>)
+            <span class="recon">measured here</span>. GitLab gets <code>oauth2:&lt;token&gt;</code>, Bitbucket
+            <code>x-token-auth:&lt;token&gt;</code>, and everyone else, GitHub included, the token as the username with no
+            password <span class="src">from the code</span>.
+          </p>
+          <p>
+            Refresh tokens are single-use, so parallel refreshes would invalidate each other. In one process a singleflight, which collapses concurrent
+            calls with one key into a single call, keyed on <code>provider:user</code> stops that. Across coderd replicas (<a href="#p5-replicas">§06</a>) a Postgres function takes a row lease,
+            <code>refresh_lease_expires_at</code>, and raises <code>check_violation</code> when another replica holds it; the loser
+            backs off 50 to 500 ms and re-reads the row (<code>coder/coderd/externalauth/externalauth.go:265-372</code>,
+            migration <code>000577_external_auth_lock</code>). A permanent failure zeroes the refresh token so it is never retried
+            (<code>:410-438</code>) <span class="src">from the code</span>. The SSH side is simpler. <code>coder gitssh</code>
+            fetches the user's Coder-generated key, Ed25519 by default, writes it to a temp file and runs <code>ssh</code> with the
+            user's own identity files first (<code>coder/cli/gitssh.go:46-84</code>).
+          </p>
+
+          <h3>Coder as an OAuth2 provider</h3>
+          <p>
+            Behind the <code>oauth2</code> experiment, coderd is also an authorization server (<code>coder/coderd/coderd.go:1246-1260</code>).
+            Its metadata advertises only the <code>code</code> response type, PKCE S256, revocation and optional dynamic client
+            registration. PKCE is mandatory and S256 only (<code>coder/coderd/oauth2provider/authorize.go:101-114</code>).
+            Client secrets, codes and refresh tokens share one format, <code>coder_&lt;10&gt;_&lt;40&gt;</code>, stored as unsalted
+            SHA-256, although comments in <code>secrets.go</code> talk about a salt (<a href="../ai-and-project/#D151">D151</a>,
+            class C). Codes live 10 minutes, one outstanding per app and user, and the <code>state</code> is kept only as a hash.
+            The token endpoint binds both the client secret and the code to the app, requires the redirect URI and the RFC 8707
+            resource to match, and burns the code on any PKCE failure (<code>tokens.go:268-366</code>). A refresh grant deletes
+            the previous key and issues a new pair, so refresh tokens rotate (<code>:539-559</code>). The access token is minted here
+            (<code>coder/coderd/oauth2provider/tokens.go:376-385</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/oauth2provider/tokens.go:376-385-->
+<pre><code>	// Generate the API key we will swap for the code.
+	// TODO: We are ignoring scopes for now.
+	tokenName := fmt.Sprintf("%s_%s_oauth_session_token", dbCode.UserID, app.ID)
+	key, sessionToken, err := apikey.Generate(apikey.CreateParams{
+		UserID:          dbCode.UserID,
+		LoginType:       database.LoginTypeOAuth2ProviderApp,
+		DefaultLifetime: lifetimes.DefaultDuration.Value(),
+		// For now, we allow only one token per app and user at a time.
+		TokenName: tokenName,
+	})</code></pre>
+          <p>
+            No scopes are passed, so the token is <code>coder:all</code>. Its type is not <code>token</code>, so it slides like a
+            browser session, bounded by the audience check and the 30-day refresh token (<code>--default-oauth-refresh-lifetime</code>, <a href="#p5-lifetimes">§02</a>) <span class="src">from the code</span>. At the pin an app that asks for
+            <code>workspace:read</code> gets a full key (<a href="../ai-and-project/#D143">D143</a>, class B). Main as of 30 October
+            has scope checks (<code>errUnmintableScope</code>), not in v2.37.8, commit not identified; v2.38.0 adds OAuth 2.1
+            behind a flag and lets admins restrict apps to scopes.
+          </p>
+
+          <h2 id="p5-replicas"><span class="secnum">06</span>Running it big: replicas, the licence, and pubsub</h2>
+          <p>
+            Running Coder big means running more copies of the same binary against the same Postgres. There is no cluster
+            manager, no leader election and no extra datastore. High availability is a table of heartbeats, a licence that says
+            the feature is paid for, and a few components that switch on when it does.
+          </p>
+
+          <h3>The <code>replicas</code> table as a heartbeat bus</h3>
+          <p>
+            The release coderd (the binary with the enterprise code, <a href="#p5-sync">§04</a>) always runs a
+            <code>replicasync.Manager</code>, licensed or not, because it also feeds licensing
+            (the replica count) and NATS clustering (<code>coder/enterprise/coderd/coderd.go:762-765</code>). On boot a replica
+            pings the database, inserts its own row (hostname, region, relay address, version, database latency in µs) marked
+            <code>primary</code>, and announces itself on a pubsub channel named <code>replica</code> whose every message is
+            just a UUID (<code>coder/enterprise/replicasync/replicasync.go:28</code>, <code>:64-87</code>). The defaults
+            (<code>coder/enterprise/replicasync/replicasync.go:52-61</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/replicasync/replicasync.go:52-61-->
+<pre><code>	if options.PeerTimeout == 0 {
+		options.PeerTimeout = 3 * time.Second
+	}
+	if options.UpdateInterval == 0 {
+		options.UpdateInterval = 5 * time.Second
+	}
+	if options.CleanupInterval == 0 {
+		// The cleanup interval can be quite long, because it's
+		// primary purpose is to clean up dead replicas.
+		options.CleanupInterval = 30 * time.Minute</code></pre>
+          <p>
+            Every 5 s each replica updates its row and re-reads the others. Liveness is purely time: a row updated within
+            3 × 5 s = 15 s is alive (<code>replicasync.go:151-153</code>). Dead rows are deleted only on the 30-minute cleanup
+            tick, and a replica whose row was deleted, after a long GC pause or a database outage, quietly re-inserts itself on
+            its next heartbeat (<code>:166-168</code>, <code>:339-341</code>). Each sync GETs <code>/derp/latency-check</code> on
+            every sibling in the same DERP region (DERP is the relay that carries tailnet traffic when no direct path forms;
+            <a href="../agent-and-network/#p3-derp">Part 3</a>), in parallel, and writes failures to the row's <code>error</code> column. A
+            replica re-publishes only when that error changes; otherwise peers learn of it from their own poll
+            (<code>:308</code>, <code>:360-381</code>). On graceful shutdown the row is not deleted but marked
+            <code>stopped_at</code>, <code>primary = false</code> (<code>:511-522</code>) <span class="src">from the code</span>.
+            The <code>primary</code> flag separates coderd rows from the rows of workspace proxies, regional relays for app and
+            terminal traffic (<a href="#p5-records">§07</a>). It does not elect anyone.
+            Figure 6 draws three replicas heartbeating into the one table.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-replicas-heartbeat">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">Three coderd replicas heartbeat into one table; coderd also upserts each proxy's row</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="Time axis 0 to 40 seconds. coderd-1 and coderd-2 update their replicas rows every 5 seconds throughout. coderd-3 stops updating at 10 seconds and is considered dead at 25 seconds, when its last update falls outside the 15-second window. A workspace proxy row, primary false, re-registers every 5 seconds. Each update may publish a UUID on the replica pubsub channel. Same-region siblings GET /derp/latency-check on each other. Dead rows are deleted by a cleanup tick every 30 minutes.">
+                <defs>
+                  <marker id="fig-p5-replicas-heartbeat-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <g class="svg-sub" text-anchor="middle">
+                  <text x="200" y="28">0 s</text><text x="400" y="28">10 s</text><text x="600" y="28">20 s</text><text x="800" y="28">30 s</text><text x="1000" y="28">40 s</text>
+                </g>
+                <line x1="200" y1="36" x2="1000" y2="36" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="20" y="74">coderd-1</text>
+                <text class="svg-lane" x="20" y="124">coderd-2</text>
+                <text class="svg-lane" x="20" y="174">coderd-3</text>
+                <text class="svg-lane" x="20" y="224">proxy row</text>
+                <text class="svg-note" x="20" y="242">written by coderd</text>
+                <line x1="200" y1="70" x2="1000" y2="70" stroke="#deded9"/>
+                <line x1="200" y1="120" x2="1000" y2="120" stroke="#deded9"/>
+                <line x1="200" y1="170" x2="1000" y2="170" stroke="#deded9"/>
+                <line x1="200" y1="220" x2="1000" y2="220" stroke="#deded9"/>
+                <g fill="#3c6f97">
+                  <circle cx="200" cy="70" r="5"/><circle cx="300" cy="70" r="5"/><circle cx="400" cy="70" r="5"/><circle cx="500" cy="70" r="5"/><circle cx="600" cy="70" r="5"/><circle cx="700" cy="70" r="5"/><circle cx="800" cy="70" r="5"/><circle cx="900" cy="70" r="5"/><circle cx="1000" cy="70" r="5"/>
+                  <circle cx="220" cy="120" r="5"/><circle cx="320" cy="120" r="5"/><circle cx="420" cy="120" r="5"/><circle cx="520" cy="120" r="5"/><circle cx="620" cy="120" r="5"/><circle cx="720" cy="120" r="5"/><circle cx="820" cy="120" r="5"/><circle cx="920" cy="120" r="5"/>
+                  <circle cx="200" cy="170" r="5"/><circle cx="300" cy="170" r="5"/><circle cx="400" cy="170" r="5"/>
+                </g>
+                <g fill="#367f59">
+                  <circle cx="240" cy="220" r="5"/><circle cx="340" cy="220" r="5"/><circle cx="440" cy="220" r="5"/><circle cx="540" cy="220" r="5"/><circle cx="640" cy="220" r="5"/><circle cx="740" cy="220" r="5"/><circle cx="840" cy="220" r="5"/><circle cx="940" cy="220" r="5"/>
+                </g>
+                <rect x="400" y="158" width="300" height="24" rx="3" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 4"/>
+                <text class="svg-sub" x="412" y="175">15 s window: still "alive"</text>
+                <rect x="700" y="158" width="300" height="24" rx="3" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="712" y="175">stale: dead to peers; row stays</text>
+                <line x1="300" y1="78" x2="300" y2="112" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-replicas-heartbeat-ab)"/>
+                <text class="svg-sub" x="308" y="98">GET /derp/latency-check (same region)</text>
+                <text class="svg-sub" x="620" y="246">primary = false; re-registers every 5 s</text>
+                <text class="svg-note" x="200" y="282">pubsub channel "replica": each message is one UUID; a poke, not the data.</text>
+                <text class="svg-note" x="200" y="308">Cleanup ticker every 30 min deletes rows older than 15 s.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Membership is whatever the table says, judged by the clock. A replica that stops writing is dead to its peers after
+              15 s but stays in the table until the next cleanup. A <span class="recon">reconstruction</span> from
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/replicasync/replicasync.go:28-541</code>; nothing ran.
+            </p>
+          </figure>
+
+          <p>
+            The DERP mesh TLS config trusts exactly this replica's own serving certificates and forces SNI to the public hostname,
+            so all replicas must share one certificate. Its error path has a bug
+            (<code>coder/enterprise/replicasync/replicasync.go:543-548</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/replicasync/replicasync.go:543-548-->
+<pre><code>	for _, certificate := range tlsCertificates {
+		for _, certificatePart := range certificate.Certificate {
+			parsedCert, err := x509.ParseCertificate(certificatePart)
+			if err != nil {
+				return nil, xerrors.Errorf("parse certificate %s: %w", parsedCert.Subject.CommonName, err)
+			}</code></pre>
+          <p>
+            When <code>ParseCertificate</code> fails, <code>parsedCert</code> is nil, and formatting its subject dereferences it.
+            A malformed certificate panics at boot instead of returning an error
+            (<a href="../ai-and-project/#D154">D154</a>, class A; still on main, line 547) <span class="src">from the code</span>.
+          </p>
+
+          <h3>What the licence switches on</h3>
+          <p>
+            When <code>high_availability</code> becomes entitled, coderd swaps the in-memory tailnet coordinator for
+            <code>NewPGCoord</code> and wires NATS to the replica list (<code>coder/enterprise/coderd/coderd.go:1073-1091</code>)
+            <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/coderd/coderd.go:1073-1091-->
+<pre><code>		if initial, changed, enabled := featureChanged(codersdk.FeatureHighAvailability); shouldUpdate(initial, changed, enabled) {
+			var coordinator agpltailnet.Coordinator
+			if enabled {
+				haCoordinator, err := tailnet.NewPGCoord(api.ctx, api.Logger, api.Pubsub, api.Database)
+				if err != nil {
+					api.Logger.Error(ctx, "unable to set up high availability coordinator", slog.Error(err))
+					// If we try to setup the HA coordinator and it fails, nothing
+					// is actually changing.
+				} else {
+					coordinator = haCoordinator
+				}
+
+				if natsPubsub, ok := api.Pubsub.(*nats.Pubsub); ok {
+					// Swap the real nats_ca CA cache and the replica peer fetcher
+					// in so the first route handshake can negotiate mTLS.
+					natsPubsub.SetCACache(api.AGPL.NATSCACache)
+					natsPubsub.SetPeerFetcher(api.replicaManager)
+					api.replicaManager.SetCallback("nats", natsPubsub.RefreshPeers)
+				}</code></pre>
+          <p>
+            A <code>derp</code> callback also re-points the DERP mesh at same-region replicas (<code>:1078-1105</code>). How the
+            PG coordinator works is <a href="../agent-and-network/#p3-ha-shutdown">Part 3</a>'s subject; here it is enough that the
+            licence turns it on. Without the entitlement the replica callback only recounts replicas, and every replica keeps the
+            in-memory coordinator, whose own comment says it "is incompatible with multiple Coder replicas as all node data is
+            in-memory" (<code>coder/tailnet/coordinator.go:117-119</code>). So with two replicas and no HA, a client whose
+            connection lands on coderd-2 cannot reach an agent connected to coderd-1 <span class="recon">reconstruction</span>.
+            Coder says so: more than one replica without the entitlement is an entitlement error, "high availability is an
+            Enterprise feature" with no licence and "your license is not entitled to high availability" with one, both ending
+            "You will be unable to connect to workspaces" (<code>coder/enterprise/coderd/license/license.go:686-697</code>)
+            <span class="src">from the code</span>. An <code>--agpl</code> build has no replica manager, which lives under
+            <code>enterprise/</code>, so nothing counts replicas or warns. Replicas younger than one minute are not counted,
+            so a rolling update with the new pod up before the old one goes down does not trip it
+            (<code>coder/enterprise/coderd/coderd.go:94-97</code>, <code>:967</code>). Coder's HA doc says Coder "automatically
+            enters HA mode" when instances share a database and needs one variable (<code>coder/docs/admin/networking/high-availability.md:29</code>) <span class="src">from the docs</span>. Without the entitlement no PG coordinator is
+            created (<a href="../ai-and-project/#D156">D156</a>, class C).
+          </p>
+          <p>
+            The Helm chart defaults to one replica and says to raise it only with HA licensed. It always wires the plumbing: the
+            pod IP from the downward API, <code>CODER_CLUSTER_HOST</code> for NATS, and the DERP relay URL
+            (<code>coder/helm/coder/templates/_coder.tpl:95-96</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/helm/coder/templates/_coder.tpl:95-96-->
+<pre><code>- name: CODER_DERP_SERVER_RELAY_URL
+  value: "http://$(KUBE_POD_IP):8080"</code></pre>
+          <p>
+            Mesh traffic between replicas, WireGuard payloads and mesh-key authentication, crosses the pod network over plain
+            HTTP (<a href="../ai-and-project/#D158">D158</a>, class D; still on main). The mesh key itself is mandatory in
+            enterprise, and an empty one aborts boot (<code>coder/enterprise/cli/server.go:66-72</code>).
+            Figure 7 sets two replicas side by side, without and with the <code>high_availability</code> entitlement.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-licence-flips">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">Two replicas without and with the high_availability entitlement</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="Left, unentitled: each replica has its own in-memory coordinator, no DERP mesh and no NATS routes; after the one-minute grace the second replica raises an entitlement error. Right, entitled: both replicas use NewPGCoord over Postgres, mesh DERP over plain http to the pod IP on port 8080, and, if the nats_pubsub experiment is on at the pin, form NATS routes with mTLS from the nats_ca. Replica sync stays on Postgres pubsub. Note: NATS has been the default pubsub since v2.38.0, port 6222 between replicas.">
+                <rect x="20" y="20" width="500" height="250" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="36" y="44">no licence, or a licence without high_availability</text>
+                <rect x="40" y="62" width="200" height="90" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="54" y="84">coderd-1</text>
+                <text class="svg-sub" x="54" y="106">in-memory coordinator</text>
+                <text class="svg-sub" x="54" y="126">its own peers only</text>
+                <rect x="300" y="62" width="200" height="90" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="314" y="84">coderd-2</text>
+                <text class="svg-sub" x="314" y="106">in-memory coordinator</text>
+                <text class="svg-sub" x="314" y="126">its own peers only</text>
+                <text class="svg-sub" x="270" y="172" text-anchor="middle">peers not shared: a client on coderd-2 cannot reach an agent on coderd-1</text>
+                <rect x="40" y="184" width="460" height="36" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="54" y="207">after 1 min: entitlement error, "unable to connect to workspaces"</text>
+                <text class="svg-note" x="40" y="242">NATS: noop CA cache, no routes form</text>
+                <text class="svg-note" x="40" y="262">An --agpl build: no replica manager, no error</text>
+
+                <rect x="560" y="20" width="500" height="250" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="576" y="44">high_availability entitled</text>
+                <rect x="580" y="62" width="200" height="90" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="594" y="84">coderd-1</text>
+                <text class="svg-sub" x="594" y="106">NewPGCoord</text>
+                <text class="svg-sub" x="594" y="126">NATS route, mTLS (if on)</text>
+                <rect x="840" y="62" width="200" height="90" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="854" y="84">coderd-2</text>
+                <text class="svg-sub" x="854" y="106">NewPGCoord</text>
+                <text class="svg-sub" x="854" y="126">NATS route, mTLS (if on)</text>
+                <line x1="780" y1="92" x2="840" y2="92" stroke="#3c6f97" stroke-width="1.2"/>
+                <line x1="780" y1="122" x2="840" y2="122" stroke="#3c6f97" stroke-width="1.2"/>
+                <text class="svg-sub" x="810" y="170" text-anchor="middle">DERP mesh: http://podIP:8080</text>
+                <rect x="580" y="186" width="460" height="34" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-sub" x="594" y="208">Postgres: PG coordinator tables; replica sync on PG pubsub</text>
+                <text class="svg-note" x="580" y="244">At the pin: NATS only with the nats_pubsub experiment</text>
+                <text class="svg-note" x="580" y="262">default since v2.38.0; TCP 6222 between replicas</text>
+                <text class="svg-note" x="20" y="306">Part 3 draws the coordinator itself; this figure keeps the licence view.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The same binary, the same database; the entitlement decides whether replicas share peers. <span class="src">from the
+              code</span>: <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/coderd/coderd.go:1073-1115</code>, <code>license/license.go:686-693</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/helm/coder/templates/_coder.tpl:90-97</code>; the v2.38.0 note is from its release notes.
+            </p>
+          </figure>
+
+          <h3>The licence: an Ed25519 JWT with two expiries</h3>
+          <p>
+            The binary embeds one verification key, id <code>2022-08-12</code>, a raw 32-byte Ed25519 public key
+            (<code>coder/enterprise/coderd/keys/2022-08-12</code>, 32 bytes) <span class="src">from the code</span>. Only <code>EdDSA</code> is accepted, the header must
+            carry <code>kid</code>, and licences must be format version 3 (<code>coder/enterprise/coderd/license/license.go:1006-1041</code>,
+            <code>:1277-1283</code>). Verification is offline. The claims carry two ends
+            (<code>coder/enterprise/coderd/license/license.go:1153-1160</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/coderd/license/license.go:1153-1160-->
+<pre><code>type Claims struct {
+	jwt.RegisteredClaims
+	// LicenseExpires is the end of the legit license term, and the start of the grace period, if
+	// there is one.  The standard JWT claim "exp" (ExpiresAt in jwt.RegisteredClaims, above) is
+	// the end of the grace period (identical to LicenseExpires if there is no grace period).
+	// The reason we use the standard claim for the end of the grace period is that we want JWT
+	// processing libraries to consider the token "valid" until then.
+	LicenseExpires *jwt.NumericDate `json:"license_expires,omitempty"`</code></pre>
+
+          <figure class="figure wide" id="fig-p5-licence-jwt">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">A licence: header, three groups of claims, a timeline with a grace period, and the feature sets</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 300" style="min-width: 700px" role="img" aria-label="Header: alg EdDSA, kid 2022-08-12. Claims: validity iat, nbf, license_expires, exp; identity account_type, account_id, deployment_ids; grants feature_set and features. Timeline: nbf, then entitled until license_expires, then grace period until exp, then invalid. Feature sets: Premium is all boolean features; Enterprise is Premium minus multiple organizations, custom roles and service accounts; limit features user_limit, managed_agent_limit, ai_governance_user_limit and agent_runtime_hours are in neither set.">
+                <rect x="20" y="20" width="200" height="70" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="34" y="42">header</text>
+                <text class="svg-sub" x="34" y="62">alg EdDSA</text>
+                <text class="svg-sub" x="34" y="80">kid 2022-08-12</text>
+                <rect x="240" y="20" width="250" height="70" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-lane" x="254" y="42">validity</text>
+                <text class="svg-sub" x="254" y="62">iat, nbf</text>
+                <text class="svg-sub" x="254" y="80">license_expires, exp</text>
+                <rect x="510" y="20" width="250" height="70" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-lane" x="524" y="42">identity</text>
+                <text class="svg-sub" x="524" y="62">account_type, account_id</text>
+                <text class="svg-sub" x="524" y="80">deployment_ids</text>
+                <rect x="780" y="20" width="280" height="70" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-lane" x="794" y="42">grants</text>
+                <text class="svg-sub" x="794" y="62">feature_set</text>
+                <text class="svg-sub" x="794" y="80">features (limits)</text>
+
+                <line x1="40" y1="140" x2="700" y2="140" stroke="#b8b8b1"/>
+                <rect x="100" y="128" width="320" height="24" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="112" y="145">entitled</text>
+                <rect x="420" y="128" width="180" height="24" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="432" y="145">grace_period</text>
+                <text class="svg-sub" x="100" y="176" text-anchor="middle">nbf</text>
+                <text class="svg-sub" x="420" y="176" text-anchor="middle">license_expires</text>
+                <text class="svg-sub" x="600" y="176" text-anchor="middle">exp</text>
+                <text class="svg-note" x="40" y="206">warnings from 30 d before (7 d for trials)</text>
+
+                <rect x="740" y="112" width="320" height="168" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="756" y="134">Premium: every boolean feature</text>
+                <rect x="756" y="146" width="288" height="56" rx="4" fill="#fff" stroke="#765b98"/>
+                <text class="svg-step" x="770" y="168">Enterprise: Premium minus</text>
+                <text class="svg-sub" x="770" y="188">multi-org, custom roles, svc accts</text>
+                <text class="svg-sub" x="756" y="226">limits, in neither: user_limit,</text>
+                <text class="svg-sub" x="756" y="246">managed_agent_limit, ai_governance_user_limit,</text>
+                <text class="svg-sub" x="756" y="266">agent_runtime_hours</text>
+                <text class="svg-note" x="40" y="250">HA has no on/off flag: if the licence grants it, it is on.</text>
+                <text class="svg-note" x="40" y="276">deployment_ids are checked at upload only.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Features follow a named set, so adding a feature to a set grants it to every existing licence without reissue.
+              <span class="src">from the code</span>: <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/coderd/license/license.go:391-466</code>,
+              <code>:1153-1283</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/codersdk/deployment.go:275-373</code>.
+            </p>
+          </figure>
+
+          <p>
+            Figure 8 draws a whole licence: its header, three groups of claims, the timeline with its grace period, and the feature sets.
+            A licence's <code>feature_set</code> names one of Coder's two paid tiers, Premium or Enterprise. Past
+            <code>license_expires</code> every feature from that licence is in <code>grace_period</code>, and JWT libraries
+            still treat the token as valid until <code>exp</code> (<code>license.go:440-443</code>). Upload masks only the
+            not-yet-valid error, so a renewal can be installed ahead of time (<code>:1258-1267</code>). Many licences can coexist.
+            <code>deployment_ids</code> locking is checked at upload only, not when entitlements are recomputed
+            (<code>coder/enterprise/coderd/licenses.go:112-114</code>; <a href="../ai-and-project/#D164">D164</a>, class D).
+            Inside the per-licence loop, <code>entitlements.Trial = claims.Trial</code> sits under a comment that says "any"
+            trial licence should set it, so the answer depends on which row the query returns last
+            (<code>license.go:437-439</code>; <a href="../ai-and-project/#D155">D155</a>, class A) <span class="src">from the
+            code</span>. Exceeding the seat limit only produces a warning in this path (<code>:822-825</code>). Entitlements are
+            recomputed every 10 minutes, or at once when any replica pokes the <code>licenses</code> channel
+            (<code>coder/enterprise/coderd/coderd.go:76-77</code>, <code>:1466</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>Pubsub: Postgres at the pin, NATS since v2.38.0</h3>
+          <p>
+            At the pin coderd can replace Postgres LISTEN/NOTIFY with an embedded NATS server behind the
+            <code>nats_pubsub</code> experiment. Its cluster token is derived from the database URL
+            (<code>coder/cli/server.go:857-859</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/cli/server.go:857-859-->
+<pre><code>			// Use NATS for pubsub if the experiment is enabled.
+			if experiments.Enabled(codersdk.ExperimentNATSPubsub) {
+				token := fmt.Sprintf("%x", sha256.Sum256([]byte(dbURL)))</code></pre>
+          <p>
+            Every replica pointed at the same database agrees on the token without configuration. Anyone who can read the
+            connection string can compute it too, though such a reader already holds the database itself, and once HA is on the
+            routes also need mTLS certificates from the <code>nats_ca</code> (<a href="../ai-and-project/#D10">D10</a>, class D). NATS routes come from the
+            <code>replicas</code> table's <code>cluster_host</code> and <code>nats_port</code> columns, and replica sync itself
+            must stay on Postgres pubsub, or enterprise coderd refuses to boot (<code>replicasync.go:426-429</code>,
+            <code>coder/enterprise/coderd/coderd.go:758-759</code>). <strong>Beyond the pin:</strong> v2.38.0 (released
+            2026-10-06, before the pin but a newer minor than v2.37.8) made embedded NATS the default between replicas, removed the experiment,
+            added <code>no_nats_pubsub</code> as the opt-out, and requires TCP 6222 both ways between every pair of replicas
+            (<a href="../ai-and-project/#D165">D165</a>, class E). Whether the token derivation survived that switch was not
+            checked. Postgres is still the only <em>external</em> dependency. The pubsub watchdog that exits the server after
+            5 minutes without a heartbeat wraps whichever bus is active (<a href="../control-plane/#p1-boot">Part 1</a>; <a href="../ai-and-project/#D16">D16</a>, class D).
+          </p>
+
+          <h3>How big, and what loads Postgres</h3>
+          <p>
+            Coder publishes its own numbers. Its documented test simulated 2,000 users, workspaces and agents, each agent sending
+            two metadata items every 10 s. coderd's median CPU was 3 vCPU, and Postgres median CPU was 80%, "with a significant
+            portion dedicated to writing workspace agent metadata". The 10k-user reference architecture is 10 coderd replicas at
+            4 vCPU and 12 GB, 600 provisioners, and one 64 vCPU, 240 GB Postgres
+            (<code>coder/docs/admin/infrastructure/scale-testing.md:72-91</code>,
+            <code>validated-architectures/10k-users.md:24-76</code>) <span class="src">from the docs</span>. The lever that
+            reading points to sits in templates: each <code>coder_agent</code> <code>metadata</code> block sets an item and its
+            interval, so items × agents ÷ interval is a write rate you choose
+            (<a href="../agent-and-network/#p3-process">Part 3</a>) <span class="recon">reconstruction</span>. The replicas
+            share nothing but the database, and the bottleneck Coder measures is that database. Running it big means a bigger
+            Postgres.
+          </p>
+
+          <h2 id="p5-records"><span class="secnum">07</span>Audit, connection logs, proxies, and proof at scale</h2>
+          <p>
+            What happened to <code>my-ws</code> is written down twice. The stop at lunch and the start next morning are
+            <code>workspace_build</code> rows in the audit log; the <code>coder ssh</code> session is a row in
+            <code>connection_logs</code>. One log is written per event and strict about its schema, the other is batched and
+            can lose rows. Figure 9 puts them side by side.
+          </p>
+
+          <h3>The audit log: a table checked at init</h3>
+          <p>
+            Every auditable database struct must declare, for every JSON field, one of three actions: <code>track</code>,
+            <code>ignore</code> or <code>secret</code>. A secret field records that it changed but stores zero values for old and
+            new (<code>coder/enterprise/audit/table.go:49-56</code>, <code>diff.go:80-84</code>). At the pin the table covers 38
+            resource types and 441 field declarations: 255 track, 174 ignore, 12 secret
+            (<code>audit_table_count.py</code> → <code>~/coder-ref/lab/results/enterprise-scale/audit_table_count.out</code>)
+            <span class="recon">measured here</span>. The table is checked by reflection when the package loads
+            (<code>coder/enterprise/audit/table.go:646-652</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/audit/table.go:646-652-->
+<pre><code>		jsonTag = strings.TrimSuffix(jsonTag, ",omitempty")
+		if _, ok := fcpy[jsonTag]; !ok {
+			_, _ = fmt.Fprintf(os.Stderr, "ERROR: Audit table entry missing action for field %q in type %q\nPlease update the auditable resource types in: %s\n", d.FieldType.Name, name, self())
+			//nolint:revive
+			os.Exit(1)
+		}
+		delete(fcpy, jsonTag)</code></pre>
+          <p>
+            A new column on any audited struct without an entry makes every enterprise binary exit before it serves anything.
+            That is intended. A developer cannot forget to classify a field, but a stale table is a crash, not a gap
+            (<a href="../ai-and-project/#D159">D159</a>, class D). Most of the 12 secret fields are expected,
+            <code>GitSSHKey.private_key</code>, <code>User.hashed_password</code>, <code>WorkspaceProxy.token_hashed_secret</code>,
+            <code>UserSecret.value</code>; <code>Chat.title</code> is not, "may contain sensitive content", so renaming a chat shows
+            as a change with empty values (<code>table.go:467</code>; <a href="../ai-and-project/#D160">D160</a>, class D).
+            <a href="../ai-and-project/#p6-chats">Part 6</a> owns what chats are.
+          </p>
+          <p>
+            The lunch stop never passes through an HTTP handler. The lifecycle executor starts it with reason
+            <code>autostop</code>, no initiator set, so the workspace owner, and an audit IP of <code>127.0.0.1</code> carried as
+            baggage (<code>coder/coderd/autobuild/lifecycle_executor.go:360-381</code>,
+            <code>coder/coderd/wsbuilder/wsbuilder.go:411-412</code>). The audit row is written when the provisioner job
+            completes, by <code>BackgroundAudit</code>, with the build reason in its extra fields
+            (<code>coder/coderd/provisionerdserver/provisionerdserver.go:2636-2665</code>) <span class="src">from the code</span>.
+            A manual <code>coder stop</code> takes the same path with the caller's IP
+            (<code>coder/coderd/workspacebuilds.go:359</code>). Other HTTP mutations, a template edit or a login, use a deferred
+            commit. Diffs are computed only for status below 400 and for non-login actions; requests
+            with no resource are skipped except login and logout, and requests with no user are dropped
+            (<code>coder/coderd/audit/request.go:526-569</code>). The write happens synchronously in the handler's deferred
+            function, on a fresh <code>context.Background()</code>, so a client that disconnects cannot cancel it
+            (<code>:521</code>, <code>:597</code>) <span class="src">from the code</span>. Enterprise wires a Postgres backend and
+            a slog backend behind a default filter, the store-or-export decision, that keeps everything, and without the <code>audit_log</code> entitlement the
+            auditor is a no-op (<code>coder/enterprise/cli/server.go:75-79</code>, <code>coder/enterprise/coderd/coderd.go:1012-1017</code>).
+          </p>
+
+          <figure class="figure wide" id="fig-p5-two-log-paths">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">Two logs for one workspace: the audit row is written per event, the connection row in a batch</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="Audit path: the lifecycle executor starts the autostop or autostart build with audit IP 127.0.0.1; when the job completes, BackgroundAudit computes the diff through the reflection table of track, ignore and secret, the filter decides store and export, and the row is written to audit_logs and exported to slog synchronously. Connection log path: the coder ssh session calls Upsert, which enqueues to a channel and blocks if it is full; a batcher flushes every 1000 rows or 5 seconds; a failed batch is retried three times at one-second intervals through a retry queue of ten batches; beyond that it is dropped. Both are kept forever by default. Since v2.39.0 connection_logs is rewritten under a lock on upgrade.">
+                <defs>
+                  <marker id="fig-p5-two-log-paths-ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p5-two-log-paths-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="30">audit: autostop / autostart build</text>
+                <rect x="20" y="44" width="180" height="56" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="34" y="68">lifecycle executor</text>
+                <text class="svg-sub" x="34" y="88">autostop, IP 127.0.0.1</text>
+                <rect x="240" y="44" width="220" height="56" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="254" y="68">job done: diff via table</text>
+                <text class="svg-sub" x="254" y="88">track / ignore / secret</text>
+                <rect x="500" y="44" width="180" height="56" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="514" y="68">filter</text>
+                <text class="svg-sub" x="514" y="88">store / export decision</text>
+                <rect x="720" y="44" width="340" height="56" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="734" y="68">audit_logs + slog</text>
+                <text class="svg-sub" x="734" y="88">BackgroundAudit, owner as user</text>
+                <text class="svg-note" x="20" y="124">A manual coder stop: same path, caller's IP. Other HTTP mutations: deferred commit in the handler.</text>
+                <line x1="200" y1="72" x2="236" y2="72" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="460" y1="72" x2="496" y2="72" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="680" y1="72" x2="716" y2="72" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+
+                <text class="svg-lane" x="20" y="150">connection log: coder ssh</text>
+                <rect x="20" y="164" width="180" height="56" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="34" y="188">Upsert</text>
+                <text class="svg-sub" x="34" y="208">blocks if chan full</text>
+                <rect x="240" y="164" width="220" height="56" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="254" y="188">batcher</text>
+                <text class="svg-sub" x="254" y="208">1000 rows or 5 s</text>
+                <rect x="500" y="164" width="180" height="56" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="514" y="188">retry ×3, 1 s</text>
+                <text class="svg-sub" x="514" y="208">queue of 10 batches</text>
+                <rect x="720" y="164" width="340" height="56" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="734" y="188">connection_logs</text>
+                <text class="svg-sub" x="734" y="208">deduplicated by connection ID</text>
+                <line x1="200" y1="192" x2="236" y2="192" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="460" y1="192" x2="496" y2="192" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="680" y1="192" x2="716" y2="192" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-two-log-paths-ak)"/>
+                <line x1="590" y1="220" x2="590" y2="256" stroke="#ad4b43" stroke-width="1.5" marker-end="url(#fig-p5-two-log-paths-ar)"/>
+                <rect x="500" y="260" width="180" height="34" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="514" y="282">dropped</text>
+                <text class="svg-note" x="20" y="282">Both kept forever by default (retention 0).</text>
+                <text class="svg-note" x="720" y="250">v2.39.0: table rewritten under a lock,</text>
+                <text class="svg-note" x="720" y="272">≈50 s per 10M rows; bytes, duration added</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The build's audit row is written when its job completes, with no request involved; the connection row waits for a
+              batch, and a batch that keeps failing is dropped. <span class="src">from the code</span>:
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/autobuild/lifecycle_executor.go:360-381</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/provisionerdserver/provisionerdserver.go:2636-2665</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/audit/table.go:49-652</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/coderd/connectionlog/connectionlog.go:23-202</code>;
+              the v2.39.0 note is from its release notes.
+            </p>
+          </figure>
+
+          <h3>The connection log: batched, and lossy under failure</h3>
+          <p>
+            Since v2.32.0 connection-log writes are batched to avoid lock contention
+            (<code>coder/enterprise/coderd/connectionlog/connectionlog.go:23-44</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/coderd/connectionlog/connectionlog.go:23-44-->
+<pre><code>	defaultBatchSize = 1000
+
+	// defaultFlushInterval is how frequently to flush batched connection
+	// log entries to the database. Five seconds balances near-real-time
+	// audit visibility with write efficiency.
+	defaultFlushInterval = 5 * time.Second
+
+	// retryQueueSize is the capacity of the bounded retry channel.
+	// Failed batches beyond this limit are dropped.
+	retryQueueSize = 10
+
+	// shutdownWriteTimeout bounds how long a final write attempt
+	// can take during shutdown when the batcher context is already
+	// canceled.
+	shutdownWriteTimeout = 10 * time.Second
+
+	// maxRetries is the number of times to retry a failed batch
+	// write before dropping it and moving on.
+	maxRetries = 3
+
+	// retryInterval is the fixed delay between retry attempts.
+	retryInterval = time.Second</code></pre>
+          <p>
+            <code>Upsert</code>'s comment says it "blocks if the internal buffer is full, ensuring no logs are dropped"
+            (<code>:192-194</code>). That holds for enqueueing. A batch whose write fails is retried three times, and once the
+            ten-batch retry queue is full, further failed batches are dropped
+            (<a href="../ai-and-project/#D157">D157</a>, class C; still on main). Connection logging is gated by its own
+            entitlement, exactly like audit (<code>coder/enterprise/coderd/coderd.go:1020-1025</code>). Both logs default to a
+            retention of 0, which means forever; the help suggests at least a year for audit. Only legacy connection rows still in
+            <code>audit_logs</code>, from before v2.25.0, are purged after a hard-coded 90 days
+            (<code>coder/codersdk/deployment.go:4902-4917</code>, <code>coder/coderd/database/dbpurge/dbpurge.go:22-26</code>;
+            <a href="../ai-and-project/#D161">D161</a>, class D) <span class="src">from the code</span>. <strong>Since the pin:</strong> v2.39.0 (2026-11-03) rewrites
+            <code>connection_logs</code> under a lock, about 50 s per 10 million rows by its notes, and adds bytes, duration and a
+            client session ID (<a href="../ai-and-project/#D166">D166</a>, class E).
+          </p>
+
+          <h3>Workspace proxies are replica rows</h3>
+          <p>
+            A workspace proxy, a regional relay for app and terminal traffic, is a separate process that registers with coderd on start, with a fresh replica UUID each boot, and
+            takes the DERP mesh key from the response (<code>coder/enterprise/wsproxy/wsproxy.go:268-290</code>). coderd upserts it
+            as a non-primary row in the same <code>replicas</code> table (<code>coder/enterprise/coderd/workspaceproxy.go:669-690</code>).
+            Re-registration runs every 5 s, and a proxy that keeps failing it kills itself with <code>Logger.Fatal</code>
+            (<code>wsproxy.go:622-623</code>); the interval, the give-up rule and the comment that disagrees with them are in
+            <a href="../using-a-workspace/#p4-code-server-proxies">Part 4</a> (<a href="../ai-and-project/#D106">D106</a>, class C). Every registration triggers a pubsub publish and a synchronous replica sync on the handling coderd, so each
+            proxy replica causes a full sync every 5 s (<code>workspaceproxy.go:712-719</code>;
+            <a href="../ai-and-project/#D162">D162</a>, class D; cost at scale not measured) <span class="src">from the code</span>.
+            Proxy apps and their tokens are
+            <a href="../using-a-workspace/#p4-code-server-proxies">Part 4</a>'s.
+          </p>
+
+          <h3>Metrics, support bundles, and Coder's own load tests</h3>
+          <p>
+            coderd's Prometheus endpoint is off by default and binds to localhost when enabled; the Helm chart binds
+            <code>0.0.0.0:2112</code> (<code>coder/codersdk/deployment.go:2621-2633</code>, <code>coder/helm/coder/templates/_coder.tpl:64-69</code>) <span class="src">from the code</span>.
+            The tree defines 126 metrics in the <code>coderd</code> namespace across 31 non-test files
+            (<code>count_metrics.sh</code> → <code>count_metrics.out</code>) <span class="recon">measured here</span>. This
+            workspace's agent listens on 127.0.0.1 for pprof (6060), Prometheus (2112, 162 metric families, mostly tailscale
+            internals) and a debug server (2113), and it computed a stats report every 30.0 s over 1,430 reports
+            (<code>live_agent_metrics.out</code>, <code>live_agent_stats.out</code>) <span class="recon">observed here</span>, on
+            the v2.36.4 agent, older than the pin.
+          </p>
+          <p>
+            <code>coder support bundle</code> collects deployment config, health, licences, network debug, one workspace and
+            agent, logs, a template and pprof. Redaction blanks only agent environment values; build parameters, build logs and
+            the full template source go in verbatim (<code>coder/support/support.go:1284-1289</code>,
+            <code>coder/cli/support.go:482</code>, <code>:561-562</code>; <a href="../ai-and-project/#D163">D163</a>, class D) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <code>coder exp scaletest</code> has 15 subcommands, plus an enterprise <code>agentfake</code> that runs fake agents in
+            process (<code>coder/cli/exp_scaletest.go:60-75</code>) <span class="src">from the code</span>; Coder's scale-utility doc drives it (<code>coder/docs/admin/infrastructure/scale-utility.md:57-61</code>) <span class="src">from the docs</span>. <a href="../ai-and-project/#p6-gateway">Part 6</a> picks up the licensed AI Gateway.
+          </p>
+
+          <h3>If you run it</h3>
+          <p>
+            Operator notes, with the release that changes each, as of 10 December 2026:
+          </p>
+          <table>
+            <thead><tr><th>What bites</th><th>Act</th><th>Fixed in</th></tr></thead>
+            <tbody>
+              <tr><td><code>--disable-password-auth</code> blocks owners too</td><td>keep <code>create-admin-user</code> at hand (<a href="../ai-and-project/#D140">D140</a>)</td><td>help text on main only</td></tr>
+              <tr><td>the <code>coder login</code> key never expires if used weekly</td><td>prefer <code>coder tokens create</code>; prune keys (<a href="../ai-and-project/#D141">D141</a>)</td><td>still on main</td></tr>
+              <tr><td>OAuth2 provider tokens are <code>coder:all</code></td><td>upgrade (<a href="../ai-and-project/#D143">D143</a>)</td><td>admin scope limits v2.38.0</td></tr>
+              <tr><td>group sync drops hand-added groups; cross-org add</td><td>manage groups in the IdP (<a href="../ai-and-project/#D145">D145</a>, <a href="../ai-and-project/#D144">D144</a>)</td><td>cross-org: v2.37.10</td></tr>
+              <tr><td>a bad roles claim locks out every OIDC user</td><td>keep a password owner (<a href="../ai-and-project/#D146">D146</a>)</td><td>still on main</td></tr>
+              <tr><td>IdP tokens in <code>user_links</code> are plaintext without dbcrypt</td><td>configure dbcrypt (<a href="#p5-login">§03</a>)</td><td>by design</td></tr>
+              <tr><td>first-user race</td><td>upgrade (<a href="../ai-and-project/#D153">D153</a>)</td><td>v2.37.15</td></tr>
+              <tr><td>HA needs the licence, not only shared Postgres</td><td>one replica unless entitled (<a href="../ai-and-project/#D156">D156</a>)</td><td>doc drift, open</td></tr>
+              <tr><td>mesh traffic is plain HTTP; NATS needs TCP 6222</td><td>network policy between pods (<a href="../ai-and-project/#D158">D158</a>, <a href="../ai-and-project/#D165">D165</a>)</td><td>6222: v2.38.0</td></tr>
+              <tr><td>both logs kept forever</td><td><code>--audit-logs-retention</code>, <code>--connection-logs-retention</code> (<a href="../ai-and-project/#D161">D161</a>)</td><td>table rewrite at v2.39.0</td></tr>
+              <tr><td>support bundles carry template source and parameters</td><td>read before sharing (<a href="../ai-and-project/#D163">D163</a>)</td><td>still on main</td></tr>
+              <tr><td>agent token can fetch the owner's git tokens</td><td><code>api_key_scope = "no_user_data"</code> (<a href="../ai-and-project/#D90">D90</a>)</td><td>by design</td></tr>
+            </tbody>
+          </table>
+
+          <h2 id="p5-sources"><span class="secnum">08</span>Sources</h2>
+          <p>
+            <strong>Code.</strong> <code>coder/coder</code> at v2.37.8 (<code>7ac93cffea82</code>, 2026-10-28), with its Helm chart and
+            docs; <code>terraform-provider-coder</code> v2.19.0 (<code>fd21951c</code>) for one attribute in §05. The collection's
+            other pins, <code>envbuilder</code> v1.3.0 and <code>code-server</code> v4.144.0, are not cited here. "On main" means
+            <code>eba39ae25209</code>, fetched 30 October 2026.
+          </p>
+          <p>
+            <strong>Measurements.</strong> Under <code>~/coder-ref/lab/results/</code>: <code>identity-auth/</code>
+            (<code>count.py</code> → <code>count.out</code>; <code>envnames.sh</code> → <code>envnames.out</code>, names only;
+            <code>metrics-auth-names.out</code>), and <code>enterprise-scale/</code> (<code>audit_table_count.py</code>,
+            <code>count_metrics.sh</code>, <code>live_agent_metrics.out</code>, <code>live_agent_stats.out</code>). Not published.
+          </p>
+          <p>
+            <strong>Advisories and releases.</strong> GHSA-x3gf-xv6p-56hf, GHSA-5hmg-j55q-cx5p and GHSA-x9fv-q3m2-9q9h; notes
+            v2.37.10, v2.37.15, v2.38.0, v2.39.0 and v2.40.0, from the freshness pass of 10 December 2026.
+          </p>
+          <p>
+            <strong>To check with a running v2.37.8</strong> (docker-compose install, a logged-in CLI; <em>Premium</em> needs a
+            licence):
+          </p>
+<pre><code># §02: the coder login key slides (run twice, more than an hour apart, with CLI use between)
+docker compose exec database psql -U coder -c "select id, login_type, lifetime_seconds, expires_at from api_keys"
+# §03: the first-user race: ONLY on a throwaway instance with a fresh volume
+curl -X POST $CODER_URL/api/v2/users/first -d '{…}' &amp; curl -X POST $CODER_URL/api/v2/users/first -d '{…}'
+# §03: are IdP tokens stored unencrypted? (NULL key id = plaintext)
+docker compose exec database psql -U coder -c "select count(*) filter (where oauth_access_token_key_id is null) from user_links"
+# §06 (HA licence, v2.38+): from one replica's pod, reach the other's NATS port
+nc -zv &lt;other-replica-ip&gt; 6222
+# §07: support bundle contents
+coder support bundle my-ws -y -o b.zip &amp;&amp; unzip -p b.zip workspace/parameters.json</code></pre>
+          <p class="footnote">
+            <strong>Provenance.</strong> Sourced: every code fact is read in the pinned tree and cited by path and line; the
+            excerpts were regenerated from it by a script; counts come from the scripts named above; scale figures come from
+            Coder's own docs. The author's: the selection, the figures, the worked examples and the sequences, which are
+            reconstructions. Not verified: no coderd, Postgres,
+            Terraform, Helm or Go code ran, and no login, token, OIDC, licence or audit traffic was captured; the only live
+            process seen is this workspace's v2.36.4 agent, older than the pin, and of its environment only variable names were read, never their values. Also
+            not verified: inline IdP refresh under <code>--disable-session-expiry-refresh</code>, post-pin OAuth2 scope checks,
+            the first-user race, proxy registration cost, the NATS token after v2.38.0, login rate limits, OIDC redirect-host
+            hardening, seat-limit behaviour, ephemeral parameters in bundles, the published Helm chart version, and whether a
+            given deployment runs dbcrypt. Nothing was reported upstream.
+          </p>
+        </section>
+      </article>

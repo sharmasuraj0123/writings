@@ -1,0 +1,186 @@
+          <h2 id="p2-envelope-session"><span class="secnum">{{S}}</span>The envelope and the Session</h2>
+          <p>
+            A claim returns a row. Before the daemon gets anything, coderd turns that row into an <code>AcquiredJob</code>:
+            an envelope holding everything Terraform will see. The daemon then drives one session with the Terraform
+            provisioner in a fixed order and reports back every five seconds.
+          </p>
+          <h3>What goes in the envelope</h3>
+          <p>
+            The workspace's entire Terraform state travels inside <code>AcquiredJob</code> as raw bytes
+            (<code>coder/provisionerd/proto/provisionerd.proto:23</code>) <span class="src">from the code</span>. There is no
+            Terraform backend; coderd is the state store, and <a href="#p2-terraform">§05</a> follows those bytes round
+            trip. dRPC messages are capped at 4 MiB, a compile-time constant set as the reader's maximum buffer, not a flag
+            (<code>coder/codersdk/drpcsdk/transport.go:18-35</code>). Large Init results are split into 2 MiB chunks, but the
+            state field is not. What an over-cap envelope does is decided inside the <code>storj.io/drpc</code> library,
+            which was not read, and how close real states get to the cap was not measured; both are open in
+            <a href="#p2-sources">Sources</a>.
+          </p>
+          <p>
+            For a workspace build, coderd also fills in fresh credentials. Every START mints a new API key for the owner,
+            named <code>&lt;owner-id&gt;_&lt;workspace-id&gt;_session_token</code>, deleting the previous one; STOP and DELETE
+            delete it (<code>coder/coderd/provisionerdserver/provisionerdserver.go:744-756</code>, <code>:3292-3333</code>).
+            It gets the default scope, <code>coder:all</code>, and the lifetime
+            <code>--max-token-lifetime</code>, about 100 years by default (<code>:3305-3311</code>;
+            <code>coder/coderd/apikey/apikey.go:78-95</code>; <code>coder/codersdk/deployment.go:3456-3463</code>)
+            <span class="src">from the code</span>. A template that writes it into a resource leaves a full owner
+            credential there until the next build.
+            <a href="../identity-and-scale/#p5-tokens">Part 5</a> reads the <code>api_keys</code> row such a key is.
+            If OIDC is configured, coderd refreshes the owner's OIDC access token and ships it with every build.
+            External-auth links are refreshed too, and invalid ones are skipped without a word (<code>:734-742</code>,
+            <code>:840-852</code>). On a prebuild claim, coderd re-sends the agent tokens from build 1, so a token baked
+            into an immutable VM or container attribute does not force a replacement (<code>:872-897</code>). The job's
+            metadata carries 25 fields, among them the owner's SSH key pair and a task prompt (<code>:911-939</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            The envelope's shape is versioned as the provisionerd API, 1.18 at the pin; the <code>user_secrets</code> fields
+            1.17 added lived four weeks, v2.33.0 to v2.34.0 (<code>coder/provisionerd/proto/version.go:89-98</code>;
+            <a href="../ai-and-project/#D78">D78</a>, class E).
+          </p>
+          <h3>One job, one Session, one order</h3>
+          <p>
+            A daemon runs at most one job at a time. Its loop acquires, builds a single runner, calls <code>Run()</code>
+            synchronously and loops (<code>coder/provisionerd/provisionerd.go:405-438</code>). The protocol between the
+            daemon and the Terraform provisioner is not a set of calls but one bidirectional dRPC stream,
+            <code>Provisioner.Session</code>. Config comes first; the only legal orders after it are Init→Parse,
+            Init→Plan→Graph and Init→Plan→Apply→Graph (<code>coder/provisionersdk/proto/provisioner.proto:579-604</code>).
+            The SDK kills the stream on any other order, except that Graph needs only Init
+            (<code>coder/provisionersdk/session.go:99-166</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            For a build the runner picks the apply stage's name and whether to commit quota from the transition. The
+            excerpt is <code>coder/provisionerd/runner/runner.go:888-901</code>:
+          </p>
+<pre><code>	var (
+		applyStage  string
+		commitQuota bool
+	)
+	switch r.job.GetWorkspaceBuild().Metadata.WorkspaceTransition {
+	case sdkproto.WorkspaceTransition_START:
+		applyStage = "Starting workspace"
+		commitQuota = true
+	case sdkproto.WorkspaceTransition_STOP:
+		applyStage = "Stopping workspace"
+		commitQuota = true
+	case sdkproto.WorkspaceTransition_DESTROY:
+		applyStage = "Destroying workspace"
+	}</code></pre>
+          <p>
+            So a build is Init, Plan, CommitQuota for START and STOP only, Apply, then Graph; a delete never commits quota.
+            A cached modules file, if named, is fetched from coderd before Init (<code>:916-929</code>). On a graph failure the runner's warning log
+            prints the wrong error; the job carries the right one (<a href="../ai-and-project/#D47">D47</a>, class A,
+            cosmetic).
+          </p>
+          <h3>The scratch directory</h3>
+          <p>
+            Each session gets a fresh UUID and its own directory, <code>&lt;workdir&gt;/Session&lt;uuid&gt;</code>, removed
+            when it ends; directories older than seven days are swept when the next session starts
+            (<code>coder/provisionersdk/session.go:29-59</code>). The template tar is extracted into it. Non-local paths are
+            refused. But only directories and regular files are written: symlinks and hardlinks fall
+            through the switch and are skipped silently (<a href="../ai-and-project/#D57">D57</a>, class D). And each file is
+            copied with a 10 MiB limit. The excerpt is <code>coder/provisionersdk/tfpath/tfpath.go:160-166</code>:
+          </p>
+<pre><code>			hash := crc32.NewIEEE()
+			hashReader := io.TeeReader(reader, hash)
+			// Max file size of 10MiB.
+			size, err := io.CopyN(file, hashReader, 10&lt;&lt;20)
+			if xerrors.Is(err, io.EOF) {
+				err = nil
+			}</code></pre>
+          <p>
+            <code>io.CopyN</code> returns no error once it has copied <i>n</i> bytes, and the extractor never compares
+            against the header's size. A template file larger than 10 MiB is truncated at 10 MiB with no error
+            (<a href="../ai-and-project/#D42">D42</a>, class A, still on main). Not reproduced here.
+          </p>
+          <h3>The heartbeat is the cancel channel</h3>
+          <p>
+            While the session runs, the runner calls <code>UpdateJob</code> every 5 seconds. Each call flushes the logs
+            buffered since the last one and reads back one boolean, <code>Canceled</code>.
+            Each call has a 30-second timeout, and a failed call fails the job rather than retrying
+            (<code>coder/provisionerd/provisionerd.go:76-84</code>; <code>runner.go:352-353</code>, <code>:487-494</code>)
+            <span class="src">from the code</span>. coderd has no other way to tell a daemon to stop. The excerpt is
+            <code>coder/provisionerd/runner/runner.go:496-510</code>:
+          </p>
+<pre><code>		if !resp.Canceled {
+			ticker.Reset(r.updateInterval)
+			continue
+		}
+		r.logger.Info(ctx, "attempting graceful cancellation")
+		r.Cancel()
+		// Mark the job as failed after a minute of pending cancellation.
+		timer := time.NewTimer(r.forceCancelInterval)
+		select {
+		case &lt;-timer.C:
+			r.logger.Debug(ctx, "cancel timed out")
+			err := r.Fail(ctx, r.failedJobf("Cancel timed out"))
+			if err != nil {
+				r.logger.Warn(ctx, "failed to call FailJob", slog.Error(err))
+			}</code></pre>
+          <p>
+            The comment says "a minute"; <code>forceCancelInterval</code> defaults to 10 minutes. That drift is one of four
+            stale comments in this path; the others are a sort called descending that is ascending, an Init error that says
+            "plan response too large", and a Graph rule the SDK does not enforce
+            (<a href="../ai-and-project/#D51">D51</a>, class C). Figure
+            {{fig-p2-cancel-clock}} draws the timers. <code>r.Cancel()</code> reaches Terraform as SIGINT. If
+            Terraform has not exited three minutes later, the provisioner kills it. coderd's reaper treats a running job
+            with no update for five minutes as hung, and a pending job untouched for 30 minutes as dead, at most ten per run
+            (<code>coder/coderd/jobreaper/detector.go:20-40</code>). That clock runs from the job's last update, not from the
+            cancel. After <code>Canceled</code> comes back, the heartbeat goroutine sits in the wait above; only log flushes
+            still call <code>UpdateJob</code>
+            (<code>runner.go:473-520</code>, <code>:1159-1176</code>) <span class="recon">reconstruction</span>. A quiet
+            Terraform is therefore killed at three minutes, before the reaper's five would call the job hung.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-cancel-clock">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Cancelling a build: four clocks, from the next heartbeat to the reaper</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 360" style="min-width: 700px" role="img" aria-label="A timeline from the moment a cancel is requested, with a separate inset for the reaper. Lane 1, daemon heartbeat: UpdateJob every 5 seconds; the first one after the request returns Canceled true, and then the ticker stops. Lane 2, terraform: SIGINT at that heartbeat, a kill 3 minutes later if it has not exited. Lane 3, runner: if the job has not finished 10 minutes after cancel began, FailJob with Cancel timed out. A separate inset, coderd reaper, measured from the job's last update rather than from the cancel: a running job with no update for 5 minutes is hung, a pending job untouched for 30 minutes is dead. The axis is not to scale.">
+                <defs>
+                  <marker id="fig-p2-cancel-clock-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="62" class="svg-lane">HEARTBEAT</text>
+                <text x="20" y="126" class="svg-lane">TERRAFORM</text>
+                <text x="20" y="190" class="svg-lane">RUNNER</text>
+                <line x1="130" y1="226" x2="1070" y2="226" stroke="#252525" stroke-width="1.2"/>
+                <line x1="170" y1="40" x2="170" y2="232" stroke="#ad4b43" stroke-width="1.2" stroke-dasharray="4 3"/>
+                <text x="176" y="34" class="svg-sub">cancel requested</text>
+                <text x="164" y="246" class="svg-sub">0</text>
+                <text x="222" y="246" class="svg-sub">≤ 5 s</text>
+                <text x="504" y="246" class="svg-sub">+3 min</text>
+                <text x="796" y="246" class="svg-sub">+10 min</text>
+                <text x="880" y="246" class="svg-note">from the request; not to scale</text>
+                <line x1="130" y1="58" x2="230" y2="58" stroke="#deded9" stroke-width="1"/>
+                <circle cx="134" cy="58" r="5" fill="#3c6f97"/>
+                <circle cx="152" cy="58" r="5" fill="#3c6f97"/>
+                <circle cx="230" cy="58" r="6" fill="#ad4b43"/>
+                <text x="246" y="54" class="svg-sub">UpdateJob returns Canceled: true</text>
+                <text x="246" y="74" class="svg-sub">then the 5 s ticker stops; only log flushes still call UpdateJob</text>
+                <line x1="230" y1="64" x2="230" y2="112" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p2-cancel-clock-ctl)"/>
+                <rect x="230" y="110" width="290" height="24" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="240" y="126" class="svg-sub">SIGINT, graceful</text>
+                <rect x="520" y="110" width="12" height="24" fill="#ad4b43"/>
+                <text x="540" y="126" class="svg-sub">kill if still running</text>
+                <rect x="230" y="174" width="590" height="24" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="240" y="190" class="svg-sub">waits for Terraform to return</text>
+                <rect x="820" y="174" width="12" height="24" fill="#ad4b43"/>
+                <text x="840" y="190" class="svg-sub">FailJob</text>
+                <text x="840" y="206" class="svg-sub">"Cancel timed out"</text>
+                <rect x="20" y="272" width="1060" height="78" rx="6" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="5 3"/>
+                <text x="34" y="294" class="svg-lane">REAPER, A SEPARATE CLOCK: TIME SINCE THE JOB'S LAST UPDATE</text>
+                <rect x="34" y="310" width="12" height="24" fill="#ad4b43"/>
+                <text x="56" y="327" class="svg-sub">RUNNING job, no update for 5 min: hung, terminated</text>
+                <rect x="560" y="310" width="12" height="24" fill="#ad4b43"/>
+                <text x="582" y="327" class="svg-sub">PENDING job untouched for 30 min: dead (no cancel)</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The daemon learns of a cancel only by asking, so the first step can take up to one heartbeat. Terraform gets
+              three minutes to stop, the runner ten. The reaper keeps its own clock, from the last update: its five-minute
+              rule catches a daemon that vanished, and the three-minute kill sits below it because the heartbeat stops once
+              the cancel is seen. Timers <span class="src">from the code</span>; the
+              layout is a <span class="recon">reconstruction</span>.
+            </p>
+          </figure>

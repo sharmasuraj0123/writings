@@ -1,0 +1,255 @@
+          <h2 id="p4-notify"><span class="secnum">{{S}}</span>The reminder: a second Postgres work queue</h2>
+          <p>
+            Will the developer get the lunch reminder, and through what? Out of the box only the dashboard's inbox bell rings.
+            Mail or a webhook needs an SMTP smarthost or a webhook URL <em>and</em> the method set to match, and a user who opts
+            out of the template silences both. Underneath, "Your workspace will stop soon" is a row. It is fanned out per delivery method when it is enqueued, filtered by a
+            trigger and a daily dedupe index, leased with <code>SKIP LOCKED</code> by whichever replica polls first, rendered at
+            dispatch and delivered at least once. Its countdown is frozen at enqueue. The pattern is the job queue of
+            <a href="../provisioning/#p2-queue">Part 2</a> again, with a lease instead of a claim.
+          </p>
+          <h3>When it is enqueued</h3>
+          <p>
+            The reminder is opt-in per template: <code>time_til_autostop_notify</code>, in nanoseconds, with 0 meaning off. The
+            build row carries an idempotence marker, <code>notified_autostop_deadline</code> (migration 000528, v2.35.0). The
+            executor's sixth arm finds builds inside the lead window. The reminder is skipped only if the user was active in the
+            last 15 minutes <em>and</em> activity bumping is on <em>and</em> <code>max_deadline</code> does not trap the stop
+            inside the window; in other words, only when a bump could still save the workspace
+            (<code>lifecycle_executor.go:609</code>, <code>:643-655</code>). In the running example the developer left at 11:30,
+            so the 12:00 tick reminds <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            The marker is stamped inside the executor's transaction, and the send happens after commit. The excerpt is
+            <code>coder/coderd/autobuild/lifecycle_executor.go:560-576</code>:
+          </p>
+<pre><code>				if shouldRemind {
+					// At-most-once: the marker is already committed, so a failed
+					// enqueue only logs (no retry).
+					if _, err := e.notificationsEnqueuer.Enqueue(
+						e.ctx,
+						ws.OwnerID,
+						notifications.TemplateWorkspaceAutostopReminder,
+						map[string]string{
+							"workspace":       ws.Name,
+							"timeTilShutdown": humanize.Time(reminderDeadline),
+						},
+						"lifecycle_executor",
+						// Associate this notification with all the related entities.
+						ws.ID, ws.OwnerID, ws.TemplateID, ws.OrganizationID,
+					); err != nil {
+						log.Warn(e.ctx, "failed to notify of upcoming workspace autostop", slog.F("build_id", reminderBuildID), slog.Error(err))
+					}</code></pre>
+          <p>
+            Two consequences follow. The enqueue is at-most-once per deadline: a failed enqueue only logs. And
+            <code>timeTilShutdown</code> is a <code>humanize.Time</code> string, "30 minutes from now", computed now and stored in
+            the payload. Title and body are rendered later, at dispatch, but the label is already text
+            (<code>coder/coderd/notifications/enqueuer.go:200-205</code>). An SMTP retry five or twenty minutes later still says
+            "30 minutes from now", and may arrive after the stop (<a href="../ai-and-project/#D127">D127</a>, class D). A
+            deadline change re-arms the marker <span class="src">from the code</span>.
+          </p>
+          <h3>From one call to zero, one or two rows</h3>
+          <p>
+            <code>EnqueueWithData</code> loads one metadata row joining the template and the user, then builds a versioned JSON
+            payload: template, recipient ID, email, name and username, labels, targets and actions
+            (<code>enqueuer.go:84-91</code>, <code>:181-212</code>). Then it picks methods. The excerpt is
+            <code>coder/coderd/notifications/enqueuer.go:104-116</code>:
+          </p>
+<pre><code>	methods := []database.NotificationMethod{}
+	if metadata.CustomMethod.Valid {
+		methods = append(methods, metadata.CustomMethod.NotificationMethod)
+	} else if s.defaultEnabled {
+		methods = append(methods, s.defaultMethod)
+	}
+
+	// All the enqueued messages are enqueued both on the dispatch method set by the user (or default one) and the inbox.
+	// As the inbox is not configurable per the user and is always enabled, we always enqueue the message on the inbox.
+	// The logic is done here in order to have two completely separated processing and retries are handled separately.
+	if !slices.Contains(methods, database.NotificationMethodInbox) &amp;&amp; s.inboxEnabled {
+		methods = append(methods, database.NotificationMethodInbox)
+	}</code></pre>
+          <p>
+            "Default enabled" means only that an SMTP smarthost or a webhook endpoint is set, whichever method is chosen
+            (<code>coder/codersdk/deployment.go:1348-1350</code>). Set
+            only a webhook URL and leave the method at its default, <code>smtp</code>, and every message gets an <code>smtp</code>
+            row that fails smarthost validation straight to <code>permanent_failure</code>
+            (<a href="../ai-and-project/#D130">D130</a>, class D) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Each row then passes two gates in the database. A <code>BEFORE INSERT</code> trigger fails the insert if the user
+            disabled the template, and it ignores <code>method</code>, so an opt-out blocks the inbox row too
+            (<code>coder/coderd/database/dump.sql:1142-1168</code>; <a href="../ai-and-project/#D132">D132</a>, class D). The
+            enqueuer recognises that failure by substring and skips it at debug level. Then a unique index over an MD5 of
+            template, user, method, payload, targets and the UTC day swallows duplicates, also silently (<code>:154-168</code>;
+            migration 000245). Here is the plausible bug. The payload has no timestamp, and go-humanize v1.0.1 truncates to
+            whole minutes. If the developer extends the workspace after the first reminder and re-enters the window the same UTC
+            day, the second reminder hashes identically and is dropped, while the marker is stamped as if it had been sent
+            (<a href="../ai-and-project/#D124">D124</a>, class A, plausible; not reproduced) <span class="src">from the code</span>.
+          </p>
+          <h3>Lease, dispatch, write back</h3>
+          <p>
+            Every replica runs one notification manager; there is no leader (<code>coder/cli/server.go:1128-1143</code>). Its
+            notifier polls rather than listens: every 15 s it checks a deployment-wide pause flag and fetches one batch, and an
+            upstream TODO suggests a pubsub doorbell instead (<code>coder/coderd/notifications/notifier.go:97-115</code>;
+            <a href="../ai-and-project/#D135">D135</a>, class D). The fetch is one <code>UPDATE … WHERE id IN (SELECT …)</code>.
+            It takes pending, temporarily failed and lease-expired rows, oldest first; the
+            line that keeps two replicas apart is at <code>coder/coderd/database/queries/notifications.sql:74-78</code>:
+          </p>
+<pre><code>                         ORDER BY nm.created_at ASC
+                                  -- Ensure that multiple concurrent readers cannot retrieve the same rows
+                             FOR UPDATE OF nm
+                                 SKIP LOCKED
+                         LIMIT sqlc.arg('count'))</code></pre>
+          <p>
+            Up to 20 such rows become <code>leased</code> for two minutes. Each is dispatched on its own goroutine under a one-minute timeout, and the manager refuses to start unless
+            that timeout is shorter than the lease. Results go into buffered channels and are written back in at most two bulk
+            <code>UPDATE</code>s every 2 s (<code>manager.go:86-91</code>, <code>:314-343</code>). A crash between a send and
+            that write-back lets the lease expire, and the message is sent again. That is the stated trade-off: delivery is
+            at-least-once while the executor's enqueue is at-most-once, each true at its own layer
+            (<a href="../ai-and-project/#D131">D131</a>, class D). At the pin a late ticker callback could even fetch one more
+            batch after a graceful stop; main fixed that on 2026-11-24 (<a href="../ai-and-project/#D136">D136</a>, class B).
+            Figure {{fig-p4-reminder-to-bell}} follows the running example's row end to end <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-reminder-to-bell">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The 12:00 reminder: one Enqueue call, two rows, two gates, a lease, then the bell or the mailbox</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 460" style="min-width: 700px" role="img" aria-label="The executor transaction stamps notified_autostop_deadline and commits; after commit Enqueue loads metadata and writes one row for the admin-set or default method if configured, plus an inbox row. Each passes a BEFORE INSERT preference trigger and a daily MD5 dedupe index, which swallows a re-armed reminder. Every 15 seconds a replica leases up to 20 rows for 2 minutes with SKIP LOCKED, renders at dispatch, and sends: the inbox row is inserted and published on inbox_notification:owner channel to the dashboard bell; the SMTP row is mailed, with retries every 5 minutes up to 4 more times still saying 30 minutes from now.">
+                <defs>
+                  <marker id="fig-p4-reminder-to-bell-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-reminder-to-bell-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p4-reminder-to-bell-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">ENQUEUE (EXECUTOR, 12:00 TICK)</text>
+                <rect x="20" y="36" width="230" height="62" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="32" y="58" class="svg-step">executor tx commits</text>
+                <text x="32" y="78" class="svg-sub">notified_autostop_deadline</text>
+                <path d="M250,67 L286,67" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-reminder-to-bell-ctl)"/>
+                <rect x="290" y="36" width="250" height="62" rx="6" fill="#ffffff" stroke="#252525"/>
+                <text x="302" y="58" class="svg-step">Enqueue, after commit</text>
+                <text x="302" y="78" class="svg-sub">"30 minutes from now" frozen</text>
+                <path d="M415,98 L415,118 L160,118 L160,136" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-reminder-to-bell-ctl)"/>
+                <path d="M415,118 L680,118 L680,136" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-reminder-to-bell-ctl)"/>
+                <rect x="20" y="140" width="290" height="50" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="162" class="svg-step">row: smtp (or webhook)</text>
+                <text x="32" y="180" class="svg-sub">only if a smarthost or URL is set</text>
+                <rect x="540" y="140" width="290" height="50" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="552" y="162" class="svg-step">row: inbox</text>
+                <text x="552" y="180" class="svg-sub">whenever Inbox is enabled</text>
+                <rect x="20" y="206" width="810" height="40" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="32" y="231" class="svg-sub">gate 1: BEFORE INSERT trigger, user opt-out (ignores method)</text>
+                <text x="470" y="231" class="svg-sub">gate 2: MD5 dedupe index, per UTC day</text>
+                <rect x="850" y="140" width="230" height="106" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="862" y="162" class="svg-step">re-armed, same day</text>
+                <text x="862" y="182" class="svg-sub">same payload, same hash</text>
+                <text x="862" y="200" class="svg-sub">insert swallowed (D124)</text>
+                <text x="862" y="218" class="svg-sub">marker already stamped</text>
+
+                <text x="20" y="282" class="svg-lane">DELIVER (ANY REPLICA)</text>
+                <rect x="20" y="294" width="330" height="62" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="32" y="316" class="svg-step">poll every 15 s, lease 20 for 2 min</text>
+                <text x="32" y="336" class="svg-sub">FOR UPDATE OF nm SKIP LOCKED</text>
+                <path d="M350,325 L386,325" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-reminder-to-bell-ctl)"/>
+                <rect x="390" y="294" width="230" height="62" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="402" y="316" class="svg-step">render at dispatch</text>
+                <text x="402" y="336" class="svg-sub">text/template, 1 min timeout</text>
+                <path d="M620,310 L656,310" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-reminder-to-bell-data)"/>
+                <path d="M620,342 L656,388" stroke="#3c6f97" stroke-width="1.5" marker-end="url(#fig-p4-reminder-to-bell-data)"/>
+                <rect x="660" y="284" width="420" height="52" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="672" y="306" class="svg-step">inbox: INSERT, publish, dashboard bell</text>
+                <text x="672" y="324" class="svg-sub">inbox_notification:owner:&lt;user&gt;</text>
+                <rect x="660" y="356" width="420" height="68" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="672" y="378" class="svg-step">smtp: "Your workspace "my-ws" will stop soon"</text>
+                <text x="672" y="398" class="svg-sub">retry every 5 min, 5 attempts in all</text>
+                <text x="672" y="414" class="svg-sub">each retry still says "30 minutes from now"</text>
+                <path d="M185,356 L185,384 L380,384" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p4-reminder-to-bell-state)"/>
+                <text x="200" y="404" class="svg-sub">results: bulk UPDATE every 2 s</text>
+                <text x="20" y="446" class="svg-note">Mechanism from the code; the subject line follows Coder's golden file with the example's name. Nothing was sent here.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              The reminder crosses two queues' worth of rules: at-most-once into the table, at-least-once out of it. The rows
+              retry independently, so the bell can ring while the mail is still failing, and an opt-out silences both.
+              <span class="src">from the code</span>
+            </p>
+          </figure>
+
+          <h3>How a row ends</h3>
+          <p>
+            Retries are fixed, not exponential: five attempts at five-minute intervals by default
+            (<code>notifications.sql:98-115</code>; <code>deployment.go:4188-4268</code>). The manager maps a retryable error to
+            <code>temporary_failure</code> and anything else to <code>permanent_failure</code>; a message whose template the user
+            disabled after enqueue becomes <code>inhibited</code> (<code>manager.go:283-299</code>). Figure
+            {{fig-p4-notification-states}} draws the states. Several edges surprise:
+          </p>
+          <ul>
+            <li>Inbox errors are never retried, and a crash re-lease re-inserts the same key, fails and marks a delivered
+              message <code>permanent_failure</code> (<a href="../ai-and-project/#D128">D128</a>, class A, plausible).</li>
+            <li>Webhooks retry any final status of 300 or more (redirects are followed first), carry the user's email and are
+              unsigned (<code>dispatch/webhook.go:57</code>, <code>:104-126</code>; <a href="../ai-and-project/#D129">D129</a>, class D).</li>
+            <li>An opt-out noticed on the last attempt ends as <code>permanent_failure</code>, not <code>inhibited</code>
+              (<a href="../ai-and-project/#D133">D133</a>, class D); the docs omit <code>inhibited</code> and describe retry and
+              purge wrongly (<a href="../ai-and-project/#D134">D134</a>, class C).</li>
+          </ul>
+
+          <figure class="figure wide" id="fig-p4-notification-states">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">notification_messages: seven enum values, six reachable, one lease, and rows that never exist</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 390" style="min-width: 700px" role="img" aria-label="State machine. Enqueue-time rejections by the trigger or dedupe index never create a row. A row starts pending, is leased, and becomes sent, temporary_failure, permanent_failure or inhibited. temporary_failure is leased again after next_retry_after. A leased row whose lease expires is leased again. After 5 attempts a failure is permanent. Rows untouched for 7 days are purged, whatever their status.">
+                <defs>
+                  <marker id="fig-p4-notification-states-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-notification-states-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <g transform="translate(200,0)">
+                <rect x="20" y="30" width="180" height="56" rx="6" fill="#f7f7f5" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <text x="32" y="52" class="svg-step">never inserted</text>
+                <text x="32" y="72" class="svg-sub">trigger or dedupe</text>
+                <rect x="20" y="150" width="130" height="44" rx="6" fill="#ffffff" stroke="#252525"/>
+                <text x="34" y="177" class="svg-step">pending</text>
+                <rect x="250" y="150" width="130" height="44" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="264" y="177" class="svg-step">leased</text>
+                <path d="M150,172 L246,172" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-notification-states-ctl)"/>
+                <text x="160" y="164" class="svg-sub">poll</text>
+                <path d="M290,150 C270,100 360,100 340,146" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p4-notification-states-state)"/>
+                <text x="250" y="96" class="svg-sub">lease expired: leased again</text>
+                <rect x="500" y="40" width="170" height="44" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="514" y="67" class="svg-step">sent</text>
+                <rect x="500" y="120" width="170" height="44" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="514" y="147" class="svg-step">temporary_failure</text>
+                <rect x="500" y="200" width="170" height="44" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="514" y="227" class="svg-step">permanent_failure</text>
+                <rect x="500" y="280" width="170" height="44" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="514" y="307" class="svg-step">inhibited</text>
+                <path d="M380,160 L496,66" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-notification-states-ctl)"/>
+                <path d="M380,168 L496,142" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-notification-states-ctl)"/>
+                <path d="M380,180 L496,220" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-notification-states-ctl)"/>
+                <path d="M380,188 L496,298" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-notification-states-ctl)"/>
+                <path d="M500,150 C440,200 360,230 330,198" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#fig-p4-notification-states-state)"/>
+                <text x="250" y="240" class="svg-sub">after next_retry_after</text>
+                <text x="250" y="256" class="svg-sub">(+5 min), under 5 attempts</text>
+                <text x="404" y="300" class="svg-sub">opted out</text>
+                <text x="404" y="316" class="svg-sub">after enqueue</text>
+                <text x="20" y="350" class="svg-note">Any status: purged 7 days after updated_at. Docs omit inhibited (D134).</text>
+                <text x="20" y="368" class="svg-note">Seventh enum value, unknown: set by no non-test Go code (dump.sql:475-483).</text>
+              </g>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Retry is a lease, not a status change back to pending. Delivery attempts, not wall time, decide when a failure
+              becomes permanent. <span class="src">from the code</span>
+            </p>
+          </figure>
+          <p>
+            What arrives is in Coder's own fixtures. The rendered SMTP golden file for this template has the subject
+            <code>Your workspace "bobby-workspace" will stop soon</code>, a <code>Message-Id</code> that is the queue row's UUID at
+            the host, and a body saying it "will automatically stop 1 hour from now"
+            (under <code>coder/coderd/notifications/testdata/rendered-templates/</code>, the file
+            <code>smtp/TemplateWorkspaceAutostopReminder.html.golden:1-15</code>)
+            <span class="src">golden file</span>. The inbox handler instead inserts a row and publishes it on
+            <code>inbox_notification:owner:&lt;user&gt;</code>, and the dashboard's bell receives it over the
+            <code>/api/v2/notifications/inbox/watch</code> WebSocket.
+          </p>

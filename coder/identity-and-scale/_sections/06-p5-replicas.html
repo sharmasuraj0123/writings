@@ -1,0 +1,343 @@
+          <h2 id="p5-replicas"><span class="secnum">{{S}}</span>Running it big: replicas, the licence, and pubsub</h2>
+          <p>
+            Running Coder big means running more copies of the same binary against the same Postgres. There is no cluster
+            manager, no leader election and no extra datastore. High availability is a table of heartbeats, a licence that says
+            the feature is paid for, and a few components that switch on when it does.
+          </p>
+
+          <h3>The <code>replicas</code> table as a heartbeat bus</h3>
+          <p>
+            The release coderd (the binary with the enterprise code, <a href="#p5-sync">§04</a>) always runs a
+            <code>replicasync.Manager</code>, licensed or not, because it also feeds licensing
+            (the replica count) and NATS clustering (<code>coder/enterprise/coderd/coderd.go:762-765</code>). On boot a replica
+            pings the database, inserts its own row (hostname, region, relay address, version, database latency in µs) marked
+            <code>primary</code>, and announces itself on a pubsub channel named <code>replica</code> whose every message is
+            just a UUID (<code>coder/enterprise/replicasync/replicasync.go:28</code>, <code>:64-87</code>). The defaults
+            (<code>coder/enterprise/replicasync/replicasync.go:52-61</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/replicasync/replicasync.go:52-61-->
+<pre><code>	if options.PeerTimeout == 0 {
+		options.PeerTimeout = 3 * time.Second
+	}
+	if options.UpdateInterval == 0 {
+		options.UpdateInterval = 5 * time.Second
+	}
+	if options.CleanupInterval == 0 {
+		// The cleanup interval can be quite long, because it's
+		// primary purpose is to clean up dead replicas.
+		options.CleanupInterval = 30 * time.Minute</code></pre>
+          <p>
+            Every 5 s each replica updates its row and re-reads the others. Liveness is purely time: a row updated within
+            3 × 5 s = 15 s is alive (<code>replicasync.go:151-153</code>). Dead rows are deleted only on the 30-minute cleanup
+            tick, and a replica whose row was deleted, after a long GC pause or a database outage, quietly re-inserts itself on
+            its next heartbeat (<code>:166-168</code>, <code>:339-341</code>). Each sync GETs <code>/derp/latency-check</code> on
+            every sibling in the same DERP region (DERP is the relay that carries tailnet traffic when no direct path forms;
+            <a href="../agent-and-network/#p3-derp">Part 3</a>), in parallel, and writes failures to the row's <code>error</code> column. A
+            replica re-publishes only when that error changes; otherwise peers learn of it from their own poll
+            (<code>:308</code>, <code>:360-381</code>). On graceful shutdown the row is not deleted but marked
+            <code>stopped_at</code>, <code>primary = false</code> (<code>:511-522</code>) <span class="src">from the code</span>.
+            The <code>primary</code> flag separates coderd rows from the rows of workspace proxies, regional relays for app and
+            terminal traffic (<a href="#p5-records">§07</a>). It does not elect anyone.
+            Figure {{fig-p5-replicas-heartbeat}} draws three replicas heartbeating into the one table.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-replicas-heartbeat">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Three coderd replicas heartbeat into one table; coderd also upserts each proxy's row</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="Time axis 0 to 40 seconds. coderd-1 and coderd-2 update their replicas rows every 5 seconds throughout. coderd-3 stops updating at 10 seconds and is considered dead at 25 seconds, when its last update falls outside the 15-second window. A workspace proxy row, primary false, re-registers every 5 seconds. Each update may publish a UUID on the replica pubsub channel. Same-region siblings GET /derp/latency-check on each other. Dead rows are deleted by a cleanup tick every 30 minutes.">
+                <defs>
+                  <marker id="fig-p5-replicas-heartbeat-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <g class="svg-sub" text-anchor="middle">
+                  <text x="200" y="28">0 s</text><text x="400" y="28">10 s</text><text x="600" y="28">20 s</text><text x="800" y="28">30 s</text><text x="1000" y="28">40 s</text>
+                </g>
+                <line x1="200" y1="36" x2="1000" y2="36" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="20" y="74">coderd-1</text>
+                <text class="svg-lane" x="20" y="124">coderd-2</text>
+                <text class="svg-lane" x="20" y="174">coderd-3</text>
+                <text class="svg-lane" x="20" y="224">proxy row</text>
+                <text class="svg-note" x="20" y="242">written by coderd</text>
+                <line x1="200" y1="70" x2="1000" y2="70" stroke="#deded9"/>
+                <line x1="200" y1="120" x2="1000" y2="120" stroke="#deded9"/>
+                <line x1="200" y1="170" x2="1000" y2="170" stroke="#deded9"/>
+                <line x1="200" y1="220" x2="1000" y2="220" stroke="#deded9"/>
+                <g fill="#3c6f97">
+                  <circle cx="200" cy="70" r="5"/><circle cx="300" cy="70" r="5"/><circle cx="400" cy="70" r="5"/><circle cx="500" cy="70" r="5"/><circle cx="600" cy="70" r="5"/><circle cx="700" cy="70" r="5"/><circle cx="800" cy="70" r="5"/><circle cx="900" cy="70" r="5"/><circle cx="1000" cy="70" r="5"/>
+                  <circle cx="220" cy="120" r="5"/><circle cx="320" cy="120" r="5"/><circle cx="420" cy="120" r="5"/><circle cx="520" cy="120" r="5"/><circle cx="620" cy="120" r="5"/><circle cx="720" cy="120" r="5"/><circle cx="820" cy="120" r="5"/><circle cx="920" cy="120" r="5"/>
+                  <circle cx="200" cy="170" r="5"/><circle cx="300" cy="170" r="5"/><circle cx="400" cy="170" r="5"/>
+                </g>
+                <g fill="#367f59">
+                  <circle cx="240" cy="220" r="5"/><circle cx="340" cy="220" r="5"/><circle cx="440" cy="220" r="5"/><circle cx="540" cy="220" r="5"/><circle cx="640" cy="220" r="5"/><circle cx="740" cy="220" r="5"/><circle cx="840" cy="220" r="5"/><circle cx="940" cy="220" r="5"/>
+                </g>
+                <rect x="400" y="158" width="300" height="24" rx="3" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 4"/>
+                <text class="svg-sub" x="412" y="175">15 s window: still "alive"</text>
+                <rect x="700" y="158" width="300" height="24" rx="3" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="712" y="175">stale: dead to peers; row stays</text>
+                <line x1="300" y1="78" x2="300" y2="112" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-replicas-heartbeat-ab)"/>
+                <text class="svg-sub" x="308" y="98">GET /derp/latency-check (same region)</text>
+                <text class="svg-sub" x="620" y="246">primary = false; re-registers every 5 s</text>
+                <text class="svg-note" x="200" y="282">pubsub channel "replica": each message is one UUID; a poke, not the data.</text>
+                <text class="svg-note" x="200" y="308">Cleanup ticker every 30 min deletes rows older than 15 s.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Membership is whatever the table says, judged by the clock. A replica that stops writing is dead to its peers after
+              15 s but stays in the table until the next cleanup. A <span class="recon">reconstruction</span> from
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/replicasync/replicasync.go:28-541</code>; nothing ran.
+            </p>
+          </figure>
+
+          <p>
+            The DERP mesh TLS config trusts exactly this replica's own serving certificates and forces SNI to the public hostname,
+            so all replicas must share one certificate. Its error path has a bug
+            (<code>coder/enterprise/replicasync/replicasync.go:543-548</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/replicasync/replicasync.go:543-548-->
+<pre><code>	for _, certificate := range tlsCertificates {
+		for _, certificatePart := range certificate.Certificate {
+			parsedCert, err := x509.ParseCertificate(certificatePart)
+			if err != nil {
+				return nil, xerrors.Errorf("parse certificate %s: %w", parsedCert.Subject.CommonName, err)
+			}</code></pre>
+          <p>
+            When <code>ParseCertificate</code> fails, <code>parsedCert</code> is nil, and formatting its subject dereferences it.
+            A malformed certificate panics at boot instead of returning an error
+            (<a href="../ai-and-project/#D154">D154</a>, class A; still on main, line 547) <span class="src">from the code</span>.
+          </p>
+
+          <h3>What the licence switches on</h3>
+          <p>
+            When <code>high_availability</code> becomes entitled, coderd swaps the in-memory tailnet coordinator for
+            <code>NewPGCoord</code> and wires NATS to the replica list (<code>coder/enterprise/coderd/coderd.go:1073-1091</code>)
+            <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/coderd/coderd.go:1073-1091-->
+<pre><code>		if initial, changed, enabled := featureChanged(codersdk.FeatureHighAvailability); shouldUpdate(initial, changed, enabled) {
+			var coordinator agpltailnet.Coordinator
+			if enabled {
+				haCoordinator, err := tailnet.NewPGCoord(api.ctx, api.Logger, api.Pubsub, api.Database)
+				if err != nil {
+					api.Logger.Error(ctx, "unable to set up high availability coordinator", slog.Error(err))
+					// If we try to setup the HA coordinator and it fails, nothing
+					// is actually changing.
+				} else {
+					coordinator = haCoordinator
+				}
+
+				if natsPubsub, ok := api.Pubsub.(*nats.Pubsub); ok {
+					// Swap the real nats_ca CA cache and the replica peer fetcher
+					// in so the first route handshake can negotiate mTLS.
+					natsPubsub.SetCACache(api.AGPL.NATSCACache)
+					natsPubsub.SetPeerFetcher(api.replicaManager)
+					api.replicaManager.SetCallback("nats", natsPubsub.RefreshPeers)
+				}</code></pre>
+          <p>
+            A <code>derp</code> callback also re-points the DERP mesh at same-region replicas (<code>:1078-1105</code>). How the
+            PG coordinator works is <a href="../agent-and-network/#p3-ha-shutdown">Part 3</a>'s subject; here it is enough that the
+            licence turns it on. Without the entitlement the replica callback only recounts replicas, and every replica keeps the
+            in-memory coordinator, whose own comment says it "is incompatible with multiple Coder replicas as all node data is
+            in-memory" (<code>coder/tailnet/coordinator.go:117-119</code>). So with two replicas and no HA, a client whose
+            connection lands on coderd-2 cannot reach an agent connected to coderd-1 <span class="recon">reconstruction</span>.
+            Coder says so: more than one replica without the entitlement is an entitlement error, "high availability is an
+            Enterprise feature" with no licence and "your license is not entitled to high availability" with one, both ending
+            "You will be unable to connect to workspaces" (<code>coder/enterprise/coderd/license/license.go:686-697</code>)
+            <span class="src">from the code</span>. An <code>--agpl</code> build has no replica manager, which lives under
+            <code>enterprise/</code>, so nothing counts replicas or warns. Replicas younger than one minute are not counted,
+            so a rolling update with the new pod up before the old one goes down does not trip it
+            (<code>coder/enterprise/coderd/coderd.go:94-97</code>, <code>:967</code>). Coder's HA doc says Coder "automatically
+            enters HA mode" when instances share a database and needs one variable (<code>coder/docs/admin/networking/high-availability.md:29</code>) <span class="src">from the docs</span>. Without the entitlement no PG coordinator is
+            created (<a href="../ai-and-project/#D156">D156</a>, class C).
+          </p>
+          <p>
+            The Helm chart defaults to one replica and says to raise it only with HA licensed. It always wires the plumbing: the
+            pod IP from the downward API, <code>CODER_CLUSTER_HOST</code> for NATS, and the DERP relay URL
+            (<code>coder/helm/coder/templates/_coder.tpl:95-96</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/helm/coder/templates/_coder.tpl:95-96-->
+<pre><code>- name: CODER_DERP_SERVER_RELAY_URL
+  value: "http://$(KUBE_POD_IP):8080"</code></pre>
+          <p>
+            Mesh traffic between replicas, WireGuard payloads and mesh-key authentication, crosses the pod network over plain
+            HTTP (<a href="../ai-and-project/#D158">D158</a>, class D; still on main). The mesh key itself is mandatory in
+            enterprise, and an empty one aborts boot (<code>coder/enterprise/cli/server.go:66-72</code>).
+            Figure {{fig-p5-licence-flips}} sets two replicas side by side, without and with the <code>high_availability</code> entitlement.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-licence-flips">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Two replicas without and with the high_availability entitlement</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="Left, unentitled: each replica has its own in-memory coordinator, no DERP mesh and no NATS routes; after the one-minute grace the second replica raises an entitlement error. Right, entitled: both replicas use NewPGCoord over Postgres, mesh DERP over plain http to the pod IP on port 8080, and, if the nats_pubsub experiment is on at the pin, form NATS routes with mTLS from the nats_ca. Replica sync stays on Postgres pubsub. Note: NATS has been the default pubsub since v2.38.0, port 6222 between replicas.">
+                <rect x="20" y="20" width="500" height="250" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="36" y="44">no licence, or a licence without high_availability</text>
+                <rect x="40" y="62" width="200" height="90" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="54" y="84">coderd-1</text>
+                <text class="svg-sub" x="54" y="106">in-memory coordinator</text>
+                <text class="svg-sub" x="54" y="126">its own peers only</text>
+                <rect x="300" y="62" width="200" height="90" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="314" y="84">coderd-2</text>
+                <text class="svg-sub" x="314" y="106">in-memory coordinator</text>
+                <text class="svg-sub" x="314" y="126">its own peers only</text>
+                <text class="svg-sub" x="270" y="172" text-anchor="middle">peers not shared: a client on coderd-2 cannot reach an agent on coderd-1</text>
+                <rect x="40" y="184" width="460" height="36" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="54" y="207">after 1 min: entitlement error, "unable to connect to workspaces"</text>
+                <text class="svg-note" x="40" y="242">NATS: noop CA cache, no routes form</text>
+                <text class="svg-note" x="40" y="262">An --agpl build: no replica manager, no error</text>
+
+                <rect x="560" y="20" width="500" height="250" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="576" y="44">high_availability entitled</text>
+                <rect x="580" y="62" width="200" height="90" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="594" y="84">coderd-1</text>
+                <text class="svg-sub" x="594" y="106">NewPGCoord</text>
+                <text class="svg-sub" x="594" y="126">NATS route, mTLS (if on)</text>
+                <rect x="840" y="62" width="200" height="90" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="854" y="84">coderd-2</text>
+                <text class="svg-sub" x="854" y="106">NewPGCoord</text>
+                <text class="svg-sub" x="854" y="126">NATS route, mTLS (if on)</text>
+                <line x1="780" y1="92" x2="840" y2="92" stroke="#3c6f97" stroke-width="1.2"/>
+                <line x1="780" y1="122" x2="840" y2="122" stroke="#3c6f97" stroke-width="1.2"/>
+                <text class="svg-sub" x="810" y="170" text-anchor="middle">DERP mesh: http://podIP:8080</text>
+                <rect x="580" y="186" width="460" height="34" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-sub" x="594" y="208">Postgres: PG coordinator tables; replica sync on PG pubsub</text>
+                <text class="svg-note" x="580" y="244">At the pin: NATS only with the nats_pubsub experiment</text>
+                <text class="svg-note" x="580" y="262">default since v2.38.0; TCP 6222 between replicas</text>
+                <text class="svg-note" x="20" y="306">Part 3 draws the coordinator itself; this figure keeps the licence view.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The same binary, the same database; the entitlement decides whether replicas share peers. <span class="src">from the
+              code</span>: <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/coderd/coderd.go:1073-1115</code>, <code>license/license.go:686-693</code>,
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/helm/coder/templates/_coder.tpl:90-97</code>; the v2.38.0 note is from its release notes.
+            </p>
+          </figure>
+
+          <h3>The licence: an Ed25519 JWT with two expiries</h3>
+          <p>
+            The binary embeds one verification key, id <code>2022-08-12</code>, a raw 32-byte Ed25519 public key
+            (<code>coder/enterprise/coderd/keys/2022-08-12</code>, 32 bytes) <span class="src">from the code</span>. Only <code>EdDSA</code> is accepted, the header must
+            carry <code>kid</code>, and licences must be format version 3 (<code>coder/enterprise/coderd/license/license.go:1006-1041</code>,
+            <code>:1277-1283</code>). Verification is offline. The claims carry two ends
+            (<code>coder/enterprise/coderd/license/license.go:1153-1160</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/enterprise/coderd/license/license.go:1153-1160-->
+<pre><code>type Claims struct {
+	jwt.RegisteredClaims
+	// LicenseExpires is the end of the legit license term, and the start of the grace period, if
+	// there is one.  The standard JWT claim "exp" (ExpiresAt in jwt.RegisteredClaims, above) is
+	// the end of the grace period (identical to LicenseExpires if there is no grace period).
+	// The reason we use the standard claim for the end of the grace period is that we want JWT
+	// processing libraries to consider the token "valid" until then.
+	LicenseExpires *jwt.NumericDate `json:"license_expires,omitempty"`</code></pre>
+
+          <figure class="figure wide" id="fig-p5-licence-jwt">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">A licence: header, three groups of claims, a timeline with a grace period, and the feature sets</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 300" style="min-width: 700px" role="img" aria-label="Header: alg EdDSA, kid 2022-08-12. Claims: validity iat, nbf, license_expires, exp; identity account_type, account_id, deployment_ids; grants feature_set and features. Timeline: nbf, then entitled until license_expires, then grace period until exp, then invalid. Feature sets: Premium is all boolean features; Enterprise is Premium minus multiple organizations, custom roles and service accounts; limit features user_limit, managed_agent_limit, ai_governance_user_limit and agent_runtime_hours are in neither set.">
+                <rect x="20" y="20" width="200" height="70" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="34" y="42">header</text>
+                <text class="svg-sub" x="34" y="62">alg EdDSA</text>
+                <text class="svg-sub" x="34" y="80">kid 2022-08-12</text>
+                <rect x="240" y="20" width="250" height="70" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-lane" x="254" y="42">validity</text>
+                <text class="svg-sub" x="254" y="62">iat, nbf</text>
+                <text class="svg-sub" x="254" y="80">license_expires, exp</text>
+                <rect x="510" y="20" width="250" height="70" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-lane" x="524" y="42">identity</text>
+                <text class="svg-sub" x="524" y="62">account_type, account_id</text>
+                <text class="svg-sub" x="524" y="80">deployment_ids</text>
+                <rect x="780" y="20" width="280" height="70" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-lane" x="794" y="42">grants</text>
+                <text class="svg-sub" x="794" y="62">feature_set</text>
+                <text class="svg-sub" x="794" y="80">features (limits)</text>
+
+                <line x1="40" y1="140" x2="700" y2="140" stroke="#b8b8b1"/>
+                <rect x="100" y="128" width="320" height="24" rx="3" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="112" y="145">entitled</text>
+                <rect x="420" y="128" width="180" height="24" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="432" y="145">grace_period</text>
+                <text class="svg-sub" x="100" y="176" text-anchor="middle">nbf</text>
+                <text class="svg-sub" x="420" y="176" text-anchor="middle">license_expires</text>
+                <text class="svg-sub" x="600" y="176" text-anchor="middle">exp</text>
+                <text class="svg-note" x="40" y="206">warnings from 30 d before (7 d for trials)</text>
+
+                <rect x="740" y="112" width="320" height="168" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="756" y="134">Premium: every boolean feature</text>
+                <rect x="756" y="146" width="288" height="56" rx="4" fill="#fff" stroke="#765b98"/>
+                <text class="svg-step" x="770" y="168">Enterprise: Premium minus</text>
+                <text class="svg-sub" x="770" y="188">multi-org, custom roles, svc accts</text>
+                <text class="svg-sub" x="756" y="226">limits, in neither: user_limit,</text>
+                <text class="svg-sub" x="756" y="246">managed_agent_limit, ai_governance_user_limit,</text>
+                <text class="svg-sub" x="756" y="266">agent_runtime_hours</text>
+                <text class="svg-note" x="40" y="250">HA has no on/off flag: if the licence grants it, it is on.</text>
+                <text class="svg-note" x="40" y="276">deployment_ids are checked at upload only.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Features follow a named set, so adding a feature to a set grants it to every existing licence without reissue.
+              <span class="src">from the code</span>: <code style="white-space: normal; overflow-wrap: anywhere">coder/enterprise/coderd/license/license.go:391-466</code>,
+              <code>:1153-1283</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/codersdk/deployment.go:275-373</code>.
+            </p>
+          </figure>
+
+          <p>
+            Figure {{fig-p5-licence-jwt}} draws a whole licence: its header, three groups of claims, the timeline with its grace period, and the feature sets.
+            A licence's <code>feature_set</code> names one of Coder's two paid tiers, Premium or Enterprise. Past
+            <code>license_expires</code> every feature from that licence is in <code>grace_period</code>, and JWT libraries
+            still treat the token as valid until <code>exp</code> (<code>license.go:440-443</code>). Upload masks only the
+            not-yet-valid error, so a renewal can be installed ahead of time (<code>:1258-1267</code>). Many licences can coexist.
+            <code>deployment_ids</code> locking is checked at upload only, not when entitlements are recomputed
+            (<code>coder/enterprise/coderd/licenses.go:112-114</code>; <a href="../ai-and-project/#D164">D164</a>, class D).
+            Inside the per-licence loop, <code>entitlements.Trial = claims.Trial</code> sits under a comment that says "any"
+            trial licence should set it, so the answer depends on which row the query returns last
+            (<code>license.go:437-439</code>; <a href="../ai-and-project/#D155">D155</a>, class A) <span class="src">from the
+            code</span>. Exceeding the seat limit only produces a warning in this path (<code>:822-825</code>). Entitlements are
+            recomputed every 10 minutes, or at once when any replica pokes the <code>licenses</code> channel
+            (<code>coder/enterprise/coderd/coderd.go:76-77</code>, <code>:1466</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>Pubsub: Postgres at the pin, NATS since v2.38.0</h3>
+          <p>
+            At the pin coderd can replace Postgres LISTEN/NOTIFY with an embedded NATS server behind the
+            <code>nats_pubsub</code> experiment. Its cluster token is derived from the database URL
+            (<code>coder/cli/server.go:857-859</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/cli/server.go:857-859-->
+<pre><code>			// Use NATS for pubsub if the experiment is enabled.
+			if experiments.Enabled(codersdk.ExperimentNATSPubsub) {
+				token := fmt.Sprintf("%x", sha256.Sum256([]byte(dbURL)))</code></pre>
+          <p>
+            Every replica pointed at the same database agrees on the token without configuration. Anyone who can read the
+            connection string can compute it too, though such a reader already holds the database itself, and once HA is on the
+            routes also need mTLS certificates from the <code>nats_ca</code> (<a href="../ai-and-project/#D10">D10</a>, class D). NATS routes come from the
+            <code>replicas</code> table's <code>cluster_host</code> and <code>nats_port</code> columns, and replica sync itself
+            must stay on Postgres pubsub, or enterprise coderd refuses to boot (<code>replicasync.go:426-429</code>,
+            <code>coder/enterprise/coderd/coderd.go:758-759</code>). <strong>Beyond the pin:</strong> v2.38.0 (released
+            2026-10-06, before the pin but a newer minor than v2.37.8) made embedded NATS the default between replicas, removed the experiment,
+            added <code>no_nats_pubsub</code> as the opt-out, and requires TCP 6222 both ways between every pair of replicas
+            (<a href="../ai-and-project/#D165">D165</a>, class E). Whether the token derivation survived that switch was not
+            checked. Postgres is still the only <em>external</em> dependency. The pubsub watchdog that exits the server after
+            5 minutes without a heartbeat wraps whichever bus is active (<a href="../control-plane/#p1-boot">Part 1</a>; <a href="../ai-and-project/#D16">D16</a>, class D).
+          </p>
+
+          <h3>How big, and what loads Postgres</h3>
+          <p>
+            Coder publishes its own numbers. Its documented test simulated 2,000 users, workspaces and agents, each agent sending
+            two metadata items every 10 s. coderd's median CPU was 3 vCPU, and Postgres median CPU was 80%, "with a significant
+            portion dedicated to writing workspace agent metadata". The 10k-user reference architecture is 10 coderd replicas at
+            4 vCPU and 12 GB, 600 provisioners, and one 64 vCPU, 240 GB Postgres
+            (<code>coder/docs/admin/infrastructure/scale-testing.md:72-91</code>,
+            <code>validated-architectures/10k-users.md:24-76</code>) <span class="src">from the docs</span>. The lever that
+            reading points to sits in templates: each <code>coder_agent</code> <code>metadata</code> block sets an item and its
+            interval, so items × agents ÷ interval is a write rate you choose
+            (<a href="../agent-and-network/#p3-process">Part 3</a>) <span class="recon">reconstruction</span>. The replicas
+            share nothing but the database, and the bottleneck Coder measures is that database. Running it big means a bigger
+            Postgres.
+          </p>

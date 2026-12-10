@@ -1,0 +1,296 @@
+          <h2 id="p3-startup"><span class="secnum">{{S}}</span>Manifest, scripts and a forward-only lifecycle</h2>
+          <p>
+            The first thing the agent asks coderd for is its manifest: everything the template said about this agent. On the
+            server, <code>GetManifest</code> runs five reads in parallel (apps, scripts, metadata, the workspace and
+            devcontainers). It then adds the owner's user secrets, the DERP map, and the switches that disable direct
+            connections or force WebSocket relays (<code>coderd/agentapi/manifest.go:55-90</code>, <code>:132-152</code>)
+            <span class="src">from the code</span>. User secrets are values a user stores in Coder, with <code>coder secret
+            create</code>, the dashboard or the REST API, each aimed at an environment variable, a file or both
+            (<code>docs/user-guides/user-secrets.md:1-29</code>) <span class="src">from the docs</span>. Every enabled secret of
+            the owner goes into the manifest of every agent in every workspace that user owns (<code>manifest.go:93-99</code>,
+            <code>:278-286</code>). The agent's handler treats the secrets as dangerous on arrival.
+            <code>coder/agent/agent.go:1375-1378</code>:
+          </p>
+<pre><code>// Strip secrets from the proto manifest immediately to avoid accidental leakage.
+secrets := agentsdk.SecretsFromProto(mpRaw.Secrets)
+mpRaw.Secrets = nil
+mp, ok := googleproto.Clone(mpRaw).(*proto.Manifest)</code></pre>
+          <p>
+            The secrets go into a separate atomic value. The manifest without them is what logs and the debug server can see. The
+            agent reports its version, its expanded working directory and its subsystems back with <code>UpdateStartup</code>, then
+            signals <code>manifestOK</code>, which releases app health and network creation. Only after that does it write secret
+            files to disk. A comment admits the race: an SSH session that arrives in between can read a stale or missing file
+            (<code>agent/agent.go:1405-1464</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>Once per process</h3>
+          <p>
+            Startup is tied to the process, not the connection. The manifest is swapped into an atomic pointer, and the scripts run
+            only if the old value was nil: "The startup script should only execute on the first run!"
+            (<code>agent/agent.go:1466-1468</code>) <span class="src">from the code</span>. A redial fetches the manifest again and
+            runs nothing. The live log agrees. It has one "initializing agent scripts" line, at boot, and none after the redial at
+            04:48 on 2026-10-30 <span class="recon">observed here</span> (v2.36.4, older than the pin). The running example's next start, the
+            following morning, is a new container and a new process, so its scripts run again.
+          </p>
+          <p>
+            Every <code>run_on_start</code> script starts at once. <code>coder/agent/agentscripts/agentscripts.go:214-233</code>:
+          </p>
+<pre><code>var eg errgroup.Group
+for _, script := range r.scripts {
+	runScript := (option == ExecuteStartScripts &amp;&amp; script.RunOnStart) ||
+		(option == ExecuteStopScripts &amp;&amp; script.RunOnStop) ||
+		(option == ExecuteCronScripts &amp;&amp; script.Cron != "") ||
+		option == ExecuteAllScripts
+
+	if !runScript {
+		continue
+	}
+
+	eg.Go(func() error {
+		err := r.trackRun(ctx, script, option)
+		if err != nil {
+			return xerrors.Errorf("run agent script %q: %w", script.LogSourceID, err)
+		}
+		return nil
+	})
+}
+return eg.Wait()</code></pre>
+          <p>
+            There is no order. A template that needs one script to finish before another must make them wait on each other through
+            <code>coder sync</code> units over the agent socket (<code>cli/sync.go:10-24</code>;
+            <a href="../ai-and-project/#D96">D96</a>, class D). <strong>Since the pin:</strong> v2.39.0 (2026-11-03, #30765) adds
+            Beta script execution ordering, and terraform-provider-coder v2.20.0 (2026-11-02) adds a <code>coder_script_order</code>
+            data source.
+          </p>
+          <p>
+            Each script runs through the SSH server's command builder, in its own session, with SIGHUP to its process group on
+            cancel and a 10 s <code>WaitDelay</code> (<code>agentscripts.go:309-316</code>; <code>agentscripts_other.go:22</code>). Three details matter to template
+            authors <span class="src">from the code</span>. The runner logs the script's full text at info level on every run,
+            <code>logger.Info(ctx, "running agent script", slog.F("script", script.Script))</code>, so a secret inlined into a
+            <code>coder_script</code> lands in <code>/tmp/coder-agent.log</code> (<code>agentscripts.go:284</code>;
+            <a href="../ai-and-project/#D95">D95</a>, class D). The script's own log file is opened
+            <code>O_CREATE|O_RDWR</code> with neither <code>O_TRUNC</code> nor <code>O_APPEND</code>, so a shorter re-run, such as a
+            cron script, leaves the previous run's tail in the file (<code>agentscripts.go:291</code>;
+            <a href="../ai-and-project/#D81">D81</a>, class A). And a script that exits while a child still holds its stdout is
+            reported as <code>PIPES_LEFT_OPEN</code>, with a warning line for the user (<code>:436-453</code>).
+          </p>
+          <p>
+            Around the scripts sit a few ordered steps <span class="src">from the code</span>. If the manifest carries external-auth
+            configs, the agent overrides VS Code's git-auth settings before any script runs (<code>agent/agent.go:1470-1479</code>).
+            With devcontainers enabled, their scripts are pulled out of the list, and each devcontainer is created only after the
+            start scripts finish (<code>:1503</code>, <code>:1518-1530</code>); <a href="../ai-and-project/#p6-envbuilder">Part 6</a>
+            follows that road. Workspace MCP servers connect only after the lifecycle moves on, so they never delay
+            <code>ready</code> (<code>:1554-1560</code>). Script output reaches coderd through the "send logs" routine, flushed
+            about every second in batches of at most 1 MiB, against a lifetime cap of 1,048,576 bytes per agent that mirrors the
+            <code>max_logs_length</code> check on <code>workspace_agents</code> (<code>codersdk/agentsdk/logs.go:22-31</code>).
+          </p>
+
+          <h3>Nine states, forward only</h3>
+          <p>
+            The scripts' combined result decides the next lifecycle state: <code>ErrTimeout</code> becomes
+            <code>start_timeout</code>, any other error <code>start_error</code>, success <code>ready</code>. A gauge records the
+            duration, and cron scripts start (<code>agent/agent.go:1530-1552</code>). The states have a fixed order.
+            <code>coder/codersdk/workspaceagents.go:71-87</code>:
+          </p>
+<pre><code>// WorkspaceAgentLifecycleOrder is the order in which workspace agent
+// lifecycle states are expected to be reported during the lifetime of
+// the agent process. For instance, the agent can go from starting to
+// ready without reporting timeout or error, but it should not go from
+// ready to starting. This is merely a hint for the agent process, and
+// is not enforced by the server.
+var WorkspaceAgentLifecycleOrder = []WorkspaceAgentLifecycle{
+	WorkspaceAgentLifecycleCreated,
+	WorkspaceAgentLifecycleStarting,
+	WorkspaceAgentLifecycleStartTimeout,
+	WorkspaceAgentLifecycleStartError,
+	WorkspaceAgentLifecycleReady,
+	WorkspaceAgentLifecycleShuttingDown,
+	WorkspaceAgentLifecycleShutdownTimeout,
+	WorkspaceAgentLifecycleShutdownError,
+	WorkspaceAgentLifecycleOff,
+}</code></pre>
+          <p>
+            <code>setLifecycle</code> compares indexes in that slice and drops any report that does not move forward, with a
+            warning (<code>agent/agent.go:982-994</code>). Because <code>start_timeout</code> and <code>start_error</code> sit
+            before <code>ready</code>, a failed start is a legal predecessor of <code>ready</code>. Changes are queued and sent in
+            order, not collapsed to the latest (<code>:926-978</code>) <span class="src">from the code</span>.
+            Figure {{fig-p3-lifecycle}} lists the nine states, the agent code that sets each and what coderd stamps.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-lifecycle">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The nine lifecycle states, the agent code that sets each, and what coderd stamps</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 470" style="min-width: 700px" role="img" aria-label="Start phase: created, starting, start_timeout, start_error, ready, in that order. The agent sets created in New, starting on the first manifest only, start_timeout on a script timeout, start_error on another script error, ready on success. coderd sets started_at and clears ready_at on starting, and sets ready_at on ready, start_timeout and start_error. Stop phase: shutting_down set by Close, then shutdown_timeout, shutdown_error or off from the stop scripts. A report that does not move forward is dropped by the agent; coderd does not check order.">
+                <defs>
+                  <marker id="fig-p3-lifecycle-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-lifecycle-ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                  <marker id="fig-p3-lifecycle-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                </defs>
+                <text class="svg-lane" x="24" y="28">START PHASE (order index 0 → 4)</text>
+                <rect x="24" y="44" width="180" height="40" rx="6" fill="#fff" stroke="#252525"/>
+                <text class="svg-step" x="114" y="69" text-anchor="middle">created</text>
+                <line x1="204" y1="64" x2="226" y2="64" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-lifecycle-ar)"/>
+                <rect x="232" y="44" width="180" height="40" rx="6" fill="#fff" stroke="#252525"/>
+                <text class="svg-step" x="322" y="69" text-anchor="middle">starting</text>
+                <line x1="412" y1="64" x2="434" y2="64" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-lifecycle-ar)"/>
+                <rect x="440" y="44" width="180" height="40" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="530" y="69" text-anchor="middle">start_timeout</text>
+                <rect x="648" y="44" width="180" height="40" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="738" y="69" text-anchor="middle">start_error</text>
+                <rect x="856" y="44" width="200" height="40" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="956" y="69" text-anchor="middle">ready</text>
+                <path d="M412,52 C520,14 800,14 950,40" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p3-lifecycle-ar)"/>
+                <path d="M620,56 L642,56" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p3-lifecycle-ar)"/>
+                <path d="M828,56 L850,56" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p3-lifecycle-ar)"/>
+                <text class="svg-lane" x="24" y="112">AGENT SETS IT WHEN</text>
+                <text class="svg-sub" x="24" y="132">New(): zero timestamp</text>
+                <text class="svg-sub" x="232" y="132">first manifest only</text>
+                <text class="svg-sub" x="440" y="132">scripts: ErrTimeout</text>
+                <text class="svg-sub" x="648" y="132">scripts: other error</text>
+                <text class="svg-sub" x="856" y="132">scripts succeeded</text>
+                <text class="svg-lane" x="24" y="166">CODERD STAMPS (lifecycle.go:99-114)</text>
+                <rect x="232" y="176" width="180" height="46" rx="4" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 4"/>
+                <text class="svg-sub" x="242" y="196">started_at = now</text>
+                <text class="svg-sub" x="242" y="212">ready_at cleared</text>
+                <rect x="440" y="176" width="388" height="46" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="452" y="196">ready_at = now on both failures</text>
+                <text class="svg-sub" x="452" y="212">time-to-ready from ready_at counts failures (D88)</text>
+                <rect x="856" y="176" width="200" height="46" rx="4" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 4"/>
+                <text class="svg-sub" x="866" y="196">ready_at = now</text>
+                <text class="svg-sub" x="866" y="212">started_at if unset</text>
+
+                <text class="svg-lane" x="24" y="262">STOP PHASE (order index 5 → 8)</text>
+                <rect x="24" y="278" width="230" height="40" rx="6" fill="#fff" stroke="#252525"/>
+                <text class="svg-step" x="139" y="303" text-anchor="middle">shutting_down</text>
+                <line x1="254" y1="298" x2="286" y2="298" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-lifecycle-ar)"/>
+                <rect x="292" y="278" width="230" height="40" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="407" y="303" text-anchor="middle">shutdown_timeout</text>
+                <rect x="560" y="278" width="230" height="40" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="675" y="303" text-anchor="middle">shutdown_error</text>
+                <rect x="826" y="278" width="230" height="40" rx="6" fill="#fff" stroke="#252525"/>
+                <text class="svg-step" x="941" y="303" text-anchor="middle">off</text>
+                <path d="M254,286 C420,250 760,250 900,276" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p3-lifecycle-ar)"/>
+                <text class="svg-sub" x="24" y="340">Close() sets it</text>
+                <text class="svg-sub" x="292" y="340">stop scripts: ErrTimeout</text>
+                <text class="svg-sub" x="560" y="340">stop scripts: other error</text>
+                <text class="svg-sub" x="826" y="340">stop scripts succeeded</text>
+
+                <rect x="24" y="370" width="1032" height="62" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="40" y="394">setLifecycle: index(new) must exceed index(last), else "attempted to set lifecycle state to a previous state"</text>
+                <text class="svg-sub" x="40" y="416">ready → starting is dropped by the agent. coderd checks nothing: the order is "merely a hint" (codersdk/workspaceagents.go:71-76).</text>
+                <text class="svg-note" x="24" y="458">From the code: agent/agent.go:982-994, :1530-1552, :2345-2381; coderd/agentapi/lifecycle.go:99-121. Black = control, purple dashed = state written.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The agent enforces order and the server only records. Because the failure states sit before <code>ready</code>, and
+              because coderd stamps <code>ready_at</code> on them, any "time to ready" built on that column counts failed starts too. <span class="src">from the code</span>: <code>coder/agent/agent.go</code>, <code>coder/coderd/agentapi/lifecycle.go</code>.
+            </p>
+          </figure>
+
+          <p>
+            coderd does not check the order at all, and it treats failure like success when it stamps time.
+            <code>coder/coderd/agentapi/lifecycle.go:101-114</code>:
+          </p>
+<pre><code>switch lifecycleState {
+case database.WorkspaceAgentLifecycleStateStarting:
+	startedAt = dbChangedAt
+	// This agent is (re)starting, so it's not ready yet.
+	readyAt.Time = time.Time{}
+	readyAt.Valid = false
+case database.WorkspaceAgentLifecycleStateReady,
+	database.WorkspaceAgentLifecycleStateStartTimeout,
+	database.WorkspaceAgentLifecycleStateStartError:
+	if !startedAt.Valid {
+		startedAt = dbChangedAt
+	}
+	readyAt = dbChangedAt
+}</code></pre>
+          <p>
+            A workspace whose startup script exits 1 gets a <code>ready_at</code>. Any "time to ready" built on that column includes
+            failed starts (<a href="../ai-and-project/#D88">D88</a>, class D). coderd's own histogram,
+            <code>coderd_template_workspace_build_duration_seconds</code>, is computed from <code>ready_at</code> too, but it
+            labels each observation <code>status</code> = success, timeout or error, so a dashboard that filters on that label
+            is safe (<code>coderd/agentapi/metrics.go:17</code>, <code>:88-96</code>;
+            <code>queries/workspacebuilds.sql:269-278</code>) <span class="src">from the code</span>. Whether a failed or slow start blocks a login is
+            decided by the client: <code>coder ssh --wait=auto</code> waits only if a script has <code>start_blocks_login</code>
+            (<code>cli/ssh.go:350-366</code>). <a href="../using-a-workspace/#p4-ssh">Part 4</a> follows that side.
+          </p>
+
+          <h3>The live boot, measured against the clock</h3>
+          <p>
+            This workspace's agent log gives the whole startup with millisecond timestamps <span class="recon">observed here</span>,
+            on the live agent, v2.36.4, older than the pin. Two scripts ran: a legacy startup script finished in about 0.4 s and a
+            module's script took 8.6 s. The metric <code>startup_script_seconds{success="true"}</code> reads 8.632776872, and
+            the reaper's first log line to <code>ready</code> took 8.88 s.
+            Figure {{fig-p3-boot-timeline}} puts the live timestamps on one axis, with the next morning's redial beside them.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-boot-timeline">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The live agent's boot on 2026-10-29 and its redial the next morning (live agent v2.36.4, older than the pin)</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 450" style="min-width: 700px" role="img" aria-label="Zoomed first 0.45 seconds: reaper at 00.531, connecting at .556, manifest fetched at .724, starting at .761, scripts initialised at .779, coordination connected at .894. Full boot in seconds: a legacy startup script from .779 to 01.174 and a module script from .779 to 09.412, then ready at 09.412. Redial on 2026-10-30: run exited at 20.883, connecting at 21.046, manifest at .188, coordination at .229, with no script line.">
+                <text class="svg-lane" x="24" y="26">BOOT, FIRST 0.45 s (22:38:00.50 → .95)</text>
+                <line x1="100" y1="80" x2="1040" y2="80" stroke="#b8b8b1" stroke-width="1"/>
+                <text class="svg-sub" x="100" y="100" text-anchor="middle">.50</text>
+                <text class="svg-sub" x="309" y="100" text-anchor="middle">.60</text>
+                <text class="svg-sub" x="518" y="100" text-anchor="middle">.70</text>
+                <text class="svg-sub" x="727" y="100" text-anchor="middle">.80</text>
+                <text class="svg-sub" x="936" y="100" text-anchor="middle">.90</text>
+                <circle cx="165" cy="80" r="5" fill="#252525"/>
+                <text class="svg-sub" x="165" y="62" text-anchor="middle">.531 reaper</text>
+                <circle cx="217" cy="80" r="5" fill="#3c6f97"/>
+                <text class="svg-sub" x="217" y="44" text-anchor="middle">.556 connect</text>
+                <circle cx="568" cy="80" r="5" fill="#3c6f97"/>
+                <text class="svg-sub" x="568" y="62" text-anchor="middle">.724 manifest</text>
+                <circle cx="645" cy="80" r="5" fill="#765b98"/>
+                <text class="svg-sub" x="645" y="44" text-anchor="middle">.761 starting</text>
+                <circle cx="683" cy="80" r="5" fill="#d98226"/>
+                <text class="svg-sub" x="745" y="62" text-anchor="middle">.779 scripts</text>
+                <circle cx="923" cy="80" r="5" fill="#3c6f97"/>
+                <text class="svg-sub" x="923" y="44" text-anchor="middle">.894 coordination</text>
+
+                <text class="svg-lane" x="24" y="146">FULL BOOT, SECONDS AFTER 22:38:00</text>
+                <line x1="100" y1="250" x2="1000" y2="250" stroke="#b8b8b1" stroke-width="1"/>
+                <text class="svg-sub" x="100" y="270" text-anchor="middle">0.5</text>
+                <text class="svg-sub" x="250" y="270" text-anchor="middle">2</text>
+                <text class="svg-sub" x="450" y="270" text-anchor="middle">4</text>
+                <text class="svg-sub" x="650" y="270" text-anchor="middle">6</text>
+                <text class="svg-sub" x="850" y="270" text-anchor="middle">8</text>
+                <rect x="128" y="166" width="40" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="178" y="182">startup script, .779 → 01.174 (≈ 0.4 s)</text>
+                <rect x="128" y="200" width="863" height="22" rx="3" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="140" y="216">module script, .779 → 09.412 (8.6 s)</text>
+                <line x1="991" y1="160" x2="991" y2="250" stroke="#367f59" stroke-width="2"/>
+                <text class="svg-step" x="991" y="152" text-anchor="end">ready 09.412</text>
+                <text class="svg-note" x="100" y="294">startup_script_seconds{success="true"} = 8.632776872 · reaper line → ready = 8.88 s</text>
+
+                <text class="svg-lane" x="24" y="336">REDIAL, 2026-10-30 04:48:20.85 → 21.25</text>
+                <line x1="100" y1="390" x2="1040" y2="390" stroke="#b8b8b1" stroke-width="1"/>
+                <rect x="178" y="380" width="383" height="20" rx="3" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="362" y="420" text-anchor="middle">163 ms: all routines down, backoff, redial</text>
+                <circle cx="178" cy="390" r="5" fill="#ad4b43"/>
+                <text class="svg-sub" x="178" y="370" text-anchor="middle">20.883 run exited</text>
+                <circle cx="561" cy="390" r="5" fill="#3c6f97"/>
+                <text class="svg-sub" x="561" y="370" text-anchor="middle">21.046 connect</text>
+                <circle cx="894" cy="390" r="5" fill="#3c6f97"/>
+                <text class="svg-sub" x="860" y="370" text-anchor="end">.188 manifest</text>
+                <circle cx="991" cy="390" r="5" fill="#3c6f97"/>
+                <text class="svg-sub" x="991" y="370" text-anchor="middle">.229 coord.</text>
+                <text class="svg-note" x="600" y="420">no "initializing agent scripts" line</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Connection and coordination cost a third of a second; the scripts cost the rest. A redial repeats the cheap part and
+              skips the expensive one. Source: <code>lab/results/agent/agent-log-excerpts.txt</code>, <span class="recon">observed here</span> on the live agent (v2.36.4, older than the pin).
+            </p>
+          </figure>
+          <p>
+            The process boot and the redial together show the split this section describes. The connection is disposable: it can
+            be torn down and rebuilt in about a third of a second. Startup is not: it happens once, and only a new process repeats it.
+          </p>

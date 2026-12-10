@@ -1,0 +1,196 @@
+          <h2 id="p5-login"><span class="secnum">{{S}}</span>Passwords, OIDC and GitHub: who gets a row</h2>
+          <p>
+            The login methods differ in how they decide to mint a key, and in nothing else. Each ends with an
+            <code>api_keys</code> row of the matching type. The interesting part is what each method checks before it writes,
+            and what it changes in the same transaction.
+          </p>
+
+          <h3>Passwords: slow on purpose, and the flag that binds owners too</h3>
+          <p>
+            Passwords are hashed with PBKDF2-HMAC-SHA256 at 65,535 iterations, a 16-byte random salt and a 64-byte output, stored
+            as <code>$pbkdf2-sha256$&lt;iter&gt;$&lt;salt&gt;$&lt;hash&gt;</code>. The comment gives the reason: FIPS 140-2, tuned to be
+            "about as fast as bcrypt" (<code>coder/coderd/userpassword/userpassword.go:25-39</code>, <code>:72-74</code>, <code>:125-136</code>)
+            <span class="src">from the code</span>. The iteration count is read back from the stored string, so old hashes keep
+            verifying if the default changes. Nothing re-hashes on login (<code>:96-107</code>). For an unknown user or an SSO
+            user with an empty hash, <code>Compare</code> hashes against a lazily generated random hash, so a failure costs the
+            same time either way (<code>:41-51</code>, <code>:76-81</code>). Policy is an entropy threshold of 52 bits plus a
+            64-character maximum (<code>:140-151</code>). A password reset sends a UUIDv4 passcode, stores only its PBKDF2 hash
+            for 20 minutes, always answers 204, and on use revokes every key the user has
+            (<code>coder/coderd/userauth.go:256-290</code>, <code>:389-435</code>).
+          </p>
+          <p>
+            <code>POST /users/login</code> looks the user up by email <em>or</em> username, compares the hash first, and only
+            then checks <code>--disable-password-auth</code>, the login type and the status. Wrong password and unknown user share
+            one message (<code>userauth.go:565-614</code>). The comment on that message is stale. It still says "Attackers still
+            could with a timing attack" (<code>userauth.go:591-592</code>), although the simulated hash above now closes that gap
+            (<a href="../ai-and-project/#D152">D152</a>, class C; not re-checked on main). The disable check itself
+            (<code>coder/coderd/userauth.go:599-606</code>) <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/userauth.go:599-606-->
+<pre><code>	// If password authentication is disabled and the user does not have the
+	// owner role, block the request.
+	if api.DeploymentValues.DisablePasswordAuth {
+		httpapi.Write(ctx, rw, http.StatusForbidden, codersdk.Response{
+			Message: "Password authentication is disabled.",
+		})
+		return user, rbac.Subject{}, false
+	}</code></pre>
+          <p>
+            The comment says owners are exempt. The code blocks everyone, and has since commit <code>51f17b182</code>
+            (2023-02-14, "fix: allow disabling all password auth even if owner"). At the pin the flag's help text still says
+            "Any user with the owner role will be able to sign in with their password regardless of this setting", and names a
+            recovery command, <code>coder server create-admin</code>, that does not exist; the real one is
+            <code>create-admin-user</code> (<code>coder/codersdk/deployment.go:3807</code>,
+            <code>coder/cli/server_createadminuser.go:37</code>). An operator who trusts the help can lock every owner out
+            (<a href="../ai-and-project/#D140">D140</a>, class B; the help text is fixed on main, not in v2.37.8, and the fix
+            was not traced to a tagged release; the code comment was not re-checked on main).
+          </p>
+
+          <h3>OIDC: the dance, then one gate</h3>
+          <p>
+            In the running example the developer opens the dashboard and signs in through the company IdP. Figure
+            {{fig-p5-oidc-dance}} follows the request. <code>ExtractOAuth2</code> generates a 32-character random
+            <code>state</code>, stores it in an <code>oauth_state</code> cookie, stores the return path in
+            <code>oauth_redirect</code>, and answers 307 to the IdP (<code>coder/coderd/httpmw/oauth2.go:164-229</code>). If the
+            IdP advertises S256 in its discovery document, a PKCE verifier goes into <code>oauth_pkce_verifier</code> and is
+            replayed on exchange; GitHub is hard-coded as S256 (<code>oauth2.go:203-212</code>,
+            <code>coder/cli/server.go:266-272</code>) <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-oidc-dance">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">An OIDC login: three cookies, a callback and its checks, one gate, one transaction, one key</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 560" style="min-width: 700px" role="img" aria-label="Sequence between browser, coderd and the IdP. 1: the browser asks coderd to start; coderd sets oauth_state, oauth_redirect and, when the IdP supports S256, oauth_pkce_verifier cookies and redirects 307 to the IdP. 2: the user authenticates at the IdP, which redirects back with code and state. 3: coderd checks state equals the cookie, exchanges the code with the verifier, verifies the ID token, rejects an empty sub, merges claims and requires email_verified. 4: it looks up the linked ID issuer||sub, then falls back to email, blocked with 403 Account already linked if that user has a different linked ID. 5: one transaction: signup gate, user_links upsert, then organization, group and role sync. 6: a 24-hour oidc key and the cookie.">
+                <defs>
+                  <marker id="fig-p5-oidc-dance-ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p5-oidc-dance-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                  <marker id="fig-p5-oidc-dance-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text class="svg-lane" x="110" y="28" text-anchor="middle">browser</text>
+                <text class="svg-lane" x="560" y="28" text-anchor="middle">coderd</text>
+                <text class="svg-lane" x="980" y="28" text-anchor="middle">IdP</text>
+                <line x1="110" y1="38" x2="110" y2="540" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+                <line x1="560" y1="38" x2="560" y2="540" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+                <line x1="980" y1="38" x2="980" y2="540" stroke="#b8b8b1" stroke-dasharray="3 3"/>
+
+                <text class="svg-num" x="20" y="66">1</text>
+                <line x1="110" y1="60" x2="552" y2="60" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="130" y="54">GET /api/v2/users/oidc/callback (no code yet)</text>
+                <text class="svg-note" x="130" y="76">one endpoint: without a code it starts the flow, with one it finishes it</text>
+                <line x1="560" y1="110" x2="118" y2="110" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="150" y="104">307 + Set-Cookie: oauth_state, oauth_redirect, oauth_pkce_verifier</text>
+
+                <text class="svg-num" x="20" y="136">2</text>
+                <line x1="110" y1="130" x2="972" y2="130" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="600" y="124">authenticate</text>
+                <line x1="980" y1="160" x2="568" y2="160" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="600" y="154">redirect via browser: ?code=…&amp;state=…</text>
+
+                <text class="svg-num" x="20" y="206">3</text>
+                <rect x="330" y="180" width="460" height="96" rx="4" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="346" y="202">callback checks</text>
+                <text class="svg-sub" x="346" y="222">① state == oauth_state cookie, else 401</text>
+                <text class="svg-sub" x="346" y="240">② id_token verified  ③ sub non-empty</text>
+                <text class="svg-sub" x="346" y="258">④ email_verified truthy  ⑤ email domain allowed</text>
+                <line x1="790" y1="200" x2="972" y2="200" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-oidc-dance-ab)"/>
+                <text class="svg-sub" x="800" y="194">code + verifier</text>
+                <line x1="980" y1="226" x2="798" y2="226" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-oidc-dance-ab)"/>
+                <text class="svg-sub" x="800" y="246">id_token, access, refresh</text>
+
+                <text class="svg-num" x="20" y="318">4</text>
+                <rect x="330" y="294" width="460" height="74" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="346" y="316">findLinkedUser</text>
+                <text class="svg-sub" x="346" y="336">by linked ID issuer||sub, then by email</text>
+                <text class="svg-sub" x="346" y="354">email user has another linked ID → 403</text>
+                <line x1="330" y1="350" x2="118" y2="350" stroke="#ad4b43" stroke-width="1.2" marker-end="url(#fig-p5-oidc-dance-ar)"/>
+                <text class="svg-sub" x="130" y="344">Account already linked</text>
+
+                <text class="svg-num" x="20" y="410">5</text>
+                <rect x="330" y="388" width="460" height="92" rx="4" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="346" y="410">one transaction</text>
+                <text class="svg-sub" x="346" y="430">signup gate (first user may always sign up)</text>
+                <text class="svg-sub" x="346" y="448">user_links upsert: IdP tokens, claims</text>
+                <text class="svg-sub" x="346" y="466">sync: organizations → groups → roles</text>
+
+                <text class="svg-num" x="20" y="520">6</text>
+                <line x1="560" y1="514" x2="118" y2="514" stroke="#252525" stroke-width="2" marker-end="url(#fig-p5-oidc-dance-ak)"/>
+                <text class="svg-sub" x="150" y="508">api_keys row type oidc, 24 h; cookie; SafeRedirectPath</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The checks are ordinary OAuth. The Coder-specific part is step 4, where identity is the IdP's subject and email
+              is only a fallback that cannot steal an existing link. <span class="src">from the code</span>:
+              <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/httpmw/oauth2.go:164-268</code>, <code style="white-space: normal; overflow-wrap: anywhere">coder/coderd/userauth.go:1244-1445</code>,
+              <code>:1890-2091</code>, <code>:2194-2283</code>; the order is a <span class="recon">reconstruction</span>, not a
+              captured trace.
+            </p>
+          </figure>
+
+          <p>
+            The callback needs <code>state</code> to equal the cookie exactly, else 401 "State mismatched."
+            (<code>oauth2.go:232-251</code>). It requires an <code>id_token</code> and verifies it with go-oidc, rejects an empty
+            <code>sub</code>, and merges claims from the ID token and userinfo, where userinfo wins
+            (<code>coder/coderd/userauth.go:1244-1330</code>). <code>email_verified</code> must be truthy unless the operator
+            turns that off, and a missing claim counts as unverified (<code>:1374-1404</code>). If the IdP sends a non-string
+            email, the error message uses the boolean verb, <code>fmt.Sprintf("… Got: %t", emailRaw)</code>, so it prints
+            <code>%!t(float64=123)</code> (<code>:1367</code>; <a href="../ai-and-project/#D148">D148</a>, class A; still on main) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Identity is a "linked ID": <code>issuer||subject</code> for OIDC, the numeric user ID for GitHub
+            (<code>userauth.go:2194-2202</code>). <code>findLinkedUser</code> looks up by linked ID first and then falls back to
+            email. Since v2.35.0 the fallback is gated (<code>coder/coderd/userauth.go:2274-2283</code>)
+            <span class="src">from the code</span>:
+          </p>
+          <!--X coder/coderd/userauth.go:2274-2283-->
+<pre><code>	// Block email fallback when an existing link has a different linked_id.
+	// Prevents account takeover via IdP email reuse; first-time and legacy
+	// (empty linked_id) links pass through. The INSECURE
+	// allowInsecureLinkedIDMismatch escape hatch keeps the existing link
+	// (and its original linked_id) and lets the login proceed.
+	if err == nil &amp;&amp; link.LinkedID != "" &amp;&amp; link.LinkedID != linkedID &amp;&amp; !allowInsecureLinkedIDMismatch {
+		return database.User{}, database.UserLink{}, errLinkedIDAlreadyBound
+	}
+
+	return user, link, nil</code></pre>
+          <p>
+            An IdP that reuses an email for a new subject cannot take over the old account; the user sees 403 "Account already
+            linked" unless an INSECURE option is on. A deleted user's link is ignored, so the same IdP identity gets a fresh
+            account (<code>:2233-2243</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>One transaction, then a key</h3>
+          <p>
+            <code>oauthLogin</code> does the rest in one transaction. OIDC allows signups by default and GitHub does not; in both
+            the first user may always sign up and becomes owner (<code>coder/codersdk/deployment.go:2757-2791</code>). An existing
+            account of another login type is refused, never silently linked (<code>userauth.go:1801-1803</code>). Username
+            collisions get up to 10 random suffixes, then 409. New users land in the default organization first. Suspended users
+            are rejected inside the transaction, and dormant ones are re-activated with an audit entry
+            (<code>:1815-1921</code>). The <code>user_links</code> row takes the IdP access and refresh tokens, encrypted only if
+            dbcrypt, Coder's optional at-rest encryption of selected columns with a key you supply, is configured, plus the raw claims (<code>:1923-1955</code>). Then sync runs in fixed order: organizations,
+            groups, roles (<code>:1986-2002</code>). The IdP is authoritative for email, name and avatar on every login but not
+            for username, because renaming can delete per-user infrastructure such as home volumes named after the user
+            (<code>:2004-2024</code>). The key is type <code>oidc</code> or <code>github</code> with the 24-hour session duration,
+            and the redirect passes <code>SafeRedirectPath</code> (<code>:2077-2091</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            GitHub login requires a verified primary email and enforces org and team allow-lists unless
+            <code>AllowEveryone</code> is set (<code>userauth.go:907-1041</code>). A brand-new deployment, zero users at first
+            boot, gets a Coder-managed GitHub OAuth app, <code>Iv1.6a2b4b4aec4f4fe7</code>, with device flow and allow-everyone
+            enabled. Eligibility is computed once and stored, so upgraded deployments never get it
+            (<code>coder/cli/server.go:2139-2183</code>; <a href="../ai-and-project/#D150">D150</a>, class D) <span class="src">from the code</span>. Signups stay off
+            by default for GitHub, so the button lets existing users in, not strangers.
+          </p>
+
+          <h3>The first user, and a race</h3>
+          <p>
+            Before any of this there is the first user. <code>postFirstUser</code> counts users and refuses with 409 if any exist
+            (<code>coder/coderd/users.go:186-202</code>), then creates the owner later in the handler
+            (<code>:248</code>) <span class="src">from the code</span>. Nothing locks between the check and the insert.
+            GHSA-x9fv-q3m2-9q9h (high, 2026-12-01) describes exactly that shape as a race that lets an unauthenticated caller
+            create an extra owner. It is fixed in v2.37.15 ("Let only one request create the first user"), and v2.40.0 adds a
+            setup token for deployments on a tunnel. The pin is affected. The race is the advisory's claim and was not reproduced
+            here (<a href="../ai-and-project/#D153">D153</a>, class B).
+          </p>

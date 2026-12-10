@@ -1,0 +1,232 @@
+          <h2 id="p4-ssh"><span class="secnum">{{S}}</span>coder ssh: two roads into the agent's port 1</h2>
+          <p class="lede">
+            Once a workspace runs, using it touches no port on the host, and nothing inside it decides when it stops. Access
+            is a tunnel to the agent. The clock is a column in Postgres that every coderd replica checks once a minute.
+            <a href="../provisioning/">Part 2</a> built the container and <a href="../agent-and-network/">Part 3</a> brought
+            the agent up on the tailnet (Coder's WireGuard mesh); this part covers the working day and the months after it, and
+            <a href="../identity-and-scale/">Part 5</a> picks up the API key behind <code>coder ssh</code>.
+          </p>
+          <p>
+            In the running example <code>me</code> owns <code>my-ws</code>, with one agent, <code>main</code>. The developer
+            types <code>ssh my-ws.coder</code>. OpenSSH never opens a TCP connection to the workspace. The session ends at port
+            1 of the agent's netstack: a userspace TCP/IP stack inside the agent process, invisible to the host.
+          </p>
+          <h3>What config-ssh writes</h3>
+          <p>
+            <code>coder config-ssh</code> owns one block of <code>~/.ssh/config</code> between fixed marker comments and
+            rewrites only that block (<code>coder/cli/configssh.go:32-34</code>, <code>:440-455</code>). The server's default
+            hostname suffix is <code>coder</code>, so hosts look like <code>my-ws.coder</code>; the older prefix
+            <code>coder.</code> is deprecated and hidden (<code>coder/codersdk/deployment.go:1903-1913</code>, <code>:3826-3835</code>). Every host gets
+            a <code>ProxyCommand</code> that runs the Coder CLI itself. The suffix block puts a guard in front of it. The
+            excerpt is <code>coder/cli/configssh.go:238-247</code>:
+          </p>
+<pre><code>		}
+		// Options above always apply; only use the proxy command when Coder Connect is not running.
+		if !o.skipProxyCommand {
+			_, _ = fmt.Fprintf(buf, "\nMatch host *.%s !exec \"%s connect exists %%h\"\n",
+				o.hostnameSuffix, escapedCoderBinaryMatchExec)
+			_, _ = buf.WriteString("\t")
+			_, _ = fmt.Fprintf(buf,
+				"ProxyCommand %s %s ssh --stdio%s --hostname-suffix %s %%h",
+				escapedCoderBinaryProxy, rootFlags, flags, o.hostnameSuffix,
+			)</code></pre>
+          <p>
+            The <code>Match … !exec</code> line runs <code>coder connect exists %h</code>, which asks whether Coder Desktop's VPN, Coder Connect, can
+            already resolve the name. If it can, the <code>Match</code> fails, no proxy command applies, and OpenSSH connects
+            straight to port 22 of the workspace over the operating system's VPN. That is road A. Otherwise OpenSSH runs
+            <code>coder ssh --stdio</code> and talks SSH over its standard input and output. That is road B
+            <span class="src">from the code</span>. Figure {{fig-p4-two-roads}} draws both. The block this produces, written out
+            from <code>writeToBuffer</code> and not captured from a real deployment, is a <code>Host *.coder</code> section of
+            options followed by the guarded <code>ProxyCommand &lt;coder&gt; --global-config &lt;dir&gt;</code>
+            <code>ssh --stdio --hostname-suffix coder %h</code> <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            The options that apply on both roads are defaults in the same file. The excerpt is
+            <code>coder/cli/configssh.go:696-705</code>:
+          </p>
+<pre><code>	defaultOptions := []string{
+		"ConnectTimeout=0",
+		"StrictHostKeyChecking=no",
+		// Without this, the "REMOTE HOST IDENTITY CHANGED"
+		// message will appear.
+		"UserKnownHostsFile=/dev/null",
+		// This disables the "Warning: Permanently added 'hostname' (RSA) to the list of known hosts."
+		// message from appearing on every SSH. This happens because we ignore the known hosts.
+		"LogLevel ERROR",
+	}</code></pre>
+          <p>
+            Coder skips host-key checks on both roads, and the CLI's own Go SSH client, used when <code>coder ssh</code> runs
+            without <code>--stdio</code>, passes <code>InsecureIgnoreHostKey</code>
+            (<code>coder/codersdk/workspacesdk/agentconn.go:316-319</code>). The WireGuard tunnel is trusted to have reached the
+            right agent (<a href="../ai-and-project/#D110">D110</a>, class D, still on main on 10 December 2026). A 404 from the
+            <code>/ssh</code> config endpoint still falls back to the <code>coder.</code> prefix, behind a TODO dated May 2023;
+            the 2.37 line keeps it, and the 2.38 line dropped it (#29252; <a href="../ai-and-project/#D111">D111</a>, class D) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <strong>Since the pin.</strong> v2.37.8 is a patch on the 2.37 line, cut on 28 October 2026 after v2.38.0
+            (6 October) had shipped. "Since the pin" therefore means anything missing from v2.37.8: later 2.37 patches, or the
+            2.38, 2.39 and 2.40 lines. Two advisories touch <code>config-ssh</code>; one has no 2.37 fix
+            (<a href="../ai-and-project/#D138">D138</a>, class B). Figure {{fig-p4-advisories}} lists them with the other five <span class="src">from the docs</span>.
+          </p>
+          <h3>Inside the ProxyCommand</h3>
+          <p>
+            The CLI's constants set the pace. The excerpt is <code>coder/cli/ssh.go:57-69</code>:
+          </p>
+<pre><code>	sshRetryInterval = 2 * time.Second
+	sshMaxAttempts   = 10 // initial + retries per step
+
+	// Coder Connect DNS should answer locally, so a slow probe should fall
+	// back to the normal SSH tunnel.
+	coderConnectProbeTimeout = 100 * time.Millisecond
+)
+
+var (
+	workspacePollInterval   = time.Minute
+	autostopNotifyCountdown = []time.Duration{30 * time.Minute}
+	// gracefulShutdownTimeout is the timeout, per item in the stack of things to close
+	gracefulShutdownTimeout = 2 * time.Second</code></pre>
+          <p>
+            Before touching the network, <code>coder ssh</code> traps stop signals. OpenSSH sends SIGHUP to a ProxyCommand, and
+            a TCP session that is not torn down can linger on the agent side for up to 72 hours
+            (<code>coder/cli/ssh.go:222-229</code>), the agent's <code>--ssh-max-timeout</code> default
+            (<code>coder/cli/agent.go:447-449</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Then it resolves the name. It strips <code>.coder</code>, leaving <code>my-ws</code>; with one agent that is enough.
+            With several, the CLI refuses and suggests <code>ssh main.my-ws.me.coder</code>, the Coder Connect order (agent,
+            workspace, owner), which it rewrites to <code>me/my-ws.main</code>
+            (<code>:907-930</code>, <code>:1011-1016</code>, <code>:1772-1793</code>). Each lookup retries every 2 s up to 10
+            attempts, but only on connection errors and HTTP 5xx (<code>:75-93</code>). A stopped workspace is started with build reason (the build's audit label)
+            <code>ssh_connection</code> unless <code>--disable-autostart</code> is given; deleted and failed workspaces are
+            refused (<code>:1025-1057</code>). On HTTP 403, because the template requires the active version, it
+            retries as an update and says so (<code>:1058-1071</code>). All of this is
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Next comes the probe for road A, from inside road B. Unless <code>--force-new-tunnel</code> is set, the CLI looks
+            up <code>main.my-ws.me.coder.</code> with a 100 ms timeout. The trailing dot is deliberate: it stops search-domain
+            expansion, which the code says can add 20 to 30 seconds on corporate networks. If the name resolves, the CLI just
+            pipes standard input and output to port 22 of that host (<code>:426-463</code>). Otherwise it builds its own
+            in-process tailnet with <code>workspacesdk.DialAgent</code>, honouring the global <code>--disable-direct-connections</code>
+            (<code>:470-480</code>). That is the handoff to <a href="../agent-and-network/#p3-coordinator">Part 3's
+            coordinator</a>: the CLI becomes a WireGuard peer for the length of the session <span class="src">from the code</span>.
+          </p>
+          <p>
+            Over that tunnel it opens a TCP stream to port <strong>1</strong> of the agent's address, not 22. Ports 2, 3 and 4
+            are the reconnecting PTY, the speed test and the agent's HTTP API (<code>coder/tailnet/conn.go:53-56</code>; <code>coder/codersdk/workspacesdk/workspacesdk.go:35</code>). From
+            here the CLI is a byte pump: it copies standard input and output to the stream and closes with
+            <code>CloseWrite</code> so the server shuts down cleanly, waiting up to 5 s for the copy
+            (<code>coder/cli/ssh.go:1462-1472</code>, <code>:1497-1509</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>The far end</h3>
+          <p>
+            The agent's SSH server listens on ports 1 and 22 of its userspace netstack, and its server configuration sets
+            <code>NoClientAuth: true</code> (<code>coder/agent/agentssh/agentssh.go:292-296</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            There is no SSH-level client authentication. Being able to reach the agent's tailnet address is the authorization,
+            and the coordinator's tunnel rules decide who can reach it. <a href="../agent-and-network/#p3-surface">Part 3</a>
+            owns that finding (<a href="../ai-and-project/#D89">D89</a>, class D, by design), with the excerpt and the host key, and draws the listeners in
+            <a href="../agent-and-network/#fig-p3-listeners">its listener figure</a>. On this workspace, whose agent is
+            <strong>v2.36.4, older than the pin</strong>, the agent log says "ssh-server: started serving listener" for
+            <code>:1</code> and <code>:22</code>, yet <code>ss -ltnp</code> shows the <code>coder</code> process listening only
+            on 127.0.0.1 ports 6060, 2112 and 2113 (pprof, Prometheus metrics and a debug server;
+            <code>coder/cli/agent.go:422</code>, <code>:463</code>, <code>:470</code>). The SSH ports exist only inside the netstack
+            (<code>lab/results/connections-apps/live-proc.txt</code>, <code>live-agent-log.txt</code>)
+            <span class="recon">observed here</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-two-roads">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Two roads from <code>ssh my-ws.coder</code> to the agent's SSH server, neither through a host port</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 430" style="min-width: 700px" role="img" aria-label="OpenSSH matches Host *.coder and evaluates Match not exec coder connect exists. Road A: Coder Desktop's VPN resolves the name and OpenSSH connects to port 22 directly. Road B: OpenSSH runs coder ssh --stdio, which traps signals, resolves the workspace with 2 second by 10 retries, starts a stopped workspace with reason ssh_connection, probes Coder Connect DNS for 100 ms, then dials the agent over an in-process tailnet to netstack port 1. Both end at the agent's SSH server with NoClientAuth; host-key checks are off on both roads.">
+                <defs>
+                  <marker id="fig-p4-two-roads-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-two-roads-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text x="20" y="22" class="svg-lane">DEVELOPER'S MACHINE: OPENSSH</text>
+                <rect x="20" y="36" width="170" height="54" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="32" y="58" class="svg-step">ssh my-ws.coder</text>
+                <text x="32" y="78" class="svg-sub">OpenSSH client</text>
+                <path d="M190,63 L226,63" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <rect x="230" y="36" width="200" height="54" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="242" y="58" class="svg-step">Host *.coder</text>
+                <text x="242" y="78" class="svg-sub">default options apply</text>
+                <path d="M430,63 L466,63" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <path d="M560,28 L650,63 L560,98 L470,63 Z" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="560" y="58" class="svg-sub" text-anchor="middle">Match !exec</text>
+                <text x="560" y="74" class="svg-sub" text-anchor="middle">connect exists %h</text>
+                <path d="M650,63 L686,63" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <text x="654" y="52" class="svg-sub">exists</text>
+                <rect x="690" y="36" width="390" height="54" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="702" y="58" class="svg-step">Road A: Coder Desktop VPN (Coder Connect)</text>
+                <text x="702" y="78" class="svg-sub">no ProxyCommand; OpenSSH dials :22 itself</text>
+                <path d="M560,98 L560,124 L102,124 L102,146" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <text x="572" y="118" class="svg-sub">no match: run the ProxyCommand</text>
+
+                <text x="120" y="142" class="svg-lane">ROAD B: CODER SSH --STDIO</text>
+                <rect x="20" y="150" width="165" height="58" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="30" y="172" class="svg-step">trap signals</text>
+                <text x="30" y="192" class="svg-sub">SIGHUP; logs to stderr</text>
+                <rect x="198" y="150" width="165" height="58" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="208" y="172" class="svg-step">resolve my-ws</text>
+                <text x="208" y="192" class="svg-sub">every 2 s, 10 tries</text>
+                <rect x="376" y="150" width="165" height="58" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="386" y="172" class="svg-step">start if stopped</text>
+                <text x="386" y="192" class="svg-sub">ssh_connection</text>
+                <rect x="554" y="150" width="165" height="58" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="564" y="172" class="svg-step">probe Connect DNS</text>
+                <text x="564" y="192" class="svg-sub">100 ms, trailing dot</text>
+                <rect x="732" y="150" width="165" height="58" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="742" y="172" class="svg-step">DialAgent</text>
+                <text x="742" y="192" class="svg-sub">in-process tailnet</text>
+                <rect x="910" y="150" width="170" height="58" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="920" y="172" class="svg-step">byte pump</text>
+                <text x="920" y="192" class="svg-sub">stdio to TCP :1</text>
+                <path d="M185,179 L194,179" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <path d="M363,179 L372,179" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <path d="M541,179 L550,179" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <path d="M719,179 L728,179" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <path d="M897,179 L906,179" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-two-roads-ctl)"/>
+                <path d="M636,208 L636,286" stroke="#3c6f97" stroke-width="1.5" fill="none" stroke-dasharray="2 3" marker-end="url(#fig-p4-two-roads-data)"/>
+                <text x="646" y="244" class="svg-sub">if Connect resolves:</text>
+                <text x="646" y="260" class="svg-sub">pipe to :22 instead</text>
+                <text x="644" y="282" class="svg-num">:22</text>
+
+                <text x="20" y="300" class="svg-lane">WORKSPACE: AGENT USERSPACE NETSTACK</text>
+                <rect x="560" y="290" width="520" height="70" rx="6" fill="#ffffff" stroke="#252525"/>
+                <text x="574" y="314" class="svg-step">agent SSH server (agentssh), netstack ports 1 and 22</text>
+                <text x="574" y="334" class="svg-sub">NoClientAuth: true; reaching the address is the auth (D89)</text>
+                <text x="574" y="350" class="svg-sub">not visible to ss -ltnp on the host (observed, v2.36.4)</text>
+                <path d="M995,208 L995,286" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p4-two-roads-data)"/>
+                <text x="1004" y="250" class="svg-sub">WireGuard</text>
+                <text x="1004" y="266" class="svg-sub">road B</text>
+                <text x="1003" y="282" class="svg-num">:1</text>
+                <path d="M1060,90 L1060,140 L1088,140 L1088,286" stroke="#3c6f97" stroke-width="1.5" fill="none" marker-end="url(#fig-p4-two-roads-data)"/>
+                <text x="1082" y="282" class="svg-num" text-anchor="end">:22</text>
+                <text x="20" y="390" class="svg-note">Both roads: StrictHostKeyChecking=no, UserKnownHostsFile=/dev/null; the Go client uses InsecureIgnoreHostKey (D110).</text>
+                <text x="20" y="410" class="svg-note">Retries cover connection errors and HTTP 5xx only. Names are the running example's.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              OpenSSH only ever talks to a local process or a VPN interface. The SSH server at the far end trusts the network
+              path, so the tunnel rules of Part 3 are the whole access check. Road A and the probe reach netstack port 22; road B
+              reaches port 1. Mechanism <span class="src">from the code</span>;
+              the hidden listeners <span class="recon">observed here</span> on a v2.36.4 agent, older than the pin.
+            </p>
+          </figure>
+          <p>
+            Two smaller behaviours matter to scripts. Since v2.34.0, <code>coder ssh my-ws -- cmd</code> allocates no PTY unless
+            <code>-t</code> is given, so end-of-file reaches <code>cat</code>, <code>wc</code> or <code>tar</code>; anything that
+            relied on a TTY changes behaviour (<code>coder/cli/ssh.go:645-650</code>;
+            <a href="../ai-and-project/#D113">D113</a>, class E). And every <code>coder ssh</code> watches the clock: it polls
+            the workspace and raises a desktop notification 30 minutes before autostop, de-duplicated across parallel sessions
+            by a file lock (<code>:1148-1197</code>). The <code>--workspace-poll-interval</code> flag meant to tune that poll is
+            parsed into <code>wsPollInterval</code> and never read; the one-minute package variable in the excerpt above always
+            wins (<a href="../ai-and-project/#D105">D105</a>, class A, still on main on 10 December 2026). When the workspace
+            stops, the CLI notices and closes the session (<code>:937-1000</code>). That is lunch, in
+            <a href="#p4-executor">the executor section</a> <span class="src">from the code</span>.
+          </p>

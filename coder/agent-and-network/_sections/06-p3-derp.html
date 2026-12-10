@@ -1,0 +1,162 @@
+          <h2 id="p3-derp"><span class="secnum">{{S}}</span>Relay first, then direct</h2>
+          <p>
+            A WireGuard handshake needs a path. Coder's answer is the same as tailscale's: start on a relay that both sides can
+            always reach, then look for a direct UDP path and move to it when one works. The relay protocol is DERP, tailscale's
+            relay: packets go via a server both sides can reach, still WireGuard-encrypted. By default the relay is coderd itself. Part 1 showed where the map is built during <code>coder server</code>'s boot
+            (<a href="../control-plane/#p1-boot">Part 1, the boot</a>); this section reads what is in it.
+          </p>
+
+          <h3>The default map: one relay, five STUN servers</h3>
+          <p>
+            coderd starts an embedded DERP server with a fresh key and mounts it at <code>/derp</code> on its main router, with
+            <code>/derp/latency-check</code> beside it for clients whose UDP is blocked (<code>coderd/coderd.go:478-492</code>,
+            <code>:1211-1222</code>) <span class="src">from the code</span>. The map's default region is built from the access URL.
+            <code>coder/cli/server.go:678-691</code>:
+          </p>
+<pre><code>defaultRegion := &amp;tailcfg.DERPRegion{
+	EmbeddedRelay: true,
+	RegionID:      int(vals.DERP.Server.RegionID.Value()),
+	RegionCode:    vals.DERP.Server.RegionCode.String(),
+	RegionName:    vals.DERP.Server.RegionName.String(),
+	Nodes: []*tailcfg.DERPNode{&#123;
+		Name:      fmt.Sprintf("%db", vals.DERP.Server.RegionID),
+		RegionID:  int(vals.DERP.Server.RegionID.Value()),
+		HostName:  vals.AccessURL.Value().Hostname(),
+		DERPPort:  accessURLPort,
+		STUNPort:  -1,
+		ForceHTTP: vals.AccessURL.Scheme == "http",
+	}&#125;,
+}</code></pre>
+          <p>
+            The defaults are region 999, code <code>coder</code>, name "Coder Embedded Relay", so the one node is
+            <code>999b</code> (<code>codersdk/deployment.go:2515-2540</code>). The STUN default is five Google servers,
+            <code>stun.l.google.com:19302</code> and <code>stun1</code> to <code>stun4</code> (<code>deployment.go:2550</code>).
+            A STUN server tells a node the public address and port its UDP packets come from. Each becomes its own STUN-only
+            region, 1000 to 1004, because netcheck, tailscale's periodic probe of UDP, IPv6 and relay latency, tries one STUN
+            server per region
+            (<code>tailnet/derpmap.go:37-48</code>, <code>:68-70</code>) <span class="src">from the code</span>. The docs say
+            "Coder uses Google's public STUN server", singular, in two places (<code>docs/admin/networking/index.md:116-118</code>;
+            <code>docs/install/airgap.md:11</code>; <a href="../ai-and-project/#D86">D86</a>, class C, minor, still on main) <span class="src">from the docs</span>. So by default every
+            agent and client sends UDP to Google; set <code>--derp-server-stun-addresses</code>
+            (<code>CODER_DERP_SERVER_STUN_ADDRESSES</code>) to your own servers or to <code>disable</code>
+            (<code>deployment.go:2546-2549</code>). coderd recomputes
+            the map every 5 s and pushes it to every agent and client over <code>StreamDERPMaps</code> only when it changes
+            (<code>coderd/coderd.go:481-483</code>). Agents and clients rewrite the embedded node's host and port to their own
+            access URL (<code>tailnet/derp.go:85-91</code>).
+          </p>
+          <p>
+            <code>--block-direct-connections</code> does what it says, and does it in the map. It is passed to
+            <code>NewDERPMap</code> as its <code>disableSTUN</code> argument (<code>cli/server.go:708-712</code>), and that branch
+            sets every node's <code>STUNPort</code> to −1 and drops every STUN-only node (<code>derpmap.go:119-130</code>) <span class="src">from the code</span>, so
+            regions 1000 to 1004 vanish from the map every agent and client receives. Blocking direct connections therefore also
+            stops all STUN traffic, with no separate STUN setting involved
+            (<a href="../ai-and-project/#D93">D93</a>, class D, still on main).
+          </p>
+          <p>
+            DERP itself is an HTTP upgrade. A client first asks for <code>Upgrade: derp</code>. If that fails it falls back to a
+            WebSocket that must name the <code>derp</code> subprotocol; coderd accepts it with compression off, because WireGuard
+            ciphertext does not compress and Safari's WebSocket compression is broken (<code>tailnet/derp.go:29-56</code>)
+            <span class="src">from the code</span>.
+            Figure {{fig-p3-derp-direct}} draws the default DERP map, the flag that cuts STUN out of it, and what this workspace's agent counted.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-derp-direct">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The default DERP map, the flag that cuts STUN out of it, and what the live agent's counters show</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 540" style="min-width: 700px" role="img" aria-label="Left: the default DERP map has region 999, the Coder Embedded Relay, whose node 999b is the access URL host at /derp with STUN off, plus five STUN-only regions 1000 to 1004 for Google STUN servers. The block-direct-connections flag removes all five. Right: live counters from the v2.36.4 agent: 16 data packets received via DERP against 2,013 via IPv4 UDP; 3,514 disco pings sent, 3,490 pongs, 7 call-me-maybes sent (17 received). Bottom: the DERP WebSocket closed and redialled about every 30 seconds, 1,394 times in 11.7 hours, after Upgrade: derp got HTTP 400.">
+                <text class="svg-lane" x="24" y="28">DEFAULT DERP MAP (from the code)</text>
+                <rect x="24" y="44" width="480" height="84" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="40" y="68">region 999 · coder · "Coder Embedded Relay"</text>
+                <text class="svg-sub" x="40" y="90">node 999b = access URL host:port, path /derp</text>
+                <text class="svg-sub" x="40" y="110">STUNPort −1; host name, no IP literal (D99)</text>
+                <rect x="24" y="148" width="480" height="168" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="40" y="170">STUN-only regions, in the default map every node gets</text>
+                <rect x="40" y="182" width="448" height="22" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="50" y="198">1000 · stun.l.google.com:19302</text>
+                <rect x="40" y="208" width="448" height="22" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="50" y="224">1001 · stun1.l.google.com:19302</text>
+                <rect x="40" y="234" width="448" height="22" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="50" y="250">1002 · stun2.l.google.com:19302</text>
+                <rect x="40" y="260" width="448" height="22" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="50" y="276">1003 · stun3.l.google.com:19302</text>
+                <rect x="40" y="286" width="448" height="22" rx="3" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="50" y="302">1004 · stun4.l.google.com:19302</text>
+                <rect x="24" y="326" width="480" height="28" rx="4" fill="#fff" stroke="#ad4b43" stroke-dasharray="5 4"/>
+                <text class="svg-sub" x="36" y="345">only with --block-direct-connections: all five removed (D93)</text>
+
+                <text class="svg-lane" x="560" y="28">LIVE COUNTERS, ONE PROCESS, 11.7 H (v2.36.4)</text>
+                <text class="svg-sub" x="560" y="62">data packets received</text>
+                <text class="svg-sub" x="560" y="86">via DERP</text>
+                <rect x="700" y="74" width="4" height="16" fill="#3c6f97"/>
+                <text class="svg-sub" x="712" y="87">16</text>
+                <text class="svg-sub" x="560" y="112">via IPv4 UDP</text>
+                <rect x="700" y="100" width="300" height="16" fill="#3c6f97"/>
+                <text class="svg-sub" x="1008" y="113">2,013</text>
+                <text class="svg-sub" x="560" y="154">disco (path probing)</text>
+                <text class="svg-sub" x="560" y="178">pings sent</text>
+                <rect x="700" y="166" width="300" height="16" fill="#765b98"/>
+                <text class="svg-sub" x="1008" y="179">3,514</text>
+                <text class="svg-sub" x="560" y="204">pongs received</text>
+                <rect x="700" y="192" width="298" height="16" fill="#765b98"/>
+                <text class="svg-sub" x="1008" y="205">3,490</text>
+                <text class="svg-sub" x="560" y="230">call-me-maybe sent</text>
+                <rect x="700" y="218" width="2" height="16" fill="#765b98"/>
+                <text class="svg-sub" x="710" y="231">7 (17 received)</text>
+                <text class="svg-note" x="560" y="270">Totals over those 11.7 h, not the path at one instant:</text>
+                <text class="svg-note" x="560" y="288">currently_reachable_peers read 0 (p2p) and 0 (derp)</text>
+                <text class="svg-note" x="560" y="306">at the sample. tstun "drops" = 1,628 = all inbound (D98).</text>
+
+                <text class="svg-lane" x="24" y="398">DERP WEBSOCKET AFTER "Upgrade: derp" GOT 400 (live, v2.36.4)</text>
+                <path d="M24,480 L24,430 L54,480 L54,430 L84,480 L84,430 L114,480 L114,430 L144,480 L144,430 L174,480 L174,430 L204,480 L204,430 L234,480 L234,430 L264,480 L264,430 L294,480 L294,430 L324,480 L324,430 L354,480 L354,430 L384,480 L384,430 L414,480 L414,430 L444,480" stroke="#3c6f97" stroke-width="1.5" fill="none"/>
+                <text class="svg-sub" x="470" y="446">each tooth ≈ 30 s: connect, EOF at :00 or :30, redial</text>
+                <text class="svg-sub" x="470" y="468">1,394 × "connecting websocket to" in 11.7 h, 29–30 Oct</text>
+                <text class="svg-sub" x="470" y="490">1,425 × "no address for node 999b" (netcheck)</text>
+                <text class="svg-note" x="24" y="528">Live: lab/results/tailnet/live.out and logscan.out, this workspace's agent, v2.36.4, older than the pin. Code: cli/server.go:678-712, tailnet/derpmap.go:37-130.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              On this one workspace, with one peer, the live agent (v2.36.4, older than the pin) received 2,013 data packets over direct UDP and 16 via the relay in the
+              11.7 hours from its boot on 2026-10-29 to the sample on 2026-10-30. The relay stayed in use as a fallback, and here it
+              reconnected every half minute. The map <span class="src">from the code</span> (<code>coder/tailnet/derpmap.go</code>); the counters <span class="recon">observed here</span> (<code>lab/results/tailnet/live.out</code>, <code>logscan.out</code>).
+            </p>
+          </figure>
+
+          <h3>What the live agent shows</h3>
+          <p>
+            This workspace's agent exposes tailscale's own counters on its Prometheus port. Read once, read-only, they give a
+            lifetime picture <span class="recon">observed here</span>, on the live agent, v2.36.4, older than the pin. It has one
+            peer in its network map and one DERP connection. It has received 16 data packets via DERP and 2,013 via IPv4 UDP. Disco,
+            tailscale's discovery protocol that probes candidate direct paths, sent 3,514 pings and got 3,490 pongs, and seven
+            call-me-maybe messages went over DERP to ask the peer to probe back at the same time. netcheck ran 1,422 times, 140 of them full reports, and found UDP working,
+            no IPv6, and DERP 999 about 4 to 10 ms away. These are totals for the 11.7 hours of that process. At the sample, on
+            2026-10-30 around 10:15, the agent's <code>currently_reachable_peers</code> gauge read 0 for both p2p and DERP, so the counters say that direct UDP
+            carried most traffic over the agent's life, not that a direct path existed at any given instant.
+          </p>
+          <p>
+            Three things in the same data are worth a reader's caution <span class="recon">observed here</span> (v2.36.4, older than the pin). First, the path to the relay is degraded here. At boot the
+            agent logged "We'll use WebSockets on the next connection attempt: GET failed with status code 400 (a proxy could be
+            disallowing the use of 'Upgrade: derp')". From then on it used WebSocket DERP, and the WebSocket closed with "failed to
+            read frame header: EOF" and was redialled at :00 and :30 of each minute: 1,394 times in 11.7 hours
+            (<code>lab/results/tailnet/logscan.sh</code> → <code>logscan.out</code>; <a href="../ai-and-project/#D92">D92</a>,
+            class D). The 400 message is tailscale's hedge; what sits in front of this deployment's coderd was not checked, so the
+            cause is unverified. Because direct UDP carried the traffic, nothing a user did would have shown it. If a reverse proxy
+            or ingress sits in front of coderd, it must pass <code>Upgrade: derp</code>, or every relayed packet rides WebSocket
+            DERP. <code>coder netcheck</code> from a client, or a grep of the agent log for "GET failed with status code 400",
+            shows which.
+          </p>
+          <p>
+            Second, netcheck logged "no address for node 999b" 1,425 times. The embedded node carries a host name, not an IP
+            literal, so netcheck can never ICMP-measure it (<a href="../ai-and-project/#D99">D99</a>, class D, by design). Third,
+            <code>tstun_in_from_wg_drop</code> equals <code>tstun_in_from_wg</code>, 1,628 each, with zero filter drops: every
+            inbound packet is counted as a "drop", most likely because netstack intercepts it, which was not verified in the fork's
+            source. On a dashboard it reads as total loss (<a href="../ai-and-project/#D98">D98</a>, class D).
+          </p>
+          <p>
+            The docs promise exactly this split: "When NAT traversal fails, connections are relayed through the coder server. All
+            user-workspace connections are end-to-end encrypted." (<code>docs/admin/networking/index.md:9-12</code>)
+            <span class="src">from the docs</span>. The relay sees only WireGuard ciphertext, so running it inside coderd costs
+            coderd bandwidth, not secrecy.
+          </p>

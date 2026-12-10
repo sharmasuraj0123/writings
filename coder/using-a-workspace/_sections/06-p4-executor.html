@@ -1,0 +1,226 @@
+          <h2 id="p4-executor"><span class="secnum">{{S}}</span>Lunch: the lifecycle executor</h2>
+          <p>
+            Something has to notice that 12:30 has passed. That something is the lifecycle executor, and every coderd replica
+            runs one. There is no leader election. A per-workspace advisory try-lock (a Postgres lock that a second replica skips instead of
+            waiting for) and a unique build number are the whole
+            high-availability story, and one priority switch picks at most one transition per workspace per tick.
+          </p>
+          <h3>One tick</h3>
+          <p>
+            The ticker is created in <code>coder server</code> at <code>CODER_AUTOBUILD_POLL_INTERVAL</code>, a hidden flag that
+            defaults to one minute (<code>coder/cli/server.go:1359-1363</code>; <code>coder/codersdk/deployment.go:2342-2349</code>;
+            <a href="../control-plane/#p1-boot">Part 1</a> has the boot order). The executor runs as the narrow
+            <code>AsAutostart</code> RBAC subject, not as a superuser (<code>lifecycle_executor.go:74-75</code>). Each tick
+            truncates the time to the minute and runs one query, <code>GetWorkspacesEligibleForLifecycleAction</code>. It joins
+            every workspace to its highest-numbered build and returns only id, name and template version, for any workspace that
+            matches one of six arms: autostop, autostart, dormant stop, delete, failed-build cleanup and autostop reminder
+            (<code>coder/coderd/database/queries/workspaces.sql:797-980</code>). Prebuilt workspaces are excluded by a literal
+            owner UUID in that query. The prebuilds system user's UUID appears 22 times across
+            <code>coderd/database/queries/*.sql</code>, 8 of them in <code>workspaces.sql</code>
+            (<code>count.py</code>, <code>lab/results/lifecycle-schedule/count.out</code>) <span class="recon">measured here</span>.
+          </p>
+          <p>
+            The candidates are sorted by template version, so concurrent builds can share the in-memory Terraform file cache, and
+            handed to at most ten goroutines (<code>lifecycle_executor.go:198-218</code>). Each worker opens a transaction at
+            REPEATABLE READ, so the build it may create sees the same snapshot as the decision, and tries a lock first. The excerpt
+            is <code>coder/coderd/autobuild/lifecycle_executor.go:244-254</code>:
+          </p>
+<pre><code>				err := e.db.InTx(func(tx database.Store) error {
+					var err error
+
+					ok, err := tx.TryAcquireLock(e.ctx, database.GenLockID(fmt.Sprintf("lifecycle-executor:%s", wsID)))
+					if err != nil {
+						return xerrors.Errorf("try acquire lifecycle executor lock: %w", err)
+					}
+					if !ok {
+						log.Debug(e.ctx, "unable to acquire lock for workspace, skipping")
+						return nil
+					}</code></pre>
+          <p>
+            <code>TryAcquireLock</code> is a transaction-scoped Postgres advisory lock, keyed by a 64-bit hash of
+            <code>lifecycle-executor:&lt;id&gt;</code>. If another replica holds it, this one moves on. The hash is
+            <code>fnv.New64</code>, FNV-1, although a comment nearby calls it FNV-1a (<code>coder/coderd/database/lock.go:24-41</code>;
+            one of the stale comments of <a href="../ai-and-project/#D7">D7</a>, read in <a href="../control-plane/#p1-database">Part 1</a>). Inside the lock, eligibility is checked again in Go, because the SQL
+            ran outside the transaction (<code>:256-261</code>). A missing <code>next_start_at</code> is recomputed and saved
+            (<code>:284-299</code>). If a racing build from the API or another replica already inserted the same build number, the
+            unique violation is treated as a harmless no-op (<code>:455-466</code>). The new job is published to pubsub only after
+            commit, so no provisioner tries to claim a row it cannot see yet (<code>:501-510</code>). Figure
+            {{fig-p4-executor-tick}} draws one tick on two replicas <span class="src">from the code</span>.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-executor-tick">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One tick on two replicas: both query, one locks, at most one transition per workspace</p>
+            </div>
+            <div class="figure-body plain">
+              <div style="overflow-x: auto"><svg viewBox="0 0 1100 420" style="min-width: 700px" role="img" aria-label="Replica A: one-minute tick truncated to the minute, six-arm SQL pre-filter, sort by template version and ten workers, try-lock on lifecycle-executor id succeeds, REPEATABLE READ re-check, getNextTransition priority switch, provisioner check with an early return that also skips the dormancy mark, wsbuilder stop build with reason autostop, commit, PostJob to pubsub, enqueue notifications. Replica B runs the same tick and query but its try-lock fails, so it skips the workspace. A racing build number collision is a benign no-op.">
+                <defs>
+                  <marker id="fig-p4-executor-tick-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text x="20" y="24" class="svg-lane">REPLICA A, 12:31 TICK</text>
+                <rect x="20" y="36" width="122" height="58" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="30" y="58" class="svg-step">tick</text>
+                <text x="30" y="78" class="svg-sub">1 min, truncated</text>
+                <rect x="156" y="36" width="122" height="58" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="166" y="58" class="svg-step">pre-filter</text>
+                <text x="166" y="78" class="svg-sub">six SQL arms</text>
+                <rect x="292" y="36" width="122" height="58" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="302" y="58" class="svg-step">sort, fan out</text>
+                <text x="302" y="78" class="svg-sub">≤ 10 workers</text>
+                <rect x="428" y="36" width="122" height="58" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text x="438" y="58" class="svg-step">try-lock: got it</text>
+                <text x="438" y="78" class="svg-sub">advisory, per ws</text>
+                <rect x="564" y="36" width="122" height="58" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="574" y="58" class="svg-step">re-check</text>
+                <text x="574" y="78" class="svg-sub">REPEATABLE READ</text>
+                <rect x="700" y="36" width="122" height="58" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="710" y="58" class="svg-step">next transition</text>
+                <text x="710" y="78" class="svg-sub">priority switch</text>
+                <rect x="836" y="36" width="122" height="58" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="846" y="58" class="svg-step">provisioner?</text>
+                <text x="846" y="78" class="svg-sub">none: return</text>
+                <rect x="972" y="36" width="108" height="58" rx="6" fill="#ffffff" stroke="#252525"/>
+                <text x="982" y="58" class="svg-step">wsbuilder</text>
+                <text x="982" y="78" class="svg-sub">stop, autostop</text>
+                <path d="M142,65 L152,65" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <path d="M278,65 L288,65" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <path d="M414,65 L424,65" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <path d="M550,65 L560,65" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <path d="M686,65 L696,65" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <path d="M822,65 L832,65" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <path d="M958,65 L968,65" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <text x="836" y="114" class="svg-sub">returns before the</text>
+                <text x="836" y="130" class="svg-sub">dormancy UPDATE (D116)</text>
+
+                <path d="M1026,94 L1026,160 L962,160" stroke="#252525" stroke-width="2.5" fill="none" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <rect x="700" y="140" width="258" height="44" rx="6" fill="#ffffff" stroke="#252525"/>
+                <text x="712" y="167" class="svg-step">commit (same build no.: no-op)</text>
+                <path d="M700,162 L626,162" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <rect x="428" y="140" width="194" height="44" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="440" y="167" class="svg-step">PostJob after commit</text>
+                <path d="M428,162 L354,162" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <rect x="156" y="140" width="194" height="44" rx="6" fill="#ece6f3" stroke="#765b98"/>
+                <text x="168" y="167" class="svg-step">enqueue notifications</text>
+
+                <text x="700" y="222" class="svg-lane">PRIORITY, FIRST MATCH WINS</text>
+                <text x="700" y="244" class="svg-sub">1 autostop (deadline, or owner suspended)</text>
+                <text x="700" y="262" class="svg-sub">2 autostart (cron, allowed day)</text>
+                <text x="700" y="280" class="svg-sub">3 failed cleanup: also "autostop" (D122)</text>
+                <text x="700" y="298" class="svg-sub">4 dormancy (stop, or mark only)</text>
+                <text x="700" y="316" class="svg-sub">5 delete (deleting_at passed)</text>
+
+                <text x="20" y="232" class="svg-lane">REPLICA B, SAME TICK</text>
+                <rect x="20" y="244" width="122" height="58" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="30" y="266" class="svg-step">tick</text>
+                <text x="30" y="286" class="svg-sub">own ticker</text>
+                <rect x="156" y="244" width="122" height="58" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="166" y="266" class="svg-step">pre-filter</text>
+                <text x="166" y="286" class="svg-sub">same rows</text>
+                <rect x="292" y="244" width="122" height="58" rx="6" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="302" y="266" class="svg-step">sort, fan out</text>
+                <text x="302" y="286" class="svg-sub">≤ 10 workers</text>
+                <rect x="428" y="244" width="194" height="58" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="438" y="266" class="svg-step">try-lock: held by A</text>
+                <text x="438" y="286" class="svg-sub">debug log, skip ws</text>
+                <path d="M142,273 L152,273" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <path d="M278,273 L288,273" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <path d="M414,273 L424,273" stroke="#252525" stroke-width="2.5" marker-end="url(#fig-p4-executor-tick-ctl)"/>
+                <text x="20" y="350" class="svg-note">SQL arm: deadline &lt; tick. Go re-check: tick &gt;= deadline. A deadline exactly on a minute stops one tick later (D123).</text>
+                <text x="20" y="372" class="svg-note">Metric: coderd_lifecycle_autobuild_execution_duration_seconds. Executor builds carry audit IP 127.0.0.1.</text>
+                <text x="20" y="394" class="svg-note">Replica names and the 12:31 tick are the running example's; the order of steps is the code's.</text>
+              </svg></div>
+            </div>
+            <p class="figure-caption">
+              Every replica does the query; only the lock holder does the work, workspace by workspace. Nothing coordinates the
+              replicas beyond Postgres: the advisory lock, the build-number constraint and a commit before the doorbell.
+              <span class="src">from the code</span>
+            </p>
+          </figure>
+
+          <h3>Which transition</h3>
+          <p>
+            <code>getNextTransition</code> returns one transition. The excerpt is
+            <code>coder/coderd/autobuild/lifecycle_executor.go:684-706</code>:
+          </p>
+<pre><code>	switch {
+	case isEligibleForAutostop(user, ws, latestBuild, latestJob, currentTick):
+		// Use task-specific reason for AI task workspaces.
+		if ws.TaskID.Valid {
+			return database.WorkspaceTransitionStop, database.BuildReasonTaskAutoPause, nil
+		}
+		return database.WorkspaceTransitionStop, database.BuildReasonAutostop, nil
+	case isEligibleForAutostart(user, ws, latestBuild, latestJob, templateSchedule, currentTick):
+		return database.WorkspaceTransitionStart, database.BuildReasonAutostart, nil
+	case isEligibleForFailedCleanup(latestBuild, latestJob, templateSchedule, currentTick):
+		// Use task-specific reason for AI task workspaces.
+		if ws.TaskID.Valid {
+			return database.WorkspaceTransitionStop, database.BuildReasonTaskAutoPause, nil
+		}
+		return database.WorkspaceTransitionStop, database.BuildReasonAutostop, nil
+	case isEligibleForDormantStop(ws, templateSchedule, currentTick):
+		// Only stop started workspaces.
+		if latestBuild.Transition == database.WorkspaceTransitionStart {
+			return database.WorkspaceTransitionStop, database.BuildReasonDormancy, nil
+		}
+		// We shouldn't transition the workspace but we should still
+		// make it dormant.
+		return "", database.BuildReasonDormancy, nil</code></pre>
+          <p>
+            Autostop wins over everything. It fires when the latest start build has a non-zero deadline that has passed, or at once
+            if the owner is suspended; failed jobs and dormant workspaces are never autostopped (<code>:757-776</code>). Failure
+            cleanup stops workspaces whose latest start or stop failed more than <code>failure_ttl</code> ago, and it labels the
+            stop <code>autostop</code>. The <code>failedstop</code> build reason exists in the schema, but no non-test Go code uses
+            it, so audit and insights cannot tell a failure-TTL stop from a deadline stop
+            (<a href="../ai-and-project/#D122">D122</a>, class D). The branches on <code>ws.TaskID</code> are the
+            <code>task_auto_pause</code> reason for AI tasks. <strong>On the newer 2.38 line</strong> (v2.38.0, 2026-10-06, out
+            before the pin's patch release) Tasks and these branches are removed; the 2.37 line keeps them
+            (<a href="../ai-and-project/#D126">D126</a>, class E; <a href="../ai-and-project/">Part 6</a> tells that story) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The comparison has an edge. The SQL arm uses <code>deadline &lt; @now</code> and the Go re-check uses
+            <code>now &gt;= deadline</code>, with the tick truncated to the minute. A deadline exactly on a minute is therefore
+            stopped one tick later than Go alone would allow. A deadline set by activity carries seconds and is rarely on a minute;
+            a deadline clamped to <code>max_deadline</code> sits on a quiet-hours cron minute, so for requirement-capped
+            workspaces the extra minute is the usual case (<a href="../ai-and-project/#D123">D123</a>, class D). Put together,
+            a stop is decided between 0 and about 2 minutes after the deadline, then waits for a provisioner and a Terraform
+            apply; nothing here bounds that second part <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            The executor leaves few traces of its own. Its run time is the histogram
+            <code>coderd_lifecycle_autobuild_execution_duration_seconds</code>, and the builds it creates carry the audit IP
+            <code>127.0.0.1</code> (<code>lifecycle_executor.go:90-96</code>, <code>:381</code>). What users see are its
+            notifications. At the pin it emits four kinds itself (workspace auto-updated, dormant, task paused and the autostop
+            reminder), and the Premium template store adds a fifth, the "workspace marked for deletion" notice (<code>:484</code>, <code>:526</code>,
+            <code>:546</code>, <code>:566</code>). Its tests use a <code>FakeEnqueuer</code> that appends to an in-memory list, so
+            they exercise neither of the database gates the next section describes
+            (<code>coder/coderd/notifications/notificationstest/fake_enqueuer.go:73-85</code>) <span class="src">from the code</span>.
+          </p>
+          <h3>The provisioner check</h3>
+          <p>
+            Before building, the executor checks that at least one non-stale provisioner daemon matches the template version's
+            tags. That check arrived in v2.26.0. The excerpt is <code>coder/coderd/autobuild/lifecycle_executor.go:351-359</code>:
+          </p>
+<pre><code>					// Before creating the workspace build, check for available provisioners
+					hasProvisioners, err := e.hasValidProvisioner(e.ctx, tx, t, ws, templateVersionJob.Tags)
+					if err != nil {
+						return xerrors.Errorf("check provisioner availability: %w", err)
+					}
+					if !hasProvisioners {
+						log.Warn(e.ctx, "skipping autostart - no available provisioners")
+						return nil // Skip this workspace
+					}</code></pre>
+          <p>
+            The log says "skipping autostart", but the <code>return</code> covers every transition, and it runs before the dormancy
+            <code>UPDATE</code> further down, even when the transition is empty. A stopped workspace on a template whose
+            provisioners are offline is therefore never marked dormant, and its auto-delete clock never starts
+            (<a href="../ai-and-project/#D116">D116</a>, class A, still on main on 10 December 2026). Only a warn log shows it <span class="src">from the code</span>.
+          </p>
+          <p>
+            In the running example the 12:31 tick finds <code>my-ws</code> past its deadline, a provisioner online and no other
+            replica holding the lock. It issues a stop build with reason
+            <code>autostop</code> through the same <code>wsbuilder</code>, coderd's build-request builder, that a click uses. That is a Terraform apply with <code>start_count = 0</code>, as in
+            <a href="../provisioning/">Part 2</a>. Inside the container the agent's <code>Close</code> sets
+            <code>shutting_down</code>, runs the stop scripts and flushes its last report (<a href="../agent-and-network/#p3-ha-shutdown">Part 3</a>),
+            and the open <code>coder ssh</code> session sees the workspace stop and closes <span class="recon">reconstruction</span>.
+          </p>
