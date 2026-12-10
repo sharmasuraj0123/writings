@@ -1,0 +1,179 @@
+          <h2 id="p1-operation"><span class="secnum">{{S}}</span>The operation: a durable, leased record</h2>
+          <p>
+            The row the create wrote is an operation: one lifecycle request, stored in <code>public_operations</code> with its own
+            append-only event log and its idempotency records. One store crate owns all three tables, and its guarded transitions
+            treat matching no row as "another writer winning, not an error"
+            (<code>l30_storage/public/operation/store/src/lib.rs:1-15</code>) <span class="src">from the code</span>.
+            Everything in this section is about that row: how it is ordered, what it says, how long it may wait, and how it ends.
+          </p>
+
+          <h3>Locks and order</h3>
+          <p>
+            Serialisation is by transaction-scoped Postgres advisory locks: one per sandbox queue, one per (sandbox, kind) active
+            operation, one per idempotency key, one per fork-capture leader, and one for the dispatcher's keyed claims
+            (<code>lib.rs:16-25</code>). The create stamps <code>requested_at</code> at insert while it holds the sandbox's queue lock, so
+            one sandbox's operations run in commit order
+            (<code>l40_api/public/operation/engine/src/public_operations.rs:2116-2127</code>)
+            <span class="src">from the code</span>. A pause sent a moment after a create waits for the create.
+          </p>
+
+          <h3>What the record says</h3>
+          <p>
+            There are 19 operation kinds, from <code>create_sandbox</code> to <code>create_session</code>, and every sandbox lifecycle
+            action maps to one kind (<code>l20_domain/public/api/src/lib.rs:580-600</code>). The record keeps progress
+            apart from outcome: a <code>state</code>, a free-text <code>progress_message</code>, a machine
+            <code>terminal_error_code</code>, an unstructured <code>terminal_error</code> object and a typed <code>result</code>. Its
+            doc comment warns that the state "is neither sandbox state nor a command's process exit status. Tolerate future response
+            values." (<code>lib.rs:1598-1600</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The state is one of six values: <code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>,
+            <code>canceled</code> and <code>expired</code> (<code>lib.rs:571-578</code>). It is declared as an open enum: an unknown
+            string deserialises into <code>Other(String)</code> and the published schema is a string with examples, not a closed
+            <code>enum</code>, so an older client survives a newer server (<code>lib.rs:286-303</code>). Postgres still constrains the
+            stored column to the six with a CHECK (<code>space/db/postgres/20261002070625_baseline.up.sql:643</code>)
+            <span class="src">from the code</span>. The event log has eight event types, from <code>operation.created</code> to
+            <code>operation.error</code>; four are terminal: completed, failed, canceled and expired (<code>lib.rs:610-628</code>).
+          </p>
+
+          <h3>Two clocks and a deadline</h3>
+          <p>
+            Whoever executes the operation holds a claim on the row, a lease that goes stale after 60 s unless renewed; §05 follows
+            it. A transient failure requeues the operation with a 5 s retry hint and spends one of 16 attempts. Activation
+            backpressure, workflow progress and deferred retries spend none
+            (<code>l40_api/public/operation/engine/src/public_operations.rs:1889-1916</code>). The constants sit together
+            at the top of the driver, <code>l40_api/public/operation/engine/src/public_operation_driver.rs:29-46</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>/// How long a claim may go unrenewed before the dispatcher reclaims it.
+pub const DEFAULT_CLAIM_STALE_AFTER: Duration = Duration::from_secs(60);
+pub const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
+pub const DEFAULT_MAX_RETRY_ATTEMPTS: i32 = 16;
+pub const DEFAULT_M1_MAX_AGE: Duration = Duration::from_secs(1_800);
+/// The Native kinds that expire instead of starting once older than the M1
+/// deadline. One that already started keeps the deadline it had: it gets
+/// its attempt and fails if it requeues past the deadline, so a half-applied
+/// change is driven to an end rather than abandoned. A delete is bound by the
+/// deadline too, but only while it retries: it still runs however late it
+/// starts, because expiring it would leave running a sandbox its owner asked
+/// to remove.
+pub const NATIVE_M1_EXPIRING_KINDS: &amp;[OperationKind] = &amp;[
+    OperationKind::CreateSandbox,
+    OperationKind::PauseSandbox,
+    OperationKind::SuspendSandbox,
+    OperationKind::WakeSandbox,
+];</code></pre>
+          <p>
+            Two clocks bound the work. Deferred retries, which spend no attempts, stop 16 × 135 s = 2,160 s after the first claim
+            with <code>retry_attempts_exhausted</code>; the comment sizes it as "16 attempts of a 130 s wait plus the 5 s requeue hint",
+            a fenced restore's worst case (<code>public_operation_driver.rs:47-51</code>). Separately, <code>DEFAULT_M1_MAX_AGE</code>,
+            1,800 s from the request, applies to Native create, pause, suspend, wake and delete <span class="src">from the code</span>.
+          </p>
+          <p>
+            What happens at the 1,800 s mark depends on whether the operation has started. A create, pause, suspend or wake first
+            claimed after it is recorded <code>expired</code> without running, with <code>terminal_error_code</code>
+            <code>operation_failed</code> and reason <code>operation_deadline_exceeded</code>, and the claim's attempt is undone
+            (<code>:65-84</code>, <code>:412-453</code>). The dispatcher also expires unclaimed overdue rows in a sweep that runs at most
+            once a second (<code>l40_api/cluster/controller/server/src/public_operation_dispatcher.rs:58</code>,
+            <code>:475-477</code>). One that started and keeps requeuing past the deadline is recorded <code>failed</code> with the same
+            reason (<code>public_operation_driver.rs:644-721</code>). A delete always runs <span class="src">from the code</span>. The
+            docs say the same (<code>space/docs/architecture.md:114</code>) <span class="src">from the docs</span>.
+          </p>
+          <p>
+            An operator cannot change the deadline. Its environment override,
+            <code>SPACE_PUBLIC_OPERATION_DISPATCHER_M1_MAX_AGE_SECS</code>, is read through the test-hook gate
+            (<code>public_operation_driver.rs:138-143</code>, <code>:173-194</code>) <span class="src">from the code</span>. A controller
+            outage longer than 30 minutes therefore turns every accepted but unstarted create into <code>expired</code>, a gotcha
+            (<a href="../trust-and-adoption/#D5">D5</a>). The third terminal path is cancellation: a non-guarded <code>DELETE</code>
+            cancels the sandbox's still-unclaimed creates in its own transaction, as <code>canceled</code> with reason
+            <code>superseded_by_delete</code> (<code>public_operations.rs:2157-2166</code>, <code>:2198-2219</code>). Figure
+            {{fig-p1-operation-states}} puts the six states and their clocks on one page.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-operation-states">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Six operation states, and the clocks that move a row between them</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 380" style="min-width: 700px" role="img" aria-label="Queued goes to running when claimed. Queued goes to expired if first claimed after 1,800 seconds or caught by the one-second sweep, and to canceled when a delete supersedes an unclaimed create. Running goes back to queued on a transient error, is reclaimed if its claim is not renewed for 60 seconds, goes to succeeded on completion, and to failed if it requeues past the deadline or exhausts its retries.">
+                <defs>
+                  <marker id="fig-p1-operation-states-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-operation-states-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <rect x="40" y="30" width="150" height="50" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="115" y="60" text-anchor="middle">expired</text>
+                <rect x="40" y="150" width="150" height="50" rx="6" fill="#f7f7f5" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="115" y="180" text-anchor="middle">queued</text>
+                <rect x="40" y="300" width="150" height="50" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="115" y="330" text-anchor="middle">canceled</text>
+                <rect x="400" y="150" width="150" height="50" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="475" y="180" text-anchor="middle">running</text>
+                <rect x="800" y="70" width="180" height="50" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="890" y="100" text-anchor="middle">succeeded</text>
+                <rect x="800" y="220" width="180" height="50" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="890" y="250" text-anchor="middle">failed</text>
+                <g stroke="#252525" stroke-width="2" fill="none">
+                  <line x1="190" y1="175" x2="396" y2="175" marker-end="url(#fig-p1-operation-states-k)"/>
+                  <line x1="115" y1="150" x2="115" y2="84" marker-end="url(#fig-p1-operation-states-k)"/>
+                  <line x1="115" y1="200" x2="115" y2="296" marker-end="url(#fig-p1-operation-states-k)"/>
+                  <line x1="550" y1="165" x2="796" y2="100" marker-end="url(#fig-p1-operation-states-k)"/>
+                  <line x1="550" y1="185" x2="796" y2="240" marker-end="url(#fig-p1-operation-states-k)"/>
+                  <path d="M475,200 C475,265 190,265 160,204" marker-end="url(#fig-p1-operation-states-k)"/>
+                </g>
+                <path d="M440,150 C440,100 510,100 510,146" fill="none" stroke="#765b98" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#fig-p1-operation-states-p)"/>
+                <g class="svg-sub">
+                  <text x="204" y="164">claimed: attempts+1,</text>
+                  <text x="204" y="194">claim_generation+1</text>
+                  <text x="125" y="112">first claim after 1,800 s,</text>
+                  <text x="125" y="130">or the 1 s sweep</text>
+                  <text x="210" y="318">a DELETE supersedes an</text>
+                  <text x="210" y="336">unclaimed create</text>
+                  <text x="250" y="284">transient error: requeue, retry after 5 s</text>
+                  <text x="440" y="70">no renewal for 60 s:</text>
+                  <text x="440" y="88">reclaimed by a new claim</text>
+                  <text x="640" y="116">completed</text>
+                  <text x="580" y="262">requeued past 1,800 s, or</text>
+                  <text x="580" y="280">16 attempts / 2,160 s spent</text>
+                </g>
+                <text class="svg-note" x="620" y="332">A delete never expires unrun. Clients treat failed,</text>
+                <text class="svg-note" x="620" y="350">canceled and expired as terminal, and must tolerate</text>
+                <text class="svg-note" x="620" y="368">state strings they do not know.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Expired means "never ran", failed means "ran and could not finish", canceled means "a delete made it moot". Constants from
+              <code>public_operation_driver.rs:28-51</code> and <code>public_operation_dispatcher.rs:58</code>; the diagram is a
+              <span class="recon">reconstruction</span> of the driver's transitions.
+            </p>
+          </figure>
+
+          <h3>One error envelope</h3>
+          <p>
+            Every Native error is one envelope: <code>code</code>, a <code>message</code> that is not stable, <code>request_id</code>,
+            <code>retryable</code> and bounded <code>details</code> (<code>l20_domain/public/api/src/lib.rs:2135-2174</code>).
+            There are 13 codes (<code>:1022-1036</code>). One table maps each to a status and a retry decision: 429
+            <code>rate_limited</code> is retryable but 429 <code>quota_exceeded</code> is not; 503 <code>capacity_unavailable</code> and
+            <code>service_unavailable</code> are; <code>operation_failed</code> appears only inside operations
+            (<code>l40_api/public/api/http/src/error.rs:29-89</code>) <span class="src">from the code</span>. The retry rule
+            is written into the schema: "retry the request only if this is <code>true</code> (honouring <code>Retry-After</code> when
+            sent, else exponential backoff from one second with jitter, at most five attempts), and only with the same
+            <code>Idempotency-Key</code> for mutations" (<code>lib.rs:2145-2150</code>). Postgres lock-timeout contention
+            (<code>55P03</code>) surfaces as a retryable 503 with <code>Retry-After: 1</code>, not a 500, and framework rejections are
+            rewritten into the envelope keeping their status and headers (<code>error.rs:290-307</code>, <code>:384-410</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>Succeeded is not ready</h3>
+          <p>
+            The agent learns the outcome by polling. <code>GET /v1/operations/{id}</code> is a plain org-scoped read with no long-poll
+            (<code>l40_api/api/src/routes/public/operations.rs:42-54</code>); an incubating server-sent-events feed of
+            operation events exists beside it (<code>:56-87</code>). The reference client polls about once a second and then does
+            three things in order: wait for the operation to be <code>succeeded</code>, wait for the sandbox to be
+            <code>running</code>, and probe <code>processes?limit=1</code> (<code>space/examples/first_sandbox.py:149-163</code>,
+            <code>:176-178</code>) <span class="src">from the code</span>. The architecture page says why: "On Kubernetes, a create whose
+            guest does not answer within its readiness budget can still succeed with the sandbox <code>running</code>, and the first
+            call then waits for the guest. A Native create's budget for that is 5 seconds."
+            (<code>space/docs/architecture.md:112</code>) <span class="src">from the docs</span>. Operation success is a statement
+            about the request, not about the guest, a gotcha (<a href="../trust-and-adoption/#D6">D6</a>).
+          </p>

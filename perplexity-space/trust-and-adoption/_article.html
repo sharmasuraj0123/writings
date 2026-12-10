@@ -1,0 +1,1197 @@
+      <article>
+        <section class="prose">
+          <div class="callout">
+            <span class="k">How to read the badges</span>
+            <p>
+              Everything here is read at one pin: SPACE (<code>github.com/perplexityai/SPACE</code>) main at <code>5e7fdce440f6</code> (10 December 2026; SPACE has no release tags), with the E2B Python SDK 2.21.1 (<code>eaf452a82baa</code>, tag <code>@e2b/python-sdk@2.21.1</code>) for the E2B door and Firecracker v1.15.1 (<code>f82c0bd0f0a7</code>) where the jail is mentioned. Paths are relative to each checkout, so <code>space/docs/internal-rpc-tls.md</code> means <code>docs/internal-rpc-tls.md</code> in the SPACE repository. Paths inside SPACE's <code>crates/</code> directory are written from their layer directory to keep lines short: <code>l40_api/rpc/auth/src/lib.rs</code> means <code>crates/l40_api/rpc/auth/src/lib.rs</code>. <strong>No VM booted, no SPACE service ran, and there is no Kubernetes, Postgres or AWS account here</strong> (no <code>/dev/kvm</code>, no Docker daemon); no latency or timing of a running SPACE appears in this part.
+            </p>
+            <p>
+              <span class="src">from the code</span> marks a fact read in the pinned source, cited as <code>repo/path:lines</code>. <span class="src">from the docs</span> marks SPACE's own documentation at the pin (<code>docs/</code>, <code>SECURITY.md</code>, <code>CONTRIBUTING.md</code> and <code>AGENTS.md</code> files); where it disagrees with the code, that is a finding. Perplexity's own published numbers and claims are quoted as theirs. <span class="recon">measured here</span> marks a count over the pinned tree or a small crate's test run on the research machine, with its script and result file under <code>~/perplexity-space-ref/lab/results/</code>. <span class="recon">reconstruction</span> marks a mechanism or sequence traced through the code by hand, not run. Findings carry a global id (D1 to D83), a class (A latent bug, B fixed upstream after the pin, C doc or comment drift, D gotcha, E behaviour change) and an upstream status as of 10 December 2026; every finding in this part is still on main, which equals the pin. All 83 are listed in the register at the end of this part (<a href="#p4-register">§08</a>). Nothing was reported upstream.
+            </p>
+            <p>
+              This is Part 4 of 4 of <a href="../">SPACE, taken apart</a>. <a href="../control-plane/">Part 1</a> turns a request
+              into a Postgres row and a pod; <a href="../worker-and-vm/">Part 2</a> runs the worker, Firecracker, templates and
+              snapshots; <a href="../command-and-network/">Part 3</a> follows the command into the guest and every packet out of it.
+              This part asks who holds root and where credentials go, reads the E2B-compatible door, and ends with the adoption
+              picture and the findings register.
+            </p>
+          </div>
+
+          <h2 id="p4-who-holds-root"><span class="secnum">01</span>The wall, and who holds root behind it</h2>
+          <p class="lede">
+            Parts 1 to 3 followed one agent's sandbox from a Postgres row to a microVM, a command and a packet. This last part
+            asks what an engineer must settle before running agent code on any platform: whom you have to trust, and what is
+            worth taking. Its thesis is that SPACE spends its security engineering around the VM, not inside it. Firecracker on
+            KVM is the wall. Behind it three host components hold root, internal calls are narrowed to per-method authorities, and
+            credentials are minted outside the guest for one hour and one object. A second door lets unmodified E2B agents in, on
+            different terms. The part ends with the adoption picture (<a href="#p4-adoption">§07</a>) and the register of all 83
+            findings (<a href="#p4-register">§08</a>).
+          </p>
+          <p>
+            Perplexity's July post puts the design in one line: "SPACE treats the sandbox as untrusted by default" (fetched
+            10 December 2026; their words). SPACE's own architecture page is more candid about the other side of the wall.
+            <code>space/docs/architecture.md:491</code> <span class="src">from the docs</span>: "Firecracker isolates guest
+            execution. Host-side services still require privileges to manage VMs, storage, and networking." That sentence, a
+            paragraph on tokens and one on data-plane drain are the whole "Security boundaries" section. The substantive model lives in
+            <code>internal-rpc-tls.md</code>, the credential design doc and code comments, which is drift a reader has to work
+            around (<a href="#D63">D63</a>). Figure 1 draws one worker node from the guest outward.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-trust-map">
+            <div class="figure-head">
+              <span class="figure-label">Figure 1</span>
+              <p class="figure-title">One worker node from the guest outward: who holds root, and how each hop out of the node authenticates</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 580" style="min-width: 700px" role="img" aria-label="Nested boxes for one worker node. Outermost, root on the host: node-manager privileged with host network and host PID, a runtime supervisor installed as a host systemd unit with Delegate=yes, and build-manager privileged on builder nodes. Inside, restricted node services under fixed UIDs 950 to 965: non-root, no capabilities, read-only root filesystem; node-api uses the host network, sandbox-manager the host PID namespace, and the credential manager identifies peers by SO_PEERCRED UID. Inside that, per sandbox: jailer and Firecracker under UID 10,000 plus slot, and a net-gateway under UID 2,000,000 plus slot. Innermost, the untrusted guest microVM with the agent code, spaced accepting vsock only from CID 2, and a trust store that holds the SPACE root certificate if staged. Outside the node: the control plane calls node-api over server-authenticated TLS with a bearer token; the credential manager calls AWS STS for one-hour, one-prefix credentials and reads Secrets Manager in an org-tagged session; an operator-supplied key broker serves opt-in encryption; the gateway reaches the internet after a policy decision.">
+                <defs>
+                  <marker id="fig-p4-trust-map-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-trust-map-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text class="svg-lane" x="16" y="28">One worker node: bare metal with /dev/kvm</text>
+                <text class="svg-lane" x="800" y="148">Outside the node</text>
+                <rect x="16" y="44" width="600" height="518" rx="8" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <rect x="32" y="76" width="568" height="474" rx="7" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="46" y="98">Root on the host</text>
+                <text class="svg-sub" x="46" y="116">node-manager: privileged, host network + host PID</text>
+                <text class="svg-sub" x="46" y="132">runtime supervisor: host systemd unit, Delegate=yes</text>
+                <text class="svg-sub" x="46" y="148">build-manager (builder nodes): privileged</text>
+                <rect x="48" y="162" width="536" height="376" rx="6" fill="#ffffff" stroke="#3c6f97"/>
+                <text class="svg-step" x="62" y="184">Restricted node services, fixed UIDs 950–965</text>
+                <text class="svg-sub" x="62" y="202">non-root, no capabilities, read-only root fs</text>
+                <text class="svg-sub" x="62" y="218">node-api: hostNetwork, listens on :9800</text>
+                <text class="svg-sub" x="62" y="234">sandbox-manager: hostPID</text>
+                <text class="svg-sub" x="62" y="250">credential manager: peers by SO_PEERCRED UID</text>
+                <rect x="64" y="266" width="504" height="260" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="78" y="288">Per sandbox</text>
+                <text class="svg-sub" x="78" y="306">jailer + Firecracker, UID 10,000 + slot</text>
+                <text class="svg-sub" x="78" y="322">net-gateway, UID 2,000,000 + slot</text>
+                <rect x="80" y="338" width="472" height="176" rx="6" fill="#dfede5" stroke="#367f59" stroke-width="2"/>
+                <text class="svg-step" x="94" y="360">Guest microVM (untrusted)</text>
+                <text class="svg-num" x="538" y="360" text-anchor="end">THE WALL: KVM</text>
+                <text class="svg-sub" x="94" y="380">agent code: python3 -c 'print(2+2)'</text>
+                <text class="svg-sub" x="94" y="396">spaced: accepts vsock only from CID 2</text>
+                <text class="svg-sub" x="94" y="412">trust store: SPACE root cert, if staged</text>
+                <text class="svg-sub" x="94" y="428">no AWS key, no internal token</text>
+                <rect x="800" y="160" width="264" height="66" rx="5" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="814" y="182">Control plane</text>
+                <text class="svg-sub" x="814" y="200">API, cluster-controller,</text>
+                <text class="svg-sub" x="814" y="216">data plane</text>
+                <line x1="800" y1="214" x2="592" y2="214" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-trust-map-k)"/>
+                <text class="svg-note" x="624" y="206">server-auth TLS + bearer</text>
+                <rect x="800" y="240" width="264" height="82" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="814" y="262">AWS account</text>
+                <text class="svg-sub" x="814" y="280">STS, S3, Secrets Manager,</text>
+                <text class="svg-sub" x="814" y="296">Private CA (SPACE root)</text>
+                <line x1="586" y1="250" x2="796" y2="250" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-trust-map-k)"/>
+                <text class="svg-note" x="624" y="268">STS: 1 h, one prefix</text>
+                <text class="svg-note" x="624" y="284">org-tagged secret reads</text>
+                <rect x="800" y="340" width="264" height="66" rx="5" fill="#ffffff" stroke="#b8b8b1" stroke-dasharray="5 4"/>
+                <text class="svg-step" x="814" y="362">Internet</text>
+                <text class="svg-sub" x="814" y="380">after the gateway's policy</text>
+                <text class="svg-sub" x="814" y="396">decision (Part 3)</text>
+                <line x1="570" y1="322" x2="796" y2="366" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-trust-map-b)"/>
+                <text class="svg-note" x="660" y="324">TPROXY, then SNAT</text>
+                <rect x="800" y="430" width="264" height="66" rx="5" fill="#ece6f3" stroke="#765b98"/>
+                <text class="svg-step" x="814" y="452">External key broker</text>
+                <text class="svg-sub" x="814" y="470">operator's own; only for</text>
+                <text class="svg-sub" x="814" y="486">opt-in volume encryption</text>
+                <line x1="800" y1="462" x2="618" y2="462" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-trust-map-k)"/>
+                <text class="svg-note" x="624" y="454">https + token, BYOK only</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Rings are drawn by privilege, not by process tree. Root sits in the outermost ring; the guest holds no credential for
+              anything outside it. Thick black arrows are authenticated control calls, the thin blue one is guest traffic. Read
+              from the Kind charts the cluster installer re-uses and <code>node-identities.sh</code> <span class="src">from the code</span>;
+              Part 2 owns the jail and Part 3 the wire.
+            </p>
+          </figure>
+
+          <p>
+            <strong>Root is concentrated.</strong> A survey of the Kind charts, which the cluster installer re-uses as 15 symlinked
+            subcharts, finds only two node services <code>privileged: true</code> <span class="recon">measured here</span>
+            (<code>security-ops/privileges.py</code> → <code>privileges.txt</code>). node-manager is a root pod on the host network
+            and host PID namespace. It mounts jail root filesystems and snapshot memory, creates loop and device-mapper devices,
+            unshares network namespaces, writes <code>/sys/fs/cgroup/space</code> and programs nftables
+            (the chart <code>space-node-manager-local</code>, <code>templates/daemonset.yaml:231-240</code>). Its init
+            container reaches into the host with <code>nsenter --target 1</code> and installs the runtime supervisor as a host
+            systemd service. <code>space/scripts/k8s/node-manager-init.sh:48-53</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>ExecStart=/space/bin/space-runtime-supervisor-svc
+Restart=always
+RestartSec=1
+KillMode=process
+OOMScoreAdjust=-997
+Delegate=yes</code></pre>
+          <p>
+            build-manager is the other: privileged root on builder nodes, where it loop-mounts images, drives the node's containerd
+            and enters build VMs' namespaces to SSH in. node-manager makes no Kubernetes API calls, so its service-account token is
+            not mounted. Figure 2 lays the survey out service by service.
+          </p>
+
+          <figure class="figure" id="fig-p4-privilege-table">
+            <div class="figure-head">
+              <span class="figure-label">Figure 2</span>
+              <p class="figure-title">Who holds which privilege on a worker, by chart</p>
+            </div>
+            <div class="figure-body">
+              <table style="min-width: 640px">
+                <thead>
+                  <tr><th>Service</th><th>privileged</th><th>hostPID</th><th>hostNetwork</th><th>restricted</th><th>why</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>node-manager</td><td style="background: var(--red-soft)">yes</td><td style="background: var(--red-soft)">yes</td><td style="background: var(--red-soft)">yes</td><td>no</td><td>mounts, loop and dm devices, netns, cgroups, nftables</td></tr>
+                  <tr><td>runtime supervisor</td><td style="background: var(--red-soft)" colspan="3">host systemd root service, <code>Delegate=yes</code></td><td>—</td><td>launches jailer, Firecracker and gateways</td></tr>
+                  <tr><td>build-manager</td><td style="background: var(--red-soft)">yes</td><td style="background: var(--red-soft)">yes</td><td>no</td><td>no</td><td>builder nodes: images, containerd, build VMs</td></tr>
+                  <tr><td>sandbox-manager</td><td>no</td><td style="background: var(--orange-soft)">yes</td><td>no</td><td style="background: var(--green-soft)">yes</td><td>authorizes gateways by <code>SO_PEERCRED</code> pid</td></tr>
+                  <tr><td>node-api</td><td>no</td><td>no</td><td style="background: var(--orange-soft)">yes</td><td style="background: var(--green-soft)">yes</td><td>the API dials <code>host_ip:9800</code></td></tr>
+                  <tr><td>credential, node-ctl, template, runtime, volume managers</td><td>no</td><td>no</td><td>no</td><td style="background: var(--green-soft)">yes</td><td>non-root, no capabilities, read-only root fs</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Red is root on the host, orange a shared host namespace, green the restricted container
+              (<code>_helpers.tpl:445-457</code> in the node-service chart). Counted by
+              <code>privileges.py</code> over the Kind <code>*-local</code> charts <span class="recon">measured here</span>; a debug chart
+              is also privileged and is left out.
+            </p>
+          </figure>
+
+          <p>
+            <strong>Unprivileged is not unshared.</strong> Seven services run non-root with every capability dropped, but two still
+            share a host namespace. sandbox-manager runs <code>hostPID: true</code> so it can authorize each gateway by the
+            <code>SO_PEERCRED</code> pid of its control connection; node-api runs <code>hostNetwork: true</code> because the API dials
+            it on the node's address. sandbox-manager, the largest service, cannot touch btrfs itself. It asks node-manager for
+            send, receive and destroy by domain id, so it cannot smuggle host paths
+            (<code>l40_api/sbx/mgr/server/src/btrfs_via_nodemgr.rs:1-13</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <strong>A UID is a credential.</strong> Every node service runs under a fixed Linux identity from one shell file, seven
+            users and sixteen groups in the range 950–965, generated into Rust at build time
+            (<code>space/infra/space/identity/node-identities.sh:2-40</code>). volume-manager is always UID 964, so the kernel's
+            peer credentials on a Unix socket become an authorization input (§03). Operator accounts get only client-socket
+            groups, and the file says why (<code>:30-31</code>): "Direct cache/run writes stay scoped to services so RPC
+            authorization remains the control point." On AWS all of this runs on bare-metal workers, <code>m5d.metal</code> by
+            default, because Firecracker needs <code>/dev/kvm</code>
+            (<code>space/infra/space/aws/reference/cluster/variables.tf:73-82</code>).
+          </p>
+          <p>
+            Two questions handed on by Part 2 stay open, because no code here settles them. Host hardening beyond Firecracker's
+            production guide (SMT, KSM, microcode) was not checked. And the seed bakes one builder SSH key into every derived
+            root filesystem (<a href="#D32">D32</a>); whether that sshd is reachable depends on whether an ingress route to port
+            22 is ever minted, which needs a live install to see.
+          </p>
+
+          <h2 id="p4-internal-rpc"><span class="secnum">02</span>Server-auth TLS, bearer tokens, narrow authorities</h2>
+          <p>
+            Part 1 ends when the public API has authenticated the agent's key and written the operation. Every hop after that is
+            internal RPC: the API and data plane calling node-api on a worker, workers calling the cluster API, builders and the
+            ingress-activation listener. SPACE checks each call in three layers, and Figure 3 draws them as
+            rungs. The first proves the server. The second identifies the caller by a token. The third decides, per method, what
+            that caller may do.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-auth-ladder">
+            <div class="figure-head">
+              <span class="figure-label">Figure 3</span>
+              <p class="figure-title">Three rungs for one node-api call, and the two defaults that weaken them</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 400" style="min-width: 700px" role="img" aria-label="A caller passes three rungs. Transport: TLS, server-authenticated only with no client CA, rustls on AWS-LC with TLS 1.2 still enabled, at most 64 pending handshakes, 10 seconds on the server and 15 on the client. Identity: a bearer token, either the static shared token compared in constant time or a Kubernetes service-account JWT checked by TokenReview with 8 reviews in flight, a 5 second timeout and 50 per second per pod, cached 30 seconds when accepted and 2 seconds when denied. Authority: seven narrow per-method grants. Under transport: one space-node-api key per EKS cluster proves some worker, not this worker. Under identity and authority: the static fallback defaults to true, so the static token stays accepted beside TokenReview; once Kubernetes auth is configured, a static-token caller loses policy mutation, tokenless WaitReady, route refresh, template transfer and unscoped catalog reads.">
+                <defs>
+                  <marker id="fig-p4-auth-ladder-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="16" y="30">One call to node-api on host_ip:9800</text>
+                <rect x="16" y="90" width="140" height="70" rx="5" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="30" y="118">Caller</text>
+                <text class="svg-sub" x="30" y="138">API, data plane,</text>
+                <text class="svg-sub" x="30" y="152">controller</text>
+                <line x1="156" y1="125" x2="186" y2="125" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-auth-ladder-k)"/>
+                <rect x="190" y="50" width="260" height="160" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-num" x="204" y="72">1 · TRANSPORT</text>
+                <text class="svg-sub" x="204" y="94">TLS, server-auth only:</text>
+                <text class="svg-sub" x="204" y="110">no client CA, so no mTLS</text>
+                <text class="svg-sub" x="204" y="130">rustls on AWS-LC,</text>
+                <text class="svg-sub" x="204" y="146">TLS 1.2 still enabled</text>
+                <text class="svg-sub" x="204" y="166">≤ 64 pending handshakes</text>
+                <text class="svg-sub" x="204" y="186">server 10 s, client 15 s</text>
+                <line x1="450" y1="125" x2="480" y2="125" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-auth-ladder-k)"/>
+                <rect x="484" y="50" width="260" height="160" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-num" x="498" y="72">2 · IDENTITY: BEARER</text>
+                <text class="svg-sub" x="498" y="94">static shared token,</text>
+                <text class="svg-sub" x="498" y="110">compared in constant time</text>
+                <text class="svg-sub" x="498" y="130">or TokenReview JWT:</text>
+                <text class="svg-sub" x="498" y="146">8 in flight, 5 s, 50/s</text>
+                <text class="svg-sub" x="498" y="166">cache 30 s accept,</text>
+                <text class="svg-sub" x="498" y="182">2 s deny; fails closed</text>
+                <line x1="744" y1="125" x2="774" y2="125" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-auth-ladder-k)"/>
+                <rect x="778" y="50" width="286" height="160" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-num" x="792" y="72">3 · SEVEN AUTHORITIES</text>
+                <text class="svg-sub" x="792" y="94">WaitReady lifecycle</text>
+                <text class="svg-sub" x="792" y="110">network-policy mutation</text>
+                <text class="svg-sub" x="792" y="126">session-route refresh</text>
+                <text class="svg-sub" x="792" y="142">template-release read</text>
+                <text class="svg-sub" x="792" y="158">template transfer</text>
+                <text class="svg-sub" x="792" y="174">firewall-rules fetch</text>
+                <text class="svg-sub" x="792" y="190">firewall-rules report</text>
+                <rect x="190" y="240" width="260" height="62" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="204" y="264">one space-node-api key</text>
+                <text class="svg-sub" x="204" y="280">per EKS cluster: proves</text>
+                <text class="svg-sub" x="204" y="296">"some worker", not "this one"</text>
+                <rect x="484" y="240" width="580" height="62" rx="5" fill="#f3dfdc" stroke="#ad4b43" stroke-width="2"/>
+                <text class="svg-step" x="498" y="264">Default: SPACE_K8S_TOKEN_AUTH_STATIC_FALLBACK_ENABLED=true</text>
+                <text class="svg-sub" x="498" y="288">the static token stays accepted beside TokenReview (D58)</text>
+                <rect x="484" y="318" width="580" height="66" rx="5" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 4"/>
+                <text class="svg-step" x="498" y="340">Kubernetes auth configured ⇒ the static token is demoted</text>
+                <text class="svg-sub" x="498" y="360">no policy mutation, tokenless WaitReady, route refresh,</text>
+                <text class="svg-sub" x="498" y="376">template transfer; catalog reads node-scoped</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Authentication is coarse and authority is fine-grained. A stolen static token still passes rung 2 by default; rung 3
+              is what limits it. Constants from <code>internal_transport.rs</code>, <code>rpc/auth/src/k8s.rs:56-76</code> and
+              <code>rpc/auth/src/lib.rs:248-252</code>, <code>:296-309</code>, <code>:397-423</code> <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <p>
+            <strong>Transport proves the server.</strong> ClusterApi, NodeApi and BuildManager listeners and their callers
+            require TLS by default (<code>space/docs/internal-rpc-tls.md:5-7</code>). A client refuses an <code>http</code> URI unless
+            <code>SPACE_INTERNAL_RPC_INSECURE_DEV</code> is set, and even then a listener holding only one of certificate or key fails
+            rather than downgrading (<code>l10_foundation/common/grpc/transport/src/internal_transport.rs:205-209</code>,
+            <code>:455-458</code>). The server builder installs an identity and a 10 s handshake timeout and no client CA, so there
+            is no mutual TLS (<code>:460-464</code>). Each listener admits at most 64 unfinished handshakes, and the client allows
+            15 s, the server's 10 plus 5 for time spent in the kernel's accept queue (<code>:20-31</code>;
+            <code>internal_transport/incoming.rs:15</code>) <span class="src">from the code</span>. The stack is rustls on AWS-LC,
+            with TLS 1.2 still enabled.
+          </p>
+          <p>
+            The docs are plain about what this does not buy. On EKS every NodeApi listener shares one <code>space-node-api</code>
+            key. <code>space/docs/internal-rpc-tls.md:26-34</code> <span class="src">from the docs</span>: "A shared worker DNS
+            identity authenticates membership in that service, not a distinct worker. … Use per-node certificate identities when
+            this threat must be excluded. Adding mTLS alone does not distinguish servers sharing an identity." Per-node
+            certificates are left to the operator, so a holder of the key can pose as any worker (<a href="#D59">D59</a>). The
+            leaves themselves live a year. A Terraform apply reissues one only within 60 days of expiry, the module schedules no
+            applies, and listeners load their identity only at startup (<code>:63-66</code>). Without scheduled applies and
+            restarts, expiry is an outage (<a href="#D60">D60</a>).
+          </p>
+          <p>
+            <strong>A token names the caller.</strong> Callers read bearer tokens from files under
+            <code>/var/run/space-auth/</code>, falling back to environment variables only when no path is set
+            (<code>l10_foundation/bearer/token/src/lib.rs:20</code>, <code>:61-62</code>). node-api accepts either a static shared
+            token, compared in constant time, or a projected Kubernetes service-account JWT checked by TokenReview
+            (<code>l40_api/rpc/auth/src/lib.rs:553</code>, <code>:591</code>). The TokenReview path is built against token sprays.
+            Eight distinct reviews may be in flight, each gets 5 s, a pod makes at most 50 a second, and failures are not cached,
+            so an unreachable API server fails closed. Accepted tokens are cached 30 s and denials 2 s, keyed by a SHA-256 of
+            token and audience, never past the JWT's own expiry minus 5 s (<code>rpc/auth/src/k8s.rs:56-76</code>,
+            <code>:905-908</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Then the default that matters. <code>rpc/auth/src/lib.rs:248-252</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>static_fallback_enabled: env_bool_default_from_environment(
+    env,
+    SPACE_K8S_TOKEN_AUTH_STATIC_FALLBACK_ENABLED_ENV,
+    true,
+),</code></pre>
+          <p>
+            With TokenReview on, the shared static token is still accepted. A leaked copy authenticates to every node-api normal
+            surface until an operator turns fallback off <span class="recon">reconstruction</span>, not observed here, and only the ingress-activation section of the docs says to
+            (<code>internal-rpc-tls.md:164-166</code>; <a href="#D58">D58</a>). The variable the cluster-controller uses to find that
+            token file, <code>SPACE_NODE_API_INTERNAL_TOKEN_PATH</code>, is read in release code and absent from every page under
+            <code>docs/</code> (<a href="#D61">D61</a>).
+          </p>
+          <p>
+            <strong>Authority is per method.</strong> Authentication yields a caller value carrying seven grants
+            (<code>lib.rs:300-309</code>). Once Kubernetes auth is configured, a static-token caller is treated as a migration
+            fallback that a lower-trust service may also hold: it may not mutate policy, drive the tokenless WaitReady path,
+            refresh a session route, transfer templates, or read the template catalog unscoped (<code>:397-423</code>). The
+            comments name the attack each grant stops. Policy RPCs "carry an attacker-controllable <code>authority</code> and
+            <code>generation</code>", so a forwarded "<code>authority=cluster</code> write with an inflated generation still wins"
+            unless node-api restricts them to trusted service accounts (<code>:320-326</code>). Catalog reads by TokenReview
+            identities are always node-scoped, because <code>caller_org_id</code> is caller-supplied and unverifiable
+            (<code>:353-361</code>); that scoping landed the day after the public release (<code>f9050d7b4</code>, 2026-10-06)
+            <span class="recon">measured here</span>. Every inbound request also has the bridge caller-policy header stripped
+            before authentication, so a caller cannot forge it (<code>:180-184</code>). Authentication here is coarse, and the
+            narrowing is done by these grants.
+          </p>
+
+          <h2 id="p4-credentials"><span class="secnum">03</span>Credentials never enter the VM</h2>
+          <p>
+            On the first night the running example's sandbox reaches its six-hour idle deadline and suspends
+            (<a href="../control-plane/#p1-day-two">Part 1</a>). volume-manager must upload the snapshot to S3
+            (<a href="../worker-and-vm/#p2-suspend">Part 2</a>), but it holds no standing AWS key. It asks the credential manager,
+            credmgr, for an RFC 8693 token exchange, one of the eight RPCs on its gRPC service
+            (<code>space/proto/credential/manager/v1/credential_manager.proto:6-109</code>). Figure 4
+            follows the exchange. Every input that decides what the credential may touch is derived by credmgr, not asserted by
+            the caller.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-storage-exchange">
+            <div class="figure-head">
+              <span class="figure-label">Figure 4</span>
+              <p class="figure-title">The overnight suspend's storage credential: derived actor, derived tenant, one hour, one prefix</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 410" style="min-width: 700px" role="img" aria-label="Sequence with five lifelines: volume-manager running as UID 964, the node credential agent, credmgr, AWS STS and S3. volume-manager asks for an exchange for the snapshot prefix; the agent forwards it, delegating the actor, which is derived from the peer UID 964. credmgr takes the tenant from the sandbox row, checks the authorization matrix and requires a lifetime of exactly 3,600 seconds. credmgr calls STS AssumeRole for 3,600 seconds with an inline session policy of at most 2,048 bytes naming one prefix. A dashed red mark notes that an unset vend role stops all issuance. Credentials for one prefix return to volume-manager, which PUTs the snapshot to S3.">
+                <defs>
+                  <marker id="fig-p4-storage-exchange-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-storage-exchange-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <rect x="20" y="30" width="150" height="46" rx="5" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="34" y="50">volume-manager</text>
+                <text class="svg-sub" x="34" y="67">UID 964</text>
+                <rect x="240" y="30" width="150" height="46" rx="5" fill="#ffffff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="254" y="50">node credential</text>
+                <text class="svg-sub" x="254" y="67">agent</text>
+                <rect x="460" y="30" width="150" height="46" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="474" y="50">credmgr</text>
+                <text class="svg-sub" x="474" y="67">credential manager</text>
+                <rect x="700" y="30" width="150" height="46" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="714" y="50">AWS STS</text>
+                <rect x="910" y="30" width="150" height="46" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="924" y="50">S3 bucket</text>
+                <line x1="95" y1="76" x2="95" y2="396" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="315" y1="76" x2="315" y2="396" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="535" y1="76" x2="535" y2="396" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="775" y1="76" x2="775" y2="396" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="985" y1="76" x2="985" y2="396" stroke="#b8b8b1" stroke-dasharray="3 4"/>
+                <line x1="95" y1="116" x2="311" y2="116" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-storage-exchange-k)"/>
+                <text class="svg-note" x="104" y="108">exchange for the snapshot prefix</text>
+                <text class="svg-sub" x="104" y="134">Unix socket: peer UID 964</text>
+                <line x1="315" y1="160" x2="531" y2="160" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-storage-exchange-k)"/>
+                <text class="svg-note" x="324" y="152">actor delegated: Volume Manager</text>
+                <rect x="440" y="176" width="190" height="80" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-sub" x="450" y="196">tenant ← sandbox row</text>
+                <text class="svg-sub" x="450" y="214">matrix: may write</text>
+                <text class="svg-sub" x="450" y="230">sandbox artifacts</text>
+                <text class="svg-sub" x="450" y="244">TTL must be 3,600 s</text>
+                <line x1="535" y1="276" x2="771" y2="276" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-storage-exchange-k)"/>
+                <text class="svg-note" x="560" y="268">AssumeRole 3,600 s</text>
+                <text class="svg-sub" x="560" y="294">inline policy ≤ 2,048 B</text>
+                <line x1="720" y1="258" x2="720" y2="300" stroke="#ad4b43" stroke-width="2" stroke-dasharray="4 3"/>
+                <text class="svg-note" x="790" y="268">vend role unset ⇒</text>
+                <text class="svg-note" x="790" y="284">no credential is issued</text>
+                <line x1="775" y1="326" x2="99" y2="326" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-storage-exchange-b)"/>
+                <text class="svg-note" x="330" y="318">credentials for one prefix, one hour</text>
+                <line x1="95" y1="370" x2="981" y2="370" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-storage-exchange-b)"/>
+                <text class="svg-note" x="330" y="362">PUT suspend_snapshots/&lt;shard&gt;/&lt;sandbox&gt;/&lt;snapshot_id&gt;/…</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The caller supplies only what it wants to touch. Who it is comes from the kernel, whose data it is comes from
+              Postgres, and how long it lasts is fixed. A <span class="recon">reconstruction</span> from
+              <code>credmgr/server/src/storage_exchange.rs</code> and <code>space/docs/space/design/credential-token-exchange.md</code>;
+              nothing here called AWS.
+            </p>
+          </figure>
+
+          <p>
+            <strong>The actor comes from the transport.</strong> Over a Unix socket credmgr reads the peer's UID from the kernel.
+            Over TCP it uses the Kubernetes service account. A caller that presents only the shared static token resolves to a
+            coarse <code>Plaintext</code> principal, which this path always refuses. Only the node credential agent may claim an
+            actor on another's behalf, and only for volume-manager or template-manager.
+            <code>l40_api/credmgr/server/src/storage_exchange.rs:576-586</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>ResolvedCaller::UdsPeer(identity) =&gt; {
+    require_no_actor_claim(actor_token, actor_token_type)?;
+    if identity.uid() == users::SPACE_VOLMGR.uid {
+        Ok(ClientService::VolumeManager)
+    } else if identity.uid() == users::SPACE_TMPLMGR.uid {
+        Ok(ClientService::TemplateManager)
+    } else {
+        Err(StorageExchangeError::UnauthorizedActor)
+    }
+}
+ResolvedCaller::Plaintext =&gt; Err(StorageExchangeError::UnauthorizedActor),</code></pre>
+          <p>
+            This is where §01's fixed UIDs pay off. The authorization matrix lets volume-manager read and write sandbox artifacts,
+            volume-manager and template-manager read templates, and build-manager read and write templates and build inputs;
+            everything else, sandbox-manager included, is denied (<code>:601-614</code>). The tenant is never the caller's to name.
+            <code>credential-token-exchange.md:51</code> <span class="src">from the docs</span>: "Tenant identity is not
+            caller-controlled." A sandbox subject resolves its organization from the sandbox row.
+          </p>
+          <p>
+            <strong>One hour, one prefix.</strong> The exchange accepts exactly one lifetime, 3,600 s; any other or missing
+            <code>requested_expires_in</code> is rejected (<code>:520-525</code>; <code>credmgr/client/src/lib.rs:280</code>). Issuance is
+            STS <code>AssumeRole</code> with an inline session policy naming only the validated object or prefix, checked against a
+            2,048-byte cap before the call (<code>storage_exchange.rs:24</code>). The design doc adds the guarantee that makes it
+            safe to reason about (<code>credential-token-exchange.md:120-121</code>): "The role's identity policy and the session
+            policy intersect, so neither can widen the other." Leaving <code>SPACE_CREDMGR_S3_VEND_ROLE_ARN</code> unset is the
+            documented emergency stop for all storage issuance, and audit events never carry tokens, keys or the policy
+            (<code>:145-147</code>, <code>:183-188</code>). The whole credmgr server is about 22.8k lines of Rust, 10,960 outside
+            test files <span class="recon">measured here</span> (<code>security-ops/counts.txt</code>).
+          </p>
+          <p>
+            <strong>Encryption at rest is opt-in twice.</strong> credmgr also roots envelope encryption: per-organization KEKs that
+            never leave it, and one volume DEK per sandbox shared by its rootfs copy-on-write layer and its suspend snapshots
+            (<code>credential_manager.proto:79-83</code>). It is off unless both the org's BYOK flag and the cluster-wide
+            <code>SPACE_BYOK_VOLUME_ENCRYPTION</code> are set; it is stamped at create and BYOK sandboxes skip the warm pool
+            (<code>l40_api/api/src/controllers/sandbox/queries.rs:408-430</code>). The production KEK root is an external key
+            broker. The repository ships only a Kind fixture, and the installer refuses to render without the operator's own https
+            broker, CA and token (<a href="#D66">D66</a>).
+          </p>
+          <p>
+            <strong>The chain behind interception.</strong> When the gateway intercepts the agent's HTTPS
+            (<a href="../command-and-network/#p3-gateway-decides">Part 3</a> owns the policy), it signs leaves under a chain that
+            credmgr anchors, drawn in Figure 5. The node generates and keeps its own CA key; credmgr has AWS
+            Private CA certify it at pathLen:1 (<code>credmgr/server/src/node_ca.rs:1-6</code>). The request carries no node id,
+            because every node's credmgr shares one ServiceAccount and a supplied id would be unauthenticated. The validity window
+            is the only brake on a leaked node key. <code>credmgr/intermediate/ca/src/lib.rs:48-50</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>/// Validity of every node intermediate CA certificate. Guests validate neither
+/// CRL nor OCSP, so this window is the only bound on a leaked node signing key.
+pub const INTERMEDIATE_VALIDITY: Duration = Duration::from_secs(7 * 24 * 60 * 60);</code></pre>
+
+          <figure class="figure wide" id="fig-p4-ca-chain">
+            <div class="figure-head">
+              <span class="figure-label">Figure 5</span>
+              <p class="figure-title">The interception certificate chain, and the separate internal-RPC chain it must not be confused with</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 420" style="min-width: 700px" role="img" aria-label="Four boxes left to right. SPACE root in AWS Private CA, P-256, every issuance in CloudTrail, the only signing backend. Node intermediate CA: key generated on the node, pathLen 1, valid 7 days, no node id in the request, refreshed in its final hour. Gateway CA: key generated in the gateway, pathLen 0, cannot outlive the node CA, renews at 70 to 75 percent of its remaining life, relayed by sandbox-manager at most 4 at a time with 40 seconds each. Leaf per host: 24 hours, CN SPACE Gateway, host in SAN; upstreams are checked against compiled-in Mozilla roots. Below: the guest trust store holds the root certificate baked into seed if staged, so rotating it means rebuilding seed and its descendants; guests check no CRL or OCSP, so validity is the only bound. A separate strip shows the internal-RPC chain: a per-cluster CA made by Terraform issues one-year leaves for ClusterApi, NodeApi, BuildManager and ingress activation, renewed by a Terraform apply within 60 days of expiry and a restart.">
+                <defs>
+                  <marker id="fig-p4-ca-chain-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-ca-chain-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text class="svg-lane" x="16" y="28">TLS interception: each box signs the next</text>
+                <rect x="16" y="44" width="236" height="140" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="30" y="66">SPACE root</text>
+                <text class="svg-sub" x="30" y="88">AWS Private CA, P-256</text>
+                <text class="svg-sub" x="30" y="106">every issuance in</text>
+                <text class="svg-sub" x="30" y="122">CloudTrail</text>
+                <text class="svg-sub" x="30" y="142">the only signing</text>
+                <text class="svg-sub" x="30" y="158">backend</text>
+                <line x1="252" y1="114" x2="276" y2="114" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-ca-chain-k)"/>
+                <rect x="280" y="44" width="250" height="140" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="294" y="66">Node intermediate CA</text>
+                <text class="svg-sub" x="294" y="88">key generated on the node</text>
+                <text class="svg-sub" x="294" y="106">pathLen:1, valid 7 days</text>
+                <text class="svg-sub" x="294" y="124">request has no node id</text>
+                <text class="svg-sub" x="294" y="142">refreshed in its</text>
+                <text class="svg-sub" x="294" y="158">final hour</text>
+                <line x1="530" y1="114" x2="554" y2="114" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-ca-chain-k)"/>
+                <rect x="558" y="44" width="250" height="140" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="572" y="66">Gateway CA</text>
+                <text class="svg-sub" x="572" y="88">key generated in gateway</text>
+                <text class="svg-sub" x="572" y="106">pathLen:0, ≤ node CA life</text>
+                <text class="svg-sub" x="572" y="124">renews at 70–75 % of</text>
+                <text class="svg-sub" x="572" y="140">remaining life</text>
+                <text class="svg-sub" x="572" y="160">relay: ≤ 4 at once, 40 s</text>
+                <line x1="808" y1="114" x2="832" y2="114" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-ca-chain-k)"/>
+                <rect x="836" y="44" width="228" height="140" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="850" y="66">Leaf per host</text>
+                <text class="svg-sub" x="850" y="88">24 h, CN "SPACE</text>
+                <text class="svg-sub" x="850" y="104">Gateway", host in SAN</text>
+                <text class="svg-sub" x="850" y="124">upstream checked</text>
+                <text class="svg-sub" x="850" y="140">against compiled-in</text>
+                <text class="svg-sub" x="850" y="156">Mozilla roots</text>
+                <line x1="134" y1="184" x2="134" y2="210" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#fig-p4-ca-chain-p)"/>
+                <rect x="16" y="214" width="514" height="64" rx="5" fill="#ece6f3" stroke="#765b98" stroke-dasharray="5 4"/>
+                <text class="svg-sub" x="30" y="238">guest trust store: root cert baked into seed, if staged</text>
+                <text class="svg-sub" x="30" y="258">rotation = rebuild seed and every descendant (D33)</text>
+                <rect x="558" y="214" width="506" height="64" rx="5" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="572" y="238">guests check no CRL or OCSP:</text>
+                <text class="svg-sub" x="572" y="258">the 7-day window is the only bound on a leaked key</text>
+                <text class="svg-lane" x="16" y="314">A different chain: internal RPC on EKS</text>
+                <rect x="16" y="328" width="300" height="70" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="30" y="352">per-cluster CA,</text>
+                <text class="svg-sub" x="30" y="370">made by Terraform</text>
+                <line x1="316" y1="363" x2="340" y2="363" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-ca-chain-k)"/>
+                <rect x="344" y="328" width="720" height="70" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="358" y="352">one-year leaves: ClusterApi, NodeApi, BuildManager, ingress activation</text>
+                <text class="svg-sub" x="358" y="372">renewed only by a Terraform apply within 60 days of expiry, then a restart</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The root never signs a leaf, and no key leaves the box that generated it. Interception still needs the guest to trust
+              the root and the origin to chain to Mozilla's roots. From <code>node_ca.rs</code>, <code>intermediate/ca/src/lib.rs</code>,
+              the gateway's <code>certificates/authority.rs</code> and <code>internal-rpc-tls.md</code>
+              <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <p>
+            What interception then demands of origins and guests is
+            <a href="../command-and-network/#p3-gateway-decides">Part 3</a>'s (<a href="#D51">D51</a>). The root certificate is template content, so rotating it means rebuilding seed and everything
+            derived from it (<a href="#D33">D33</a>).
+          </p>
+          <p>
+            <strong>Injected credentials are fenced.</strong> An API key the agent's policy injects into outbound requests is
+            resolved from Secrets Manager in a session tagged with the organization, whose policy allows reading only secrets
+            carrying the same tag, at most 16 KiB within 10 s (<code>credmgr/server/src/aws_secrets_manager.rs:5-7</code>,
+            <code>:37-38</code>). The resolver then guards against a race. <code>credential_injection_authority.rs:5-11</code>
+            <span class="src">from the code</span> lists the steps: read the sandbox's node, execution and committed intent in one
+            statement, fence that snapshot to the authenticated node and execution generation, resolve only references derived
+            from it, then "Read the complete snapshot again and discard material if any authorizing state changed during provider
+            access." This is the code behind Perplexity's July line "With SPACE, credentials never pass into the sandbox." One path is different: a
+            command's <code>env</code> is stored whole on its session row for 24 h (<a href="#D40">D40</a>).
+          </p>
+
+          <h2 id="p4-operating"><span class="secnum">04</span>Operating it: configuration, upgrades, supply chain</h2>
+          <p>
+            SPACE is run through environment variables, Helm values and node images. The tooling is disciplined; the
+            assurance behind the code is thinner.
+          </p>
+          <p>
+            <strong>Configuration claims to be complete.</strong> <code>space/docs/configuration.md:5-6</code>
+            <span class="src">from the docs</span>: "Every <code>SPACE_*</code> environment variable listed here is a supported
+            operator setting. Variables that are not listed are not read by release binaries." The page lists 367. Non-test Rust
+            and Go name 449 such literals by a path-filter heuristic, 81 of them neither documented nor test hooks; a stricter
+            filter gives 382 coded and 306 in both <span class="recon">measured here</span>
+            (<code>security-ops/count_config.py</code> → <code>config_counts.txt</code>). The heuristic over-counts, but two
+            variables are certainly read and undocumented: the node-api token path (<a href="#D61">D61</a>) and
+            <code>SPACE_TLS_INTERCEPTION_EXEMPTIONS</code> (<a href="#D54">D54</a>). SPACE's own CI guard, run here read-only, confirms
+            the other half of the claim: no documented variable is read through a test hook <span class="recon">measured here</span>
+            (<code>env_guard.txt</code>).
+          </p>
+          <p>
+            Kill switches are uniform with one deliberate exception (<code>configuration.md:26-30</code>): "Loops that are on by
+            default treat any value other than a truthy one as off, so a typo stops the loop instead of leaving it running. The
+            one exception is <code>SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED</code>", because a mistaken off would strand every
+            create (<a href="#D15">D15</a>).
+          </p>
+          <p>
+            <strong>The installer refuses dev values.</strong> The generic cluster chart re-uses the Kind charts and needs
+            Kubernetes 1.30 or later. Its <code>validate.yaml</code> carries 41 failure messages that refuse Kind's development
+            secrets, Postgres passwords, the fixture key broker and the Direct substrate <span class="recon">measured here</span>
+            (<code>counts.txt</code>). It also refuses to enable firewall-rules delivery, the firewall-rules controller and drain
+            v2, which are Kind-only at the pin (<a href="#D69">D69</a>).
+          </p>
+          <p>
+            <strong>Nodes are replaced, not patched.</strong> Node AMIs are baked from EKS AL2023 with automatic updates off, and
+            auditd watches SPACE and vendor binaries, configuration, sudoers and identity files with 31 rules. Every directly
+            downloaded artifact is SHA-256 pinned except the one that boots every guest
+            (<code>space/infra/space/packer/README.md:28-29</code>): "Firecracker's CI bucket publishes none for guest kernels, so
+            the kernel's pin records the file as first downloaded." The same image gives the <code>deploy</code> account
+            <code>NOPASSWD: ALL</code> (<code>packer/scripts/base/08-sudoers.sh:14</code>; <a href="#D67">D67</a>).
+          </p>
+          <p>
+            <strong>Guest agents upgrade in place.</strong> Of three modes, a manual wake-and-upgrade works today, a
+            manager-owned upgrade of running 0.8.2+ guests is automatic, and offline maintenance of dormant sandboxes is
+            "Planned; not implemented" (<code>space/docs/spaced-upgrades.md:13-17</code>). The automatic mode probes at most 8
+            guests per 60 s pass, needs a 120 s quiet window and backs off 15 minutes when a guest is busy. A per-node circuit
+            breaker stops a target digest after failures in three distinct sandboxes, but it lives in memory, so a sandbox-manager
+            restart re-admits a digest that already failed (<code>sbx/mgr/server/src/service/guest_update/automatic.rs:21-24</code>,
+            <code>:178-202</code>; <a href="#D68">D68</a>).
+          </p>
+          <p>
+            <strong>The supply chain passes by exemption.</strong> CI runs <code>cargo vet --locked</code>, <code>cargo deny</code>
+            for advisories, licences and sources but not <code>bans</code>, and clippy with <code>-D warnings</code>. The resolved
+            graph has 1,038 packages, 736 of them third-party, and 538 of those pass vet by exemption; there is one first-party
+            audit and 81 trusted publisher entries <span class="recon">measured here</span>
+            (<code>security-ops/supply_chain.py</code> → <code>supply_chain.txt</code>). That one audit is a delta of
+            <code>form_urlencoded</code> 1.2.2 → 1.2.3, "Accepted after an AI-assisted comparison of the published crates"
+            (<code>space/supply-chain/audits.toml:8</code>). Ten advisory bumps "Carry forward the existing exemption" rather than
+            audit (<a href="#D64">D64</a>). Fuzzing has one target, the guest-link DHCP codec, run for 30 s on pull requests that
+            touch it and never on a schedule (<a href="#D65">D65</a>). Unsafe Rust is small and concentrated: 165 non-test blocks,
+            111 of them in the in-guest agent, with 16 crates, sandbox-manager among them, forbidding it
+            <span class="recon">measured here</span> (<code>unsafe_count.py</code>, a heuristic count).
+          </p>
+          <p>
+            <strong>Policy without releases.</strong> <code>space/SECURITY.md:29</code> <span class="src">from the docs</span>: "Only
+            the most recent minor release receives security fixes." The repository has no tags and the workspace version is
+            <code>0.8.2</code> (<a href="#D62">D62</a>). Reports go to GitHub private advisories or
+            <code>space-team@perplexity.ai</code>. Ten commit messages since release name RUSTSEC advisories, so fixes land on
+            main, and an adopter tracks main.
+          </p>
+
+          <h2 id="p4-e2b-door"><span class="secnum">05</span>The E2B door</h2>
+          <p>
+            Now run the example through the second door. ECW, SPACE's E2B-compatible surface, lets an agent keep its E2B code and
+            change two values: <code>E2B_DOMAIN</code> and <code>E2B_API_KEY</code>. The SDK addresses envd as
+            <code>{port}-{sandboxID}.{domain}</code>, so the operator pairs <code>api.&lt;domain&gt;</code> with the API and
+            <code>*.&lt;domain&gt;</code> with the data plane in <code>SPACE_ECW_HOSTS</code>
+            (<code>e2b/packages/python-sdk/e2b/connection_config.py:53-58</code>, <code>:145-159</code>; <code>space/docs/ecw.md:17-31</code>). A
+            malformed value is logged and becomes an empty list, so every ECW call answers 404 instead of the service failing at
+            startup. The key is an <code>ecw</code>-surface API key, minted through the admin API or by
+            <code>scripts/seed-api-key.sh</code>, which prints SQL and bypasses the admin audit log.
+          </p>
+          <p>
+            What ECW promises is narrow. <code>space/docs/ecw.md:9-11</code> <span class="src">from the docs</span>: "ECW is a
+            compatibility target maintained by SPACE, not an implementation of a versioned open E2B specification. The tested
+            baseline is the Python packages <code>e2b==2.21.1</code> and <code>e2b-code-interpreter==2.6.2</code>." Of the 53
+            operations in that release's OpenAPI spec, ECW implements 15. Of the 23 the SDK's high-level classes can call, 12 work
+            and 11 answer an E2B-shaped 501: sandbox metrics, snapshot create and list, template delete, three tag calls and four
+            volume calls <span class="recon">measured here</span> (<code>ecw-ecosystem/ecw_route_map.py</code> →
+            <code>ecw_route_map.out</code>). Code that uses them fails at run time, not at import (<a href="#D75">D75</a>). All 17
+            envd Connect RPCs are routed, over the Connect protocol's JSON codec only, which is what both pinned SDKs send.
+            Figure 6 puts the two doors side by side.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-two-doors">
+            <div class="figure-head">
+              <span class="figure-label">Figure 6</span>
+              <p class="figure-title">Two doors into one controller, and how much of E2B's surface the second one covers</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 390" style="min-width: 700px" role="img" aria-label="The Native door, POST /v1/sandboxes, answers 202 with an operation id, requires an Idempotency-Key and takes the per-org quota lock; it writes a durable public_operations row that the dispatcher executes before reaching the sandbox controller. The ECW door, POST /sandboxes, answers 201 synchronously with the sandbox body, takes no idempotency key and no quota lock, and calls the controller's create directly, which mints a fresh sandbox id and waits for ready. ECW fork goes to the durable side with a mandatory key. Below, a bar of the 53 operations in E2B's 2.21.1 OpenAPI spec: 12 used by the SDK and implemented, 11 used by the SDK and answered 501, 3 implemented but not used by the SDK, 27 neither. envd: 17 of 17 Connect RPCs routed.">
+                <defs>
+                  <marker id="fig-p4-two-doors-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-two-doors-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <rect x="16" y="30" width="320" height="96" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="30" y="52">Native: POST /v1/sandboxes</text>
+                <text class="svg-sub" x="30" y="74">202 + op_… to poll</text>
+                <text class="svg-sub" x="30" y="92">Idempotency-Key mandatory</text>
+                <text class="svg-sub" x="30" y="110">per-org quota lock</text>
+                <rect x="16" y="160" width="320" height="96" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="30" y="182">ECW: POST /sandboxes</text>
+                <text class="svg-sub" x="30" y="204">201, sandbox body, synchronous</text>
+                <text class="svg-sub" x="30" y="222">no idempotency key</text>
+                <text class="svg-sub" x="30" y="240">no quota lock (D2)</text>
+                <line x1="336" y1="78" x2="396" y2="78" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-two-doors-k)"/>
+                <rect x="400" y="40" width="270" height="76" rx="6" fill="#ffffff" stroke="#3c6f97"/>
+                <text class="svg-step" x="414" y="62">public_operations row</text>
+                <text class="svg-sub" x="414" y="82">durable, leased, replayable;</text>
+                <text class="svg-sub" x="414" y="100">run by the dispatcher</text>
+                <line x1="670" y1="78" x2="756" y2="122" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-two-doors-k)"/>
+                <line x1="336" y1="215" x2="756" y2="215" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-two-doors-k)"/>
+                <text class="svg-note" x="500" y="207">create(): fresh id, waits for ready</text>
+                <path d="M 336 240 C 440 240, 460 200, 460 120" fill="none" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#fig-p4-two-doors-p)"/>
+                <text class="svg-note" x="472" y="150">fork: durable, key required</text>
+                <rect x="760" y="100" width="304" height="140" rx="6" fill="#f7f7f5" stroke="#252525"/>
+                <text class="svg-step" x="774" y="124">Sandbox controller</text>
+                <text class="svg-sub" x="774" y="146">same substrate, same</text>
+                <text class="svg-sub" x="774" y="164">Firecracker microVM</text>
+                <text class="svg-lane" x="16" y="296">E2B 2.21.1 OpenAPI: 53 operations</text>
+                <rect x="16" y="308" width="237" height="34" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="24" y="330">SDK uses, ECW serves: 12</text>
+                <rect x="253" y="308" width="217" height="34" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-sub" x="261" y="330">SDK uses, 501: 11</text>
+                <rect x="470" y="308" width="59" height="34" fill="#dfede5" stroke="#367f59" stroke-dasharray="3 3"/>
+                <text class="svg-sub" x="494" y="330">3</text>
+                <rect x="529" y="308" width="535" height="34" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="537" y="330">not called by the SDK, 501: 27</text>
+                <text class="svg-sub" x="16" y="372">envd: 17 of 17 Connect RPCs routed, JSON codec only; /metrics and /envs answer 501</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Both doors reach the same VM; only the Native one goes through the durable operation. The coverage bar is counted by
+              <code>ecw_route_map.py</code> against the pinned spec and SDK imports <span class="recon">measured here</span>; the
+              dashed "3" are implemented routes the SDK never calls.
+            </p>
+          </figure>
+
+          <p>
+            <strong>Create is synchronous, and not idempotent.</strong> <code>Sandbox.create(template="seed")</code> expects a
+            usable sandbox back, so ECW's translation sets <code>wait_until_ready</code> and the handler answers 201 with the
+            sandbox, where Native answers 202 and an operation to poll. The wait runs in a spawned task, so a client disconnect
+            drops the wait and not the create. But ECW calls the controller's <code>create</code>, which mints a fresh id per
+            request with no idempotency key, and the code records what follows.
+            <code>l40_api/api/src/controllers/sandbox/responses.rs:479-484</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>// rollback on this arm. `create` mints a fresh `SandboxId` per request
+// with no idempotency key, so a retryable 503 here claims a second
+// slot and starts a second sandbox while the first stays `started`
+// under an id the caller never sees. See `db_contention_error`'s
+// exception. This is the `wait_until_ready` arm — the one ECW create
+// takes — so it is the more common of the two, not the edge case.</code></pre>
+          <p>
+            A retried ECW create can leave an orphan the caller cannot name <span class="recon">reconstruction</span>, not observed here (<a href="#D70">D70</a>); ECW creates also skip the
+            per-org quota lock (<a href="#D2">D2</a>). ECW fork is the exception: it goes through the durable operation store
+            with a mandatory <code>Idempotency-Key</code>. The 201 carries envd and traffic tokens that are stateless HMACs over a
+            label, the sandbox UUID and an epoch, so there is no token table; a previous-key slot covers rotation and an internal
+            epoch bump revokes. ECW always reports <code>envdVersion</code> <code>0.5.7</code>, the pinned SDK's highest feature gate
+            (<a href="#D77">D77</a>).
+          </p>
+          <p>
+            <strong>A command is a login shell with a hard limit.</strong> <code>commands.run("python3 -c 'print(2+2)'")</code> does
+            not send an argv. The pinned SDK wraps it as <code>cmd="/bin/bash"</code>, <code>args=["-l", "-c", cmd]</code>
+            (<code>e2b/packages/python-sdk/e2b/sandbox_sync/commands/command.py:252-254</code>), so the agent's code runs under a
+            login bash where Native runs argv with no shell. The SDK's default <code>timeout=60</code> travels as a Connect
+            header, and ECW makes it the guest process timeout (<code>l40_api/data/plane/server/src/ecw_process.rs:737-749</code>).
+            A build started with defaults is SIGKILLed at 60 s, not merely disconnected <span class="recon">reconstruction</span>, not observed here (<a href="#D73">D73</a>). The start goes
+            straight to the guest through node-api with no session row. Replay needs a caller <code>Idempotency-Key</code>, and the
+            docs concede "the pinned SDK's <code>commands.run</code> cannot set one per call" (<code>ecw.md:421</code>), so a stock
+            retry can run the command twice (<a href="#D74">D74</a>).
+          </p>
+          <p>
+            <strong>Timeout means something else.</strong> E2B defines <code>timeout</code> as a time to live from create. ECW folds
+            <code>timeout</code>, <code>autoPause</code> and <code>autoResume</code> into one access-idle stage: suspend when
+            <code>autoPause</code>, otherwise delete, and wake on access only when both flags are set
+            (<code>l40_api/sandbox/lifecycle/src/timeout_policy.rs:38-66</code>). Any access pushes the deadline out, so a busy
+            sandbox outlives the TTL its client set <span class="recon">reconstruction</span>, not observed here (<a href="#D71">D71</a>). With SDK defaults the sandbox is deleted, not
+            suspended, 300 s after the last access, the opposite of Native's suspend after six hours; an agent that uses both doors
+            gets two policies <span class="recon">reconstruction</span>, not observed here (<a href="#D72">D72</a>). Figure 7 lays the four behaviours on one time axis.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-ecw-lifecycle">
+            <div class="figure-head">
+              <span class="figure-label">Figure 7</span>
+              <p class="figure-title">One sandbox's end under E2B's contract, ECW's defaults, ECW with auto-pause, and Native</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 340" style="min-width: 700px" role="img" aria-label="Four lanes on a time axis, not to scale. E2B's contract: the sandbox lives 300 seconds from create, then is gone. ECW with SDK defaults: every access pushes the deadline out, and the sandbox is deleted 300 seconds after the last access. ECW with autoPause and autoResume, optionally space.delete_after: the sandbox suspends after idle, an access wakes it, and a trailing delete stage removes it later. Native default: the sandbox suspends after 6 hours idle, does not wake, the next command gets 409 sandbox_not_running, and the agent calls :wake.">
+                <defs>
+                  <marker id="fig-p4-ecw-lifecycle-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="16" y="24">Time from create (not to scale)</text>
+                <line x1="300" y1="310" x2="1060" y2="310" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="300" y="328">create</text>
+                <text class="svg-step" x="16" y="62">E2B contract</text>
+                <text class="svg-sub" x="16" y="80">TTL from create</text>
+                <rect x="300" y="48" width="240" height="26" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="310" y="66">running</text>
+                <text class="svg-sub" x="548" y="66">300 s: deleted, whatever the use</text>
+                <text class="svg-step" x="16" y="128">ECW, SDK defaults</text>
+                <text class="svg-sub" x="16" y="146">access-idle, delete</text>
+                <rect x="300" y="114" width="480" height="26" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <line x1="360" y1="108" x2="360" y2="146" stroke="#252525" stroke-width="2"/>
+                <line x1="430" y1="108" x2="430" y2="146" stroke="#252525" stroke-width="2"/>
+                <line x1="520" y1="108" x2="520" y2="146" stroke="#252525" stroke-width="2"/>
+                <text class="svg-sub" x="370" y="132">accesses</text>
+                <text class="svg-sub" x="788" y="132">300 s after last access: deleted</text>
+                <text class="svg-step" x="16" y="194">ECW, autoPause</text>
+                <text class="svg-sub" x="16" y="212">+ autoResume (+ delete_after)</text>
+                <rect x="300" y="180" width="220" height="26" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <rect x="520" y="180" width="170" height="26" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="530" y="198">suspended</text>
+                <rect x="690" y="180" width="170" height="26" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="700" y="198">woken by access</text>
+                <rect x="860" y="180" width="110" height="26" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="978" y="198">deleted</text>
+                <text class="svg-step" x="16" y="260">Native default</text>
+                <text class="svg-sub" x="16" y="278">6 h, wake.on empty</text>
+                <rect x="300" y="246" width="260" height="26" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-sub" x="310" y="264">running</text>
+                <rect x="560" y="246" width="200" height="26" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="570" y="264">suspended at 6 h</text>
+                <text class="svg-sub" x="768" y="264">command → 409, then :wake</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Same SDK call, four different ends. Only the first is what an E2B client was written against. From
+              <code>timeout_policy.rs:38-75</code>, <code>routes/e2b/translate.rs:168-178</code> and the E2B spec's
+              <code>timeout</code> field <span class="src">from the code</span>; the Native rule is
+              <a href="../control-plane/#p1-day-two">Part 1's</a>.
+            </p>
+          </figure>
+
+          <p>
+            The rest is translation detail with sharp corners. Status collapses SPACE's lifecycle to <code>running</code> or
+            <code>paused</code>, and E2B <code>pause</code> and <code>resume</code> mean SPACE suspend and restore. Metadata values are
+            re-typed, so a whitespace-padded integer comes back trimmed (<a href="#D78">D78</a>). On a deny-by-default
+            <code>network</code> config that allows a domain, ECW adds 8.8.8.8 and 1.1.1.1, which reach only the gateway's
+            policy-gated DNS (<a href="#D76">D76</a>). The docs say fork is "used by the tested Python SDK", which has no fork call
+            (<a href="#D80">D80</a>). Smaller items complete the list: template-build comments still describe the design before runtime apps, a comment drift (<a href="#D79">D79</a>); <code>docs/ecw.md</code> omits the raw <code>SPACE_ECW_CREDENTIAL_KEY</code> form that code still reads, a minor gotcha (<a href="#D81">D81</a>); and the E2B clone's package metadata reads 2.21.0 at the 2.21.1 tag (<a href="#D82">D82</a>). One question stays open: per-client concurrency slots keyed on
+            <code>X-Client-ID</code> guard ECW creates, and whether they bite for a stock SDK that sends no such header needs a live
+            burst to see. SPACE's own advice is plain (<code>ecw.md:483-484</code>): "New SPACE integrations should normally use
+            the SPACE API." ECW is a migration ramp, not a contract.
+          </p>
+
+          <h2 id="p4-how-built"><span class="secnum">06</span>A repository written for agents</h2>
+          <p>
+            An adopter also adopts a codebase and the team behind it. At the pin SPACE has 302 crates and 1,661,599 lines of
+            Rust, 72 % of them in the <code>l40_api</code> layer and 49.6 % in dedicated test files
+            <span class="recon">measured here</span> (<code>ecw-ecosystem/layer_stats.py</code>, <code>test_share.py</code>). The public
+            history starts with one squashed commit on 2026-10-05; the pin is commit 2,117. In the 66.3 days between, 2,116
+            commits landed, 31.9 a day. One author wrote 53 % of them and the top five 85.3 % (<code>commit_stats.py</code>).
+          </p>
+          <p>
+            <strong>Structure arrived after release.</strong> The initial commit had 111 crates in two flat directories and six
+            <code>AGENTS.md</code> files. archcheck and <code>ARCHITECTURE.toml</code> arrived on 2026-10-13 (#291), every crate moved
+            into a layer directory on 2026-11-04 (#1368), and by the pin there are 302 crates and 33 instruction files
+            (<code>growth.sh</code>). A ratchet in that file is a per-file cap on lines matching a pattern; the baseline may only
+            shrink, and a pull request that raises a cap is reported. Run over the pinned checkout, archcheck reports no findings
+            across 2,243 production Rust files; its ratchet and layer-diff rules need a base baseline and were skipped <span class="recon">measured here</span> (<code>archcheck.out</code>).
+            <code>ARCHITECTURE.toml</code> has changed in 119 commits, more than the whole ECW route module's 68. Figure
+            8 lays the two months out.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-repo-skeleton">
+            <div class="figure-head">
+              <span class="figure-label">Figure 8</span>
+              <p class="figure-title">Two months of public history: commits per week, the share showing agent involvement, and the milestones</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 340" style="min-width: 700px" role="img" aria-label="Bars of commits per ISO week from week 41 to week 50 of 2026: 157, 232, 230, 143, 257, 56, 188, 316, 473 and 64 (week 50 is partial, to the pin). A line shows the monthly share of commits with an explicit agent-involvement signal, a lower bound: 7.2 percent in October, 30.8 in November, 37.4 in early December. Milestones: the initial public commit on 5 October with 111 crates and 6 AGENTS.md files, archcheck on 13 October (#291), the pull-request template on 21 October (#796), the layer move on 4 November (#1368), and the pin on 10 December with 302 crates and 33 AGENTS.md files.">
+                <text class="svg-lane" x="16" y="24">Commits per week (bars) · agent-signal share (line)</text>
+                <line x1="80" y1="280" x2="1000" y2="280" stroke="#b8b8b1"/>
+                <line x1="84" y1="62" x2="84" y2="280" stroke="#765b98" stroke-dasharray="4 4"/>
+                <text class="svg-sub" x="88" y="44">initial: 111 crates, 6 AGENTS.md</text>
+                <line x1="185" y1="66" x2="185" y2="280" stroke="#765b98" stroke-dasharray="4 4"/>
+                <text class="svg-sub" x="189" y="60">archcheck #291</text>
+                <line x1="290" y1="62" x2="290" y2="280" stroke="#765b98" stroke-dasharray="4 4"/>
+                <text class="svg-sub" x="310" y="44">PR template #796</text>
+                <line x1="474" y1="66" x2="474" y2="280" stroke="#765b98" stroke-dasharray="4 4"/>
+                <text class="svg-sub" x="478" y="60">layer move #1368</text>
+                <line x1="947" y1="62" x2="947" y2="280" stroke="#765b98" stroke-dasharray="4 4"/>
+                <text class="svg-sub" x="943" y="44" text-anchor="end">pin: 302 crates, 33 AGENTS.md</text>
+                <rect x="98" y="217.2" width="56" height="62.8" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="190" y="187.2" width="56" height="92.8" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="282" y="188" width="56" height="92" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="374" y="222.8" width="56" height="57.2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="466" y="177.2" width="56" height="102.8" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="558" y="257.6" width="56" height="22.4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="650" y="204.8" width="56" height="75.2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="742" y="153.6" width="56" height="126.4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="834" y="90.8" width="56" height="189.2" fill="#e0ebf2" stroke="#3c6f97"/>
+                <rect x="926" y="254.4" width="56" height="25.6" fill="#e0ebf2" stroke="#3c6f97" stroke-dasharray="3 3"/>
+                <text class="svg-num" x="126" y="211" text-anchor="middle">157</text>
+                <text class="svg-num" x="218" y="181" text-anchor="middle">232</text>
+                <text class="svg-num" x="310" y="182" text-anchor="middle">230</text>
+                <text class="svg-num" x="402" y="217" text-anchor="middle">143</text>
+                <text class="svg-num" x="494" y="171" text-anchor="middle">257</text>
+                <text class="svg-num" x="586" y="251" text-anchor="middle">56</text>
+                <text class="svg-num" x="678" y="199" text-anchor="middle">188</text>
+                <text class="svg-num" x="770" y="147" text-anchor="middle">316</text>
+                <text class="svg-num" x="862" y="85" text-anchor="middle">473</text>
+                <text class="svg-num" x="954" y="248" text-anchor="middle">64</text>
+                <text class="svg-sub" x="126" y="298" text-anchor="middle">W41</text>
+                <text class="svg-sub" x="218" y="298" text-anchor="middle">W42</text>
+                <text class="svg-sub" x="310" y="298" text-anchor="middle">W43</text>
+                <text class="svg-sub" x="402" y="298" text-anchor="middle">W44</text>
+                <text class="svg-sub" x="494" y="298" text-anchor="middle">W45</text>
+                <text class="svg-sub" x="586" y="298" text-anchor="middle">W46</text>
+                <text class="svg-sub" x="678" y="298" text-anchor="middle">W47</text>
+                <text class="svg-sub" x="770" y="298" text-anchor="middle">W48</text>
+                <text class="svg-sub" x="862" y="298" text-anchor="middle">W49</text>
+                <text class="svg-sub" x="954" y="298" text-anchor="middle">W50</text>
+                <polyline points="264,244 632,126 908,93" fill="none" stroke="#d98226" stroke-width="2"/>
+                <circle cx="264" cy="244" r="4" fill="#d98226"/>
+                <circle cx="632" cy="126" r="4" fill="#d98226"/>
+                <circle cx="908" cy="93" r="4" fill="#d98226"/>
+                <text class="svg-note" x="242" y="264">Oct 7.2 %</text>
+                <text class="svg-note" x="600" y="114">Nov 30.8 %</text>
+                <text class="svg-note" x="1000" y="112" text-anchor="end">Dec 37.4 %</text>
+                <text class="svg-sub" x="80" y="326">2026-10-05 → 2026-12-10 · W50 is partial · share is a lower bound (explicit signals only)</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The layout, the ratchets and most instruction files are younger than the public release, and the agent-signal share
+              rose as they landed; no causation is shown. Counted from the pinned history by <code>commit_stats.py</code>,
+              <code>agent_signal_union.py</code> and <code>growth.sh</code> <span class="recon">measured here</span>.
+            </p>
+          </figure>
+
+          <p>
+            <strong>Written for coding agents.</strong> Each of the 33 <code>AGENTS.md</code> files has a <code>CLAUDE.md</code>
+            symlink, the root one asks to stay under Codex's 32 KiB budget, and nine skills ship with the repository. The root
+            file sets fleet rules: never <code>git merge</code>, default-off switches for new customer-affecting automation, and
+            explicit approval for destructive operations. <code>space/CONTRIBUTING.md:40-41</code> asks agent-assisted authors to
+            "disclose AI assistance in the pull request description instead of adding automation-only
+            <code>Co-authored-by</code> trailers." Trailer counts therefore read zero. Explicit signals put agent involvement at
+            503 of 2,116 commits, 23.8 %, a lower bound (<a href="#D83">D83</a>).
+          </p>
+          <p>
+            <strong>Peers.</strong> SPACE is Apache-2.0, and outside contributions need a CLA and an agreed issue first.
+            Perplexity's October post says SPACE replaced "our commercially available sandbox provider" and created sandboxes
+            three to five times faster; both are their claims, and neither post names the provider. On isolation SPACE sits with
+            E2B's own infrastructure, AWS Lambda and Fargate, and Fly.io on the Firecracker and KVM side, away from gVisor, which
+            intercepts system calls instead of virtualising hardware.
+          </p>
+
+          <h2 id="p4-adoption"><span class="secnum">07</span>What an agent platform should take from SPACE</h2>
+          <p>
+            The question for a platform that runs agent code is not whether SPACE is good, but which of three paths its facts
+            support: run SPACE whole as the sandbox tier, borrow pieces of it, or neither. This section gives facts only. Each
+            names the ledger ids it rests on (so: security-ops, ecw: ecw-ecosystem, ao: api-operations, cp: control-plane,
+            nv: node-vm, ts: templates-snapshots, gd: guest-dataplane, net: network) and links the section that explains it. The ledger ids are
+            finding ids in the private research dossier, kept outside this repository, so they cannot be followed from here; the
+            section links carry the evidence a reader can check. No
+            effort, cost or time figure appears, because none was measured; nothing in the collection was booted.
+            Figure 9 is the summary.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-adoption-matrix">
+            <div class="figure-head">
+              <span class="figure-label">Figure 9</span>
+              <p class="figure-title">The adoption picture: what each path gives, what it requires, and what to change on day one</p>
+            </div>
+            <div class="figure-body">
+              <table style="min-width: 640px">
+                <thead>
+                  <tr><th>Path</th><th>What you get</th><th>What it requires</th><th>Change on day one</th><th>Ledger</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td style="background: var(--blue-soft)"><strong>Adopt whole</strong></td><td>durable, idempotent lifecycle; credentials outside the VM; fail-closed per-sandbox egress; portable incremental suspend; an E2B door</td><td style="background: var(--red-soft)">x86_64 KVM hosts (bare metal on AWS), btrfs, Kubernetes 1.30+ with a custom RuntimeClass, Postgres, Redis, AWS S3, STS, Secrets Manager and Private CA, root node daemons</td><td style="background: var(--orange-soft)">static-token fallback off; a wake policy; snapshot retention on; treat <code>succeeded</code> as not ready</td><td>so:F14, F77, F79, F80; ao:F94, F99; ts:F63</td></tr>
+                  <tr><td style="background: var(--green-soft)"><strong>Borrow a pattern</strong></td><td>leased operations, fingerprinted keys, create-then-attach sessions, the privilege split, hashed templates, netns + TPROXY, scoped token exchange</td><td>your own store, guest agent, proxy and cloud credentials; each pattern below names its needs</td><td>—</td><td>cp:F7–F21; ao:F49–F56; gd:F45; nv:F33–F35; ts:F16–F22; net:F27; so:F30–F37</td></tr>
+                  <tr><td style="background: var(--green-soft)"><strong>Borrow a leaf crate</strong></td><td>ECW credential tokens, Lease election, idempotency keys, archcheck, the Firecracker client</td><td>Rust; crates that built and passed their tests here without the rest of SPACE</td><td>—</td><td>ecw:F100, F68; cp:F115; ao:F110; nv:F1, F96</td></tr>
+                  <tr><td style="background: var(--paper-soft)"><strong>Neither</strong></td><td>—</td><td>applies when hosts have no <code>/dev/kvm</code>, or when durable output, port-level egress, retry-safe E2B creates or hard E2B TTLs are required</td><td>—</td><td>so:F77; gd:F51; net:F47; ecw:F34, F54</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Borrowing is the path with the fewest preconditions. Every cell is a fact at the pin with the ledger ids beside it;
+              the sections below link each to the part that explains it. No row carries an estimate.
+            </p>
+          </figure>
+
+          <h3>Adopt whole: run SPACE as the sandbox tier</h3>
+          <p>
+            <strong>Hosts.</strong> The documented install needs Linux x86_64 with <code>/dev/kvm</code>,
+            <code>/dev/net/tun</code>, loop devices and btrfs; a VM host needs nested virtualization, and on AWS the reference worker
+            and builder pools are bare metal, <code>m5d.metal</code> (so:F77, F79; ecw:F98; <a href="#p4-who-holds-root">§01</a>).
+            Suspend and wake rest on btrfs and on Firecracker Diff snapshots, which Firecracker 1.15.1 still calls a developer
+            preview and whose first capture of a cold-booted VM is correct only with swap off (nv:F2, F103, F104;
+            <a href="../worker-and-vm/#p2-suspend">Part 2</a>).
+          </p>
+          <p>
+            <strong>Orchestration.</strong> The documented install is Kubernetes. The cluster chart needs version 1.30 or later,
+            a custom RuntimeClass and SPACE's Go containerd shim (so:F80; cp:F50–F53;
+            <a href="../control-plane/#p1-substrate">Part 1</a>). The Kubernetes-free Direct substrate exists but lists 17 refused or
+            missing features, among them drain, forks and node pools, and nothing retries a failed Direct retire (cp:F47, F48;
+            <a href="#D12">D12</a>). Firewall-rules delivery and drain v2 are Kind-only (so:F82; <a href="#D69">D69</a>).
+          </p>
+          <p>
+            <strong>Services.</strong> Postgres holds operations, sessions and policy; Redis holds the activation limiter, which
+            fails open (ao:F86). AWS supplies S3, STS for storage leases, Secrets Manager for injected credentials and Private CA as
+            the only interception signer; encryption at rest also needs a key broker SPACE does not ship (so:F35, F41, F43, F47;
+            net:F73; <a href="#p4-credentials">§03</a>).
+          </p>
+          <p>
+            <strong>Root on every node.</strong> node-manager is privileged with host network and PID, a root systemd supervisor
+            sits on the host, build-manager is privileged on builders, and sandbox-manager and node-api share host namespaces
+            (so:F51–F55; <a href="#p4-who-holds-root">§01</a>).
+          </p>
+          <p>
+            <strong>Operations.</strong> 367 documented variables (so:F73). Internal RPC certificates renewed by a Terraform apply
+            and a restart (so:F12; <a href="#D60">D60</a>). Snapshot retention off by default (ts:F62, F63; <a href="#D31">D31</a>). A
+            guest-update circuit breaker that resets on restart (so:F89; <a href="#D68">D68</a>). Four defaults deserve a decision
+            before the first agent arrives: turn the static-token fallback off (so:F14; <a href="#D58">D58</a>); choose a wake
+            policy, because the default answers a resting sandbox's command with 409 (ao:F94–F96;
+            <a href="../control-plane/#p1-day-two">Part 1</a>); turn retention on; and treat operation <code>succeeded</code> as not
+            yet ready (ao:F99; <a href="#D6">D6</a>).
+          </p>
+          <p>
+            <strong>What it buys.</strong> Durable, idempotent lifecycle operations (ao:F33–F56;
+            <a href="../control-plane/#p1-operation">Part 1</a>). Credentials that stay out of the VM (so:F46; §03). Egress forced
+            through a per-sandbox gateway that fails closed (net:F24, F27, F33; <a href="../command-and-network/#p3-one-slot">Part 3</a>).
+            Incremental suspend that another node can restore (nv:F102; ts:F20;
+            <a href="../worker-and-vm/#p2-wake-restore">Part 2</a>). A door for existing E2B agents (ecw:F1, F6;
+            <a href="#p4-e2b-door">§05</a>).
+          </p>
+          <p>
+            <strong>Governance.</strong> Apache-2.0 (ecw:F87). No release tags, while security fixes are promised for "the most
+            recent minor release" (so:F70; <a href="#D62">D62</a>). 31.9 commits a day, one author at 53 %, and outside changes
+            gated on a CLA and prior scope agreement (ecw:F78, F80, F86; <a href="#p4-how-built">§06</a>). Perplexity's scale and
+            speed figures are self-reported (ecw:F88, F89).
+          </p>
+
+          <h3>Borrow pieces: patterns without SPACE's services</h3>
+          <p>
+            Each pattern travels without SPACE, and each brings its own needs.
+          </p>
+          <ul>
+            <li><strong>Durable intent with a leased executor.</strong> Accept, write an operation row, claim it with
+              <code>FOR UPDATE SKIP LOCKED</code> under a fencing generation, serialize per sandbox, cap per tenant, finish in a
+              typed terminal record. Needs Postgres, claim renewal and stale reclaim (ao:F33–F43; cp:F7–F9, F15–F21;
+              <a href="../control-plane/#p1-dispatcher">Part 1</a>).</li>
+            <li><strong>Mandatory idempotency keys with body fingerprints.</strong> The client must persist key and body before
+              sending, and unknown fields never reach the fingerprint (ao:F49–F56, F100;
+              <a href="../control-plane/#p1-auth-idempotency">Part 1</a>; <a href="#D1">D1</a>).</li>
+            <li><strong>Create-then-attach command sessions,</strong> where the session id is also the process id and the
+              idempotency key. Needs a sessions table and a guest agent that honours caller-assigned ids; output is kept only 60 s
+              after exit, so the agent loop owns its transcripts (gd:F32–F37, F45, F51;
+              <a href="../command-and-network/#p3-command-is-a-session">Part 3</a>; <a href="#D39">D39</a>).</li>
+            <li><strong>The three-way privilege split.</strong> An unprivileged lifecycle service, a root node agent that alone
+              holds VMM sockets and takes ids rather than paths, and a launcher that refuses unfenced mutations (nv:F30, F33–F35;
+              so:F54, F57; <a href="../worker-and-vm/#p2-worker-shape">Part 2</a>).</li>
+            <li><strong>Content-addressed templates.</strong> Hash the expanded image, publish the manifest last, verify after
+              pull (ts:F16–F22; <a href="../worker-and-vm/#p2-template-identity">Part 2</a>).</li>
+            <li><strong>A network namespace per sandbox</strong> with a fail-closed forward drop and TPROXY of every packet into a
+              per-sandbox proxy, so a missing proxy leaks nothing. SPACE's policy on top is port-blind and its denies are not a
+              blocklist (net:F24, F27, F33, F47, F50; <a href="../command-and-network/#p3-one-slot">Part 3</a>;
+              <a href="#D48">D48</a>, <a href="#D49">D49</a>).</li>
+            <li><strong>Narrow per-method authorities</strong> on top of authentication, each commented with the attack it stops
+              (so:F15–F18; <a href="#p4-internal-rpc">§02</a>).</li>
+            <li><strong>Storage credentials by scoped token exchange:</strong> one-hour STS, a per-object session policy, actor
+              from the transport, tenant from the database, a kill switch. Needs AWS STS and S3, a database for tenant lookup,
+              and transport-derived identity such as fixed UIDs with <code>SO_PEERCRED</code> or TokenReview (so:F28, F30–F37;
+              §03).</li>
+            <li><strong>Credentials injected at the gateway,</strong> fenced to committed policy. This brings TLS interception and
+              with it a CA hierarchy, a guest trust root baked into templates, and exemptions for non-HTTP TLS (so:F44, F46, F47;
+              net:F70, F73, F74; ts:F36; §03; <a href="#D51">D51</a>).</li>
+            <li><strong>The engineering system:</strong> shrink-only archcheck ratchets, layer directories and per-subtree
+              <code>AGENTS.md</code> files. They accompanied growth from 111 to 302 crates in two months while at least 23.8 % of
+              commits disclosed agent involvement; no causation is shown (ecw:F64–F69, F71, F84, F102; §06).</li>
+          </ul>
+          <p>
+            <strong>Leaf code that built and passed its tests here</strong> <span class="recon">measured here</span>: the ECW
+            credential crate, stateless HMAC tokens with epoch revocation and previous-key rotation and no database, 3 tests
+            (ecw:F9–F12, F100); the Lease-only leader-election crate, 60 tests (cp:F115); the idempotency-key crate, 2 tests and
+            6 doctests (ao:F110); archcheck, clean over the pinned tree with its baseline-diff rules skipped (ecw:F68); and the 536-line Firecracker HTTP client,
+            11 tests (nv:F1, F96). Not liftable alone: the ECW translation lives inside the API service crate and calls the sandbox controller
+            (ecw:F101), and the data plane is bound to SPACE's cluster API and token store (gd:F37, F96–F98).
+          </p>
+
+          <h3>Neither: where SPACE does not fit</h3>
+          <p>
+            <strong>No KVM, no SPACE.</strong> Every documented deployment needs <code>/dev/kvm</code> (so:F77, F79). Platforms
+            without it isolate differently: Modal isolates each container "using primitives like gVisor or microVMs", and gVisor is an application kernel that intercepts system calls rather than virtualising hardware (ecw:F94). Daytona's README does not name its isolation technology, so it is not placed here (ecw:F96). E2B's
+            own infrastructure is also Firecracker on KVM (ecw:F92). The research machine for this collection has no
+            <code>/dev/kvm</code>, which is why nothing here was booted.
+          </p>
+          <p>
+            <strong>Needs SPACE does not meet at the pin.</strong> Durable command output (gd:F51; <a href="#D39">D39</a>).
+            Port-level egress rules (net:F47; <a href="#D48">D48</a>). E2B metrics, snapshots, tags and volumes through ECW (ecw:F16;
+            <a href="#D75">D75</a>). Retry-safe ECW creates and stock-SDK command starts (ecw:F34, F48; <a href="#D70">D70</a>,
+            <a href="#D74">D74</a>). Hard TTLs for ECW sandboxes (ecw:F54; <a href="#D71">D71</a>).
+          </p>
+          <p>
+            <strong>An E2B-only migration</strong> gets one tested SDK version and a moving surface: <code>space.delete_after</code>
+            landed in the pin's last week, and SPACE itself steers new integrations to the Native API (ecw:F1, F53, F104;
+            <a href="#p4-e2b-door">§05</a>). Read together, the facts favour borrowing. The patterns are documented in code
+            comments that name their threats, and several leaf crates stand alone. Running the whole platform requires KVM,
+            Kubernetes, AWS and root on every node.
+          </p>
+
+          <h2 id="p4-register"><span class="secnum">08</span>Findings register</h2>
+          <p>
+            Every finding in the collection, one row each: D1–D16 from Part 1, D17–D38 Part 2, D39–D57 Part 3, D58–D83
+            this part. Each claim condenses the research dossier's register, which holds the
+            evidence and a reproduction per row; the linked section gives source lines. Classes: A latent bug, B fixed
+            upstream after the pin, C doc or comment drift, D gotcha, E behaviour change. The count is A 0, B 0, C 14, D 63, E 6;
+            a bracketed qualifier keeps the dossier's nuance.
+          </p>
+          <p>
+            Upstream main on 10 December 2026 equals the pin <code>5e7fdce440f6</code>, so all 83 are still on main. None was
+            reported upstream. Nothing was observed on a running SPACE; where a row needs a live install, the linked
+            section says so. Re-check upstream main before relying on any row. Figure 10 is the register.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-register">
+            <div class="figure-head">
+              <span class="figure-label">Figure 10</span>
+              <p class="figure-title">All 83 findings: id, class, claim, upstream status and where each is explained</p>
+            </div>
+            <div class="figure-body">
+              <table style="min-width: 640px">
+                <thead>
+                  <tr><th>Id</th><th>Class</th><th>Claim</th><th>Upstream</th><th>Part</th></tr>
+                </thead>
+                <tbody>
+                  <tr id="D1"><td>D1</td><td>D</td><td>Unknown fields skip the idempotency fingerprint: typos get defaults silently; same-key retries differing only in them replay; a corrected body gets 409 <code>idempotency_conflict</code>.</td><td>on main</td><td><a href="../control-plane/#p1-auth-idempotency">P1&nbsp;§03</a></td></tr>
+                  <tr id="D2"><td>D2</td><td>D</td><td>The per-org quota is no hard cap: ECW, fork, admin creates and repair skip its lock; shared mode may overshoot.</td><td>on main</td><td><a href="../control-plane/#p1-auth-idempotency">P1&nbsp;§03</a></td></tr>
+                  <tr id="D3"><td>D3</td><td>D</td><td>Native's default idle policy suspends after 6 h without waking; the next command gets 409 <code>sandbox_not_running</code>.</td><td>on main</td><td><a href="../control-plane/#p1-day-two">P1&nbsp;§07</a></td></tr>
+                  <tr id="D4"><td>D4</td><td>D</td><td>API keys never expire and, with <code>created_by</code> NULL, act as the organization's oldest user.</td><td>on main</td><td><a href="../control-plane/#p1-auth-idempotency">P1&nbsp;§03</a></td></tr>
+                  <tr id="D5"><td>D5</td><td>D</td><td>The 30-minute operation deadline is no operator setting; a longer controller outage turns accepted creates <code>expired</code>.</td><td>on main</td><td><a href="../control-plane/#p1-operation">P1&nbsp;§04</a></td></tr>
+                  <tr id="D6"><td>D6</td><td>D</td><td>Operation <code>succeeded</code> is not ready: on Kubernetes a Native create may succeed after a 5 s guest budget.</td><td>on main</td><td><a href="../control-plane/#p1-operation">P1&nbsp;§04</a></td></tr>
+                  <tr id="D7"><td>D7</td><td>D</td><td>File idempotency is weaker: 60 s in-sandbox replay, 10-minute key binding, one route ignores the key.</td><td>on main</td><td><a href="../control-plane/#p1-auth-idempotency">P1&nbsp;§03</a></td></tr>
+                  <tr id="D8"><td>D8</td><td>D</td><td>Native creates skip warm pools by default on Kubernetes; the running example cold-boots.</td><td>on main</td><td><a href="../control-plane/#p1-substrate">P1&nbsp;§06</a></td></tr>
+                  <tr id="D9"><td>D9</td><td>D</td><td>Sandbox pods request one <code>network-slots</code> unit, no CPU or memory, misleading the scheduler's capacity view.</td><td>on main</td><td><a href="../control-plane/#p1-substrate">P1&nbsp;§06</a></td></tr>
+                  <tr id="D10"><td>D10</td><td>D</td><td>The public <code>migrating</code> state is advertised, but no stored lifecycle maps to it.</td><td>on main</td><td><a href="../control-plane/#p1-day-two">P1&nbsp;§07</a></td></tr>
+                  <tr id="D11"><td>D11</td><td>D</td><td><code>sandboxes.lifecycle</code> has no SQL CHECK; validity rests on Rust and an unenforced <code>all()</code> list.</td><td>on main</td><td><a href="../control-plane/#p1-day-two">P1&nbsp;§07</a></td></tr>
+                  <tr id="D12"><td>D12</td><td>D (documented gap)</td><td>Nothing retries a failed Direct retire; Direct also lacks drain, forks and node pools (17 gaps).</td><td>on main</td><td><a href="../control-plane/#p1-substrate">P1&nbsp;§06</a></td></tr>
+                  <tr id="D13"><td>D13</td><td style="background: var(--blue-soft)">C</td><td><code>retain_shape_on_miss</code> defaults false in SQL; the API reports it always true; the design doc omits it.</td><td>on main</td><td><a href="../control-plane/#p1-substrate">P1&nbsp;§06</a></td></tr>
+                  <tr id="D14"><td>D14</td><td>D</td><td>Inline and dispatcher per-org limits are independent; the inline one is soft by up to N−1.</td><td>on main</td><td><a href="../control-plane/#p1-dispatcher">P1&nbsp;§05</a></td></tr>
+                  <tr id="D15"><td>D15</td><td>D (deliberate)</td><td>The dispatcher enable switch fails open: a malformed value keeps it on, unlike most SPACE switches.</td><td>on main</td><td><a href="../control-plane/#p1-dispatcher">P1&nbsp;§05</a></td></tr>
+                  <tr id="D16"><td>D16</td><td>D</td><td>A crashed inline executor delays its operation up to the 60 s claim-stale window.</td><td>on main</td><td><a href="../control-plane/#p1-dispatcher">P1&nbsp;§05</a></td></tr>
+                  <tr id="D17"><td>D17</td><td style="background: var(--blue-soft)">C</td><td>A restore comment says guest writes CoW the memory file; Firecracker maps it <code>MAP_PRIVATE</code>, so writes stay in RAM.</td><td>on main</td><td><a href="../worker-and-vm/#p2-wake-restore">P2&nbsp;§06</a></td></tr>
+                  <tr id="D18"><td>D18</td><td style="background: var(--blue-soft)">C</td><td><code>manager.proto</code> says an unspecified suspend format routes to <code>FULL</code>; sandbox-manager maps it to <code>BtrfsSend</code>.</td><td>on main</td><td><a href="../worker-and-vm/#p2-suspend">P2&nbsp;§05</a></td></tr>
+                  <tr id="D19"><td>D19</td><td style="background: var(--blue-soft)">C</td><td>A module comment puts the sandbox cache at <code>/space/cache/sandboxes/</code>; code uses <code>/space/cache/firecracker/sandboxes/</code>.</td><td>on main</td><td><a href="../worker-and-vm/#p2-wake-restore">P2&nbsp;§06</a></td></tr>
+                  <tr id="D20"><td>D20</td><td style="background: var(--blue-soft)">C</td><td>The upload-streaming doc calls deferred btrfs-send capture both default and opt-in; code and configuration say on.</td><td>on main</td><td><a href="../worker-and-vm/#p2-suspend">P2&nbsp;§05</a></td></tr>
+                  <tr id="D21"><td>D21</td><td style="background: var(--blue-soft)">C</td><td>A template-manager comment calls the cache invariant sha256; code uses the stored algorithm, BLAKE3 by default.</td><td>on main</td><td><a href="../worker-and-vm/#p2-template-identity">P2&nbsp;§02</a></td></tr>
+                  <tr id="D22"><td>D22</td><td>D</td><td>Boot-argument changes reach only cold boots; restored sandboxes keep the old kernel command line until a rebuild.</td><td>on main</td><td><a href="../worker-and-vm/#p2-wake-restore">P2&nbsp;§06</a></td></tr>
+                  <tr id="D23"><td>D23</td><td>D</td><td>A restored VM inherits the snapshot donor's disk rate limiter; SPACE swaps it while paused.</td><td>on main</td><td><a href="../worker-and-vm/#p2-wake-restore">P2&nbsp;§06</a></td></tr>
+                  <tr id="D24"><td>D24</td><td>D</td><td>Template rootfs files default to NoCoW: no btrfs checksums or compression; corrupt cache bytes propagate; reflinks degrade.</td><td>on main</td><td><a href="../worker-and-vm/#p2-retention-and-cost">P2&nbsp;§07</a></td></tr>
+                  <tr id="D25"><td>D25</td><td>D</td><td>Jail creation slows with host mount count; SPACE adds per-sandbox bind mounts against a 5 s jailer timeout (synthesised).</td><td>on main</td><td><a href="../worker-and-vm/#p2-jail-and-boot">P2&nbsp;§04</a></td></tr>
+                  <tr id="D26"><td>D26</td><td>D</td><td>The Go shim's tests read Rust-rendered golden files; a vendored shim alone fails 3 subtests.</td><td>on main</td><td><a href="../worker-and-vm/#p2-worker-shape">P2&nbsp;§01</a></td></tr>
+                  <tr id="D27"><td>D27</td><td>D</td><td>The Firecracker client opens a new socket and HTTP/1 handshake per call, which matters mainly for the opt-in 20 ms hinting poll.</td><td>on main</td><td><a href="../worker-and-vm/#p2-jail-and-boot">P2&nbsp;§04</a></td></tr>
+                  <tr id="D28"><td>D28</td><td>D</td><td>Boot-mode fallback is silent: a <code>pool</code> or <code>base-snapshot</code> create may cold-boot without error.</td><td>on main</td><td><a href="../worker-and-vm/#p2-wake-restore">P2&nbsp;§06</a></td></tr>
+                  <tr id="D29"><td>D29</td><td>D</td><td>Cold boots set no <code>track_dirty_pages</code>, so the first Diff uses <code>mincore</code>, safe only because swap is off.</td><td>on main</td><td><a href="../worker-and-vm/#p2-suspend">P2&nbsp;§05</a></td></tr>
+                  <tr id="D30"><td>D30</td><td>D</td><td><code>hugepages = true</code> makes sandbox-manager refuse snapshot restore; Firecracker restores huge pages only via UFFD.</td><td>on main</td><td><a href="../worker-and-vm/#p2-wake-restore">P2&nbsp;§06</a></td></tr>
+                  <tr id="D31"><td>D31</td><td>D</td><td>Durable snapshot retention is off by default; every suspend of a live sandbox stays in S3.</td><td>on main</td><td><a href="../worker-and-vm/#p2-retention-and-cost">P2&nbsp;§07</a></td></tr>
+                  <tr id="D32"><td>D32</td><td>D</td><td>One builder SSH key is in root's and <code>user</code>'s <code>authorized_keys</code> in every seed-derived rootfs; host-key checking is off.</td><td>on main</td><td><a href="../worker-and-vm/#p2-building">P2&nbsp;§03</a></td></tr>
+                  <tr id="D33"><td>D33</td><td>D</td><td>The interception root certificate is template content: rotating it means rebuilding seed and descendants; existing sandboxes keep the old one.</td><td>on main</td><td><a href="../worker-and-vm/#p2-building">P2&nbsp;§03</a></td></tr>
+                  <tr id="D34"><td>D34</td><td>D</td><td>The builder's missing-key error names <code>/space/etc/builder</code>, but the key it checks is <code>/root/.ssh/sandbox_ed25519</code>.</td><td>on main</td><td><a href="../worker-and-vm/#p2-building">P2&nbsp;§03</a></td></tr>
+                  <tr id="D35"><td>D35</td><td>D</td><td>Template names are case-sensitive and allow uppercase; <code>seed@index:…</code> fails with "unsupported digest algorithm".</td><td>on main</td><td><a href="../worker-and-vm/#p2-template-identity">P2&nbsp;§02</a></td></tr>
+                  <tr id="D36"><td>D36</td><td style="background: var(--purple-soft)">E</td><td>Template identity is the expanded image: the same filesystem at another <code>disk_size_mb</code> is another digest.</td><td>on main</td><td><a href="../worker-and-vm/#p2-template-identity">P2&nbsp;§02</a></td></tr>
+                  <tr id="D37"><td>D37</td><td>D</td><td>btrfs limits capture: a 495-subvolume item limit, restarted sends appending a second stream, six snapshots per first attempt.</td><td>on main</td><td><a href="../worker-and-vm/#p2-suspend">P2&nbsp;§05</a></td></tr>
+                  <tr id="D38"><td>D38</td><td style="background: var(--purple-soft)">E</td><td>On x86_64 a restored guest's kvmclock jumps to wall time; aarch64 omits it, so post-wake time differs.</td><td>on main</td><td><a href="../worker-and-vm/#p2-wake-restore">P2&nbsp;§06</a></td></tr>
+                  <tr id="D39"><td>D39</td><td>D (partly C)</td><td>A finished command's exit stays readable 15 min, its output only 60 s; the docs omit the 60 s.</td><td>on main</td><td><a href="../command-and-network/#p3-output-stream">P3&nbsp;§04</a></td></tr>
+                  <tr id="D40"><td>D40</td><td>D</td><td>The command request, <code>env</code> included, sits on the session row 24 h; docs warn only about names and metadata.</td><td>on main</td><td><a href="../command-and-network/#p3-command-is-a-session">P3&nbsp;§01</a></td></tr>
+                  <tr id="D41"><td>D41</td><td>D</td><td>Timeouts and shutdown SIGKILL the process group, no SIGTERM; <code>cmd &amp;</code> dies unless its output is redirected.</td><td>on main</td><td><a href="../command-and-network/#p3-inside-the-guest">P3&nbsp;§03</a></td></tr>
+                  <tr id="D42"><td>D42</td><td>D</td><td>During a wake, SSE attach waits up to 45 s, WebSocket attach only 5 s; PTY clients must retry.</td><td>on main</td><td><a href="../command-and-network/#p3-output-stream">P3&nbsp;§04</a></td></tr>
+                  <tr id="D43"><td>D43</td><td>D</td><td>A session-create replay mints a new token over the stored hash; only the last retry's token works.</td><td>on main</td><td><a href="../command-and-network/#p3-command-is-a-session">P3&nbsp;§01</a></td></tr>
+                  <tr id="D44"><td>D44</td><td>D</td><td>One attached stream per process session; a second gets 409, so a UI and an agent cannot both stream it.</td><td>on main</td><td><a href="../command-and-network/#p3-across-the-vsock">P3&nbsp;§02</a></td></tr>
+                  <tr id="D45"><td>D45</td><td>D (documented)</td><td>Acknowledged replacement writes are renamed, not synced; a crash can lose them (a deliberate IOPS trade).</td><td>on main</td><td><a href="../command-and-network/#p3-inside-the-guest">P3&nbsp;§03</a></td></tr>
+                  <tr id="D46"><td>D46</td><td>D</td><td>The data-plane drain deadline is off by default; draining streams run until they end or the pod dies.</td><td>on main</td><td><a href="../command-and-network/#p3-output-stream">P3&nbsp;§04</a></td></tr>
+                  <tr id="D47"><td>D47</td><td style="background: var(--purple-soft)">E (policy)</td><td><code>RequestShutdown</code> is wired from guest to host and always denied.</td><td>on main</td><td><a href="../command-and-network/#p3-inside-the-guest">P3&nbsp;§03</a></td></tr>
+                  <tr id="D48"><td>D48</td><td>D</td><td>Egress policy is port-blind: allowing a domain or IP opens every TCP and UDP port on it.</td><td>on main</td><td><a href="../command-and-network/#p3-gateway-decides">P3&nbsp;§06</a></td></tr>
+                  <tr id="D49"><td>D49</td><td>D</td><td>A domain deny is not a blocklist: under default-allow a hard-coded IP or private resolver still reaches the host.</td><td>on main</td><td><a href="../command-and-network/#p3-gateway-decides">P3&nbsp;§06</a></td></tr>
+                  <tr id="D50"><td>D50</td><td>D</td><td>All traffic to 1.1.1.1 and 8.8.8.8 is the gateway's DNS: no DoH or DoT; only A/AAAA answered, AAAA empty.</td><td>on main</td><td><a href="../command-and-network/#p3-gateway-decides">P3&nbsp;§06</a></td></tr>
+                  <tr id="D51"><td>D51</td><td>D</td><td>Under interception, origins must chain to Mozilla roots and guests trust the SPACE root; AWS Private CA is the sole signer.</td><td>on main</td><td><a href="../command-and-network/#p3-gateway-decides">P3&nbsp;§06</a></td></tr>
+                  <tr id="D52"><td>D52</td><td>D</td><td>Part of the isolation boundary is data: RFC 1918, IMDS and time-sync drops live in a JSON file.</td><td>on main</td><td><a href="../command-and-network/#p3-one-slot">P3&nbsp;§05</a></td></tr>
+                  <tr id="D53"><td>D53</td><td style="background: var(--blue-soft)">C</td><td>A <code>DenyReason</code> comment lists RFC 1918 as a platform guardrail; the gateway has none.</td><td>on main</td><td><a href="../command-and-network/#p3-gateway-decides">P3&nbsp;§06</a></td></tr>
+                  <tr id="D54"><td>D54</td><td style="background: var(--blue-soft)">C</td><td><code>SPACE_TLS_INTERCEPTION_EXEMPTIONS</code> is read by API and controller, absent from the configuration reference.</td><td>on main</td><td><a href="../command-and-network/#p3-gateway-decides">P3&nbsp;§06</a></td></tr>
+                  <tr id="D55"><td>D55</td><td style="background: var(--blue-soft)">C</td><td>A comment describes an <code>inbound</code> chain for the guest-port allowlist; code inserts rules into <code>forward</code>.</td><td>on main</td><td><a href="../command-and-network/#p3-reached-from-outside">P3&nbsp;§07</a></td></tr>
+                  <tr id="D56"><td>D56</td><td style="background: var(--purple-soft)">E</td><td>Guest UDP/443 (QUIC) is rejected since 2026-10-08; HTTP/3 falls back to TCP, where SNI checks apply.</td><td>on main</td><td><a href="../command-and-network/#p3-one-slot">P3&nbsp;§05</a></td></tr>
+                  <tr id="D57"><td>D57</td><td>D</td><td>Changing <code>SPACE_EGRESS_PROFILES</code> misses running, restored and forked sandboxes; a removed saved name makes replacement 503.</td><td>on main</td><td><a href="../command-and-network/#p3-reached-from-outside">P3&nbsp;§07</a></td></tr>
+                  <tr id="D58"><td>D58</td><td>D</td><td>The static internal bearer stays accepted beside TokenReview by default; if leaked, it reaches every node-api normal surface.</td><td>on main</td><td><a href="#p4-internal-rpc">P4&nbsp;§02</a></td></tr>
+                  <tr id="D59"><td>D59</td><td>D</td><td>Every NodeApi on an EKS cluster shares one <code>space-node-api</code> key; a holder can pose as any worker.</td><td>on main</td><td><a href="#p4-internal-rpc">P4&nbsp;§02</a></td></tr>
+                  <tr id="D60"><td>D60</td><td>D</td><td>One-year internal RPC certificates have no hot reload and renew only by Terraform apply; missed applies mean outage.</td><td>on main</td><td><a href="#p4-internal-rpc">P4&nbsp;§02</a></td></tr>
+                  <tr id="D61"><td>D61</td><td style="background: var(--blue-soft)">C</td><td><code>SPACE_NODE_API_INTERNAL_TOKEN_PATH</code> is read in release code yet absent from <code>docs/</code>, despite the completeness claim.</td><td>on main</td><td><a href="#p4-operating">P4&nbsp;§04</a></td></tr>
+                  <tr id="D62"><td>D62</td><td style="background: var(--blue-soft)">C</td><td>SECURITY.md promises fixes for "the most recent minor release" in a repository with no release tags.</td><td>on main</td><td><a href="#p4-operating">P4&nbsp;§04</a></td></tr>
+                  <tr id="D63"><td>D63</td><td style="background: var(--blue-soft)">C</td><td>The architecture doc's "Security boundaries" section is one sentence on host privilege plus token and drain notes.</td><td>on main</td><td><a href="#p4-who-holds-root">P4&nbsp;§01</a></td></tr>
+                  <tr id="D64"><td>D64</td><td>D</td><td>cargo-vet passes mostly by exemption (538 of 736 third-party versions); advisory bumps extend exemptions; no <code>bans</code> check.</td><td>on main</td><td><a href="#p4-operating">P4&nbsp;§04</a></td></tr>
+                  <tr id="D65"><td>D65</td><td>D</td><td>Fuzzing has one target, the DHCP codec, run 30 s on touching PRs; other guest-facing host parsers have none.</td><td>on main</td><td><a href="#p4-operating">P4&nbsp;§04</a></td></tr>
+                  <tr id="D66"><td>D66</td><td>D</td><td>Volume encryption is opt-in twice, fixed at create, skips the warm pool and needs an unshipped key broker.</td><td>on main</td><td><a href="#p4-credentials">P4&nbsp;§03</a></td></tr>
+                  <tr id="D67"><td>D67</td><td>D</td><td>Node images pin the guest kernel trust-on-first-download, and the <code>deploy</code> account has <code>NOPASSWD: ALL</code> sudo.</td><td>on main</td><td><a href="#p4-operating">P4&nbsp;§04</a></td></tr>
+                  <tr id="D68"><td>D68</td><td>D</td><td>The guest-update circuit breaker lives in memory; a sandbox-manager restart re-admits an already-failed digest.</td><td>on main</td><td><a href="#p4-operating">P4&nbsp;§04</a></td></tr>
+                  <tr id="D69"><td>D69</td><td style="background: var(--purple-soft)">E</td><td>Firewall-rules delivery, its controller and drain v2 are Kind-only; the cluster installer refuses them.</td><td>on main</td><td><a href="#p4-operating">P4&nbsp;§04</a></td></tr>
+                  <tr id="D70"><td>D70</td><td>D</td><td>ECW create is not idempotent: a retry can start a second sandbox "under an id the caller never sees". Fork is safe.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D71"><td>D71</td><td style="background: var(--purple-soft)">E</td><td>ECW stores E2B's TTL <code>timeout</code> as access-idle; a busy sandbox outlives the TTL its client set.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D72"><td>D72</td><td>D</td><td>With SDK defaults an ECW sandbox is deleted 300 s after last access; Native suspends after 6 h.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D73"><td>D73</td><td>D</td><td>ECW commands run under <code>/bin/bash -l -c</code>; the SDK's default 60 s timeout becomes a hard SIGKILL.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D74"><td>D74</td><td>D</td><td>Stock-SDK command starts are not retry-safe: replay needs an <code>Idempotency-Key</code> the pinned SDK cannot send.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D75"><td>D75</td><td>D</td><td>11 of the 23 management calls the pinned SDK can make answer 501, failing at run time.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D76"><td>D76</td><td>D (minor)</td><td>ECW adds 8.8.8.8 and 1.1.1.1 to deny-by-default domain policies; they reach only the gateway's policy-gated DNS.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D77"><td>D77</td><td>D</td><td>ECW always reports <code>envdVersion</code> 0.5.7; a future SDK gate above it silently disables features.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D78"><td>D78</td><td>D (minor)</td><td>E2B metadata values are re-typed; whitespace-padded integers come back trimmed.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D79"><td>D79</td><td style="background: var(--blue-soft)">C</td><td>Template-build comments describe the design before runtime apps; the translator and <code>docs/ecw.md</code> are current.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D80"><td>D80</td><td style="background: var(--blue-soft)">C</td><td><code>docs/ecw.md</code> says fork is "used by the tested Python SDK", which has no fork call.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D81"><td>D81</td><td>D (minor)</td><td><code>docs/ecw.md</code> omits the raw <code>SPACE_ECW_CREDENTIAL_KEY</code> form code still reads; such a key shows in process environments.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D82"><td>D82</td><td>D</td><td>At the <code>@e2b/python-sdk@2.21.1</code> tag, the clone's package metadata says 2.21.0.</td><td>on main</td><td><a href="#p4-e2b-door">P4&nbsp;§05</a></td></tr>
+                  <tr id="D83"><td>D83</td><td>D (caveat)</td><td>Trailers cannot show agent authorship; explicit signals give a lower bound of 23.8 % of commits.</td><td>on main</td><td><a href="#p4-how-built">P4&nbsp;§06</a></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Sixty-three of 83 are gotchas: deliberate or defensible behaviour that surprises an adopter. None is a latent bug
+              or was fixed upstream. Blue marks documentation drift, purple a behaviour change.
+            </p>
+          </figure>
+
+          <h2 id="p4-sources"><span class="secnum">09</span>Sources</h2>
+          <p>
+            <strong>Code.</strong> SPACE (<code>github.com/perplexityai/SPACE</code>) main at <code>5e7fdce440f6</code>
+            (10 December 2026; no release tags), the E2B repository at <code>eaf452a82baa</code> (tag
+            <code>@e2b/python-sdk@2.21.1</code>) and Firecracker v1.15.1 at <code>f82c0bd0f0a7</code>, all cited by path and line.
+            SPACE docs at the pin: <code>architecture.md</code>, <code>internal-rpc-tls.md</code>,
+            <code>space/design/credential-token-exchange.md</code>, <code>configuration.md</code>, <code>installation.md</code>,
+            <code>spaced-upgrades.md</code>, <code>ecw.md</code>, <code>SECURITY.md</code>, <code>CONTRIBUTING.md</code> and
+            <code>AGENTS.md</code>.
+          </p>
+          <p>
+            <strong>Measurements.</strong> Under <code>~/perplexity-space-ref/lab/results/</code>: <code>security-ops/</code>
+            (<code>privileges.py</code>, <code>supply_chain.py</code>, <code>count_config.py</code>, <code>unsafe_count.py</code>,
+            <code>counts.sh</code> and their outputs) and <code>ecw-ecosystem/</code> (<code>ecw_route_map.py</code>,
+            <code>layer_stats.py</code>, <code>test_share.py</code>, <code>commit_stats.py</code>, <code>agent_signal_union.py</code>,
+            <code>growth.sh</code>, <code>archcheck.out</code>, <code>ecw_credential_test.out</code>, <code>metadata_roundtrip/</code>); the leaf-crate test logs in §07 are
+            <code>control-plane/leader_election_tests.txt</code>, <code>api-operations/cargo_test_idempotency_key.txt</code> and
+            <code>node-vm/fc_api_tests.txt</code>.
+          </p>
+          <p>
+            <strong>Web, fetched 10 December 2026.</strong> Perplexity's posts "secure-sandboxes-for-agents" (15 July 2026) and
+            "open-sourcing-space" (15 October 2026); the README of <code>e2b-dev/infra</code>; Fly.io's architecture page; Modal's
+            security guide; gVisor's documentation.
+          </p>
+          <p class="footnote">
+            <strong>Provenance.</strong> Sourced: every code and doc fact is read in the pinned trees and cited by path and line;
+            counts and crate runs come from the files above. The author's: the selection, the figures, the adoption
+            grouping and the condensed register claims. Not verified: no VM booted and no SPACE service, Kubernetes, Postgres or
+            AWS account was used, so no exchange, chain or ECW call was observed. Open: the production key broker, per-node
+            worker identity plans, host hardening, sshd reachability, fuzzing of other host parsers, and what the
+            <code>noreply@perplexity.ai</code> co-author is. Not observed on a live install, though read in the code: a duplicate
+            sandbox from a retried ECW create (<a href="#D70">D70</a>); access-idle outliving the TTL and deletion 300 s after last
+            access (<a href="#D71">D71</a>, <a href="#D72">D72</a>); the 60 s hard kill (<a href="#D73">D73</a>); the static-token
+            fallback accepted in practice (<a href="#D58">D58</a>); how Kind provisions the interception chain; whether ECW
+            per-client concurrency slots hold under a stock SDK that sends no <code>X-Client-ID</code>; whether the 60 s file-write
+            dedupe and the 60 s output retention are the same TTL. The agent share among commits without a disclosure line is
+            unknowable from history, which is why ≥ 23.8 % is a lower bound. Nothing was reported upstream.
+          </p>
+        </section>
+      </article>

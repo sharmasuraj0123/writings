@@ -1,0 +1,75 @@
+          <h2 id="p2-retention-and-cost"><span class="secnum">{{S}}</span>What it leaves behind, and what it costs</h2>
+          <p>
+            Finally the agent deletes the sandbox. Part 1 turns that into a delete operation. On the worker,
+            <code>CleanupSandbox</code> re-proves ownership through the pidfd before it signals anything. The process must not
+            have exited, and its <code>/proc/&lt;pid&gt;/cgroup</code> or command line must contain the sandbox id. The exit
+            check is repeated after reading <code>/proc</code>, to defeat PID reuse
+            (<code>l40_api/node/runtime/core/src/launch/os/mod.rs:62-91</code>) <span class="src">from the code</span>.
+            Both cgroups go, and node-manager tears down the network (Part 3). The VM is gone. Its snapshots are not.
+          </p>
+          <p>
+            <strong>Retention is off.</strong> SPACE ships a careful snapshot retention reconciler and leaves it disabled.
+            Operators opt in with <code>SPACE_SNAPSHOT_RETENTION_SWEEPER_ENABLED=true</code>
+            (<code>l40_api/cluster/controller/server/src/reconcilers.rs:601-603</code>). Its module doc states
+            the consequence: without it, a long-lived sandbox that suspends repeatedly accumulates durable snapshots forever
+            (<code>l40_api/snapshot/retention/src/lib.rs:9-17</code>; a gotcha,
+            <a href="../trust-and-adoption/#D31">D31</a>). Every overnight suspend of the running example stays in S3 until
+            someone turns it on. Enabled, it keeps the newest three <code>ready</code> snapshots of kind <code>full</code> per sandbox, waits at least
+            an hour, and prunes at most 100 per 300 s tick (<code>snapshot_retention_sweeper/mod.rs:23-28</code>; 3,600 s at <code>l20_domain/snapshot/model/src/lib.rs:25</code>). It never
+            sweeps named or fork rows on purpose, since after backup the S3 copy may be the only copy (<code>lib.rs:31-33</code>).
+            It also protects restore sources that recency alone would drop, such as a sandbox pinned to an older artifact or
+            one in the middle of <code>restoring</code> (<code>:58-78</code>). Deletion is a three-step protocol: claim the
+            metadata in a guarded transaction, delete bytes at the route the committed claim returned, then finalize. The
+            store has no generic <code>update_snapshot</code>; each transition is a named compare-and-set
+            (<code>l30_storage/snapshot/store/README.md:40-68</code>). A separate reaper waits 24 h before it fails a
+            row stuck in <code>creating</code>, because the worker's upload can retry for about 10.13 h
+            (<code>stuck_snapshot_reaper/mod.rs:106-111</code>).
+          </p>
+          <p>
+            <strong>NoCoW trades away checksums.</strong> Template rootfs files are created NoCoW by default
+            (<code>SPACE_TEMPLATE_ROOTFS_BACKING_POLICY</code> unset). The flag is set on the empty inode, because btrfs cannot
+            change checksum policy once a file has data (<code>l40_api/template/mgr/server/src/rootfs_backing.rs:7-13</code>,
+            <code>:45-60</code>). The design doc gives the motive: random buffered overwrites of VM images make btrfs CoW
+            metadata work delay both guests and management operations. It also states the cost. NoCoW gives up btrfs data
+            checksums and compression on those files, corrupt cached bytes can spread into guests and later snapshots, and
+            reverting the setting does not bring checksums back (<code>space/docs/space/design/rootfs-backing.md:65-76</code>)
+            <span class="src">from the docs</span>. It also interacts with the builder's
+            <code>cp --reflink=auto</code> (§03; <a href="../trust-and-adoption/#D24">D24</a>). The shared copy helper tries
+            <code>FICLONE</code> first and falls back to a hole-preserving sparse copy. Here, on a non-btrfs filesystem,
+            <code>FICLONE</code> fails with <code>ENOTSUP</code>, the case that triggers the fallback, and the reflink, btrfs
+            and cgroup-v2 crates' 2, 60 and 12 tests pass <span class="recon">measured here</span>
+            (<code>ficlone_probe.txt</code>, <code>small_crate_tests.txt</code>).
+          </p>
+          <p>
+            <strong>Density rests on overcommit.</strong> A node defaults to 300 slots. The parent cgroup caps memory at host
+            RAM minus 10 % regardless of slot count, so the default shapes can promise more memory than the node has. When
+            memory runs out, jailer and Firecracker carry the maximum OOM score, so sandboxes die before node services
+            (§04). The scheduler does not see this: Part 1 shows that sandbox pods request only a network slot, no CPU or
+            memory (<a href="../trust-and-adoption/#D9">D9</a>). One more caution comes from SPACE's own docs: base
+            snapshots and warm pools clone memory, random state and open connections, so secrets and unique tokens must not be
+            baked into startup (<code>space/docs/native-template-runtime.md:186-187</code>). Enforcing that is left to template
+            authors.
+          </p>
+          <p>
+            <strong>This part's findings.</strong> All 22 are still on main, which is the pin, and none was reported upstream.
+            Five are doc or comment drift (class C): the restore comment's CoW mechanism
+            (<a href="../trust-and-adoption/#D17">D17</a>), the proto's codec default (<a href="../trust-and-adoption/#D18">D18</a>),
+            the restore cache path (<a href="../trust-and-adoption/#D19">D19</a>), the upload-streaming doc's opt-in claim
+            (<a href="../trust-and-adoption/#D20">D20</a>) and the sha256 cache invariant
+            (<a href="../trust-and-adoption/#D21">D21</a>). Two change behaviour in ways an adopter must plan for (class E):
+            identity of the expanded image (<a href="../trust-and-adoption/#D36">D36</a>) and the clock jump on x86_64
+            (<a href="../trust-and-adoption/#D38">D38</a>). The other fifteen are gotchas (class D):
+            <a href="../trust-and-adoption/#D22">D22</a>–<a href="../trust-and-adoption/#D35">D35</a> and
+            <a href="../trust-and-adoption/#D37">D37</a>. None is class A, a latent bug.
+          </p>
+          <p>
+            <strong>The adopter's bill.</strong> The worker side needs hosts with <code>/dev/kvm</code>, either bare metal (the
+            AWS reference uses <code>m5d.metal</code>) or nested-virtualization instances. It needs btrfs worker caches for
+            reflinks and send streams, root node daemons (node-manager and the supervisor), and either the containerd shim on
+            Kubernetes or the Direct substrate. It needs an S3 bucket with an abort-incomplete-multipart rule, and someone has
+            to turn retention on. What travels without SPACE is a set of patterns, all visible above: an unprivileged
+            lifecycle service with a root agent and a fenced launcher, templates named by the hash of the image that boots and
+            published manifest-last, Diff snapshots over file-backed memory and reflinks, and a computed
+            <code>received_uuid</code> that makes incremental streams portable. <a href="../trust-and-adoption/#p4-adoption">Part 4</a>
+            weighs these against the rest of the platform.
+          </p>

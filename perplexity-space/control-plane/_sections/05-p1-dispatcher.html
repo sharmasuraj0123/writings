@@ -1,0 +1,233 @@
+          <h2 id="p1-dispatcher"><span class="secnum">{{S}}</span>One controller, one claim statement</h2>
+          <p>
+            A queued row does nothing until something claims it. In SPACE that something is the cluster controller, a Deployment with
+            several replicas of which exactly one acts. The acting replica runs a dispatcher that, every 25 ms, executes one SQL
+            statement. That statement is most of SPACE's scheduling policy.
+          </p>
+
+          <h3>Electing the one that acts</h3>
+          <p>
+            Every replica builds the substrate and its Kubernetes reflector caches before it contends for leadership. The comment
+            gives two reasons: a pod that cannot build the substrate "exits here, before it ever holds the lease or signals Ready, so
+            maxUnavailable:0 stalls the rollout", and standbys "keep the reflector caches warm, so winning the lease doesn't pay a
+            cold start" (<code>l40_api/cluster/controller/server/src/lib.rs:142-150</code>)
+            <span class="src">from the code</span>. The replicas contend for a <code>coordination.k8s.io/v1</code> Lease named
+            <code>cluster-controller</code>; election is on by default and readiness is a marker file
+            (<code>l40_api/cluster/controller/server/src/leader_election.rs:60-62</code>, <code>:114-117</code>). A Direct
+            controller running outside a pod skips election and assumes it is alone (<code>lib.rs:176-180</code>).
+          </p>
+          <p>
+            The Lease's time-to-live is 60 s. A standby retries every 8 s, and a replica that cannot reach the Lease for 600 s exits so
+            Kubernetes restarts it (<code>l10_foundation/kube/leader/election/src/lib.rs:198-213</code>). The holder stops
+            acting at a renew deadline of TTL minus 12 s, 48 s by default, and aims for about three renewals before it, one every 16 s;
+            the TTL is clamped to 18–300 s (<code>:372-389</code>, <code>:633-635</code>) <span class="src">from the code</span>. The 12 s
+            margin is the reconcilers' 10 s shutdown drain plus 2 s for scheduling and clock skew, and the controller pins that sum at
+            compile time. <code>l40_api/cluster/controller/server/src/leader_election.rs:80-93</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>// drain window absolutely, so a change there fails the build rather than the
+// prose.
+const _: () = assert!(crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT.as_secs() == 10);
+// The renew-deadline margin must *exceed* the drain window, not merely equal it:
+// at equality the old leader's last tick finishes exactly as a standby may
+// acquire, with no room for scheduling or clock skew.
+const _: () =
+    assert!(RENEW_DEADLINE_MARGIN.as_secs() &gt; crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT.as_secs());
+// The margin is the drain window plus a 2s buffer. The election crate holds
+// it as a literal, so the sum is stated here: a change to either side fails
+// the build until the other is decided on purpose.
+const _: () = assert!(
+    RENEW_DEADLINE_MARGIN.as_secs() == crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT.as_secs() + 2
+);</code></pre>
+          <p>
+            A leader that stops releases the Lease for a fast takeover only if its loops drained cleanly. Otherwise "a wedged tick may
+            still be detached and running, so the lease is abandoned and left to expire at its TTL" (<code>lib.rs:289-291</code>)
+            <span class="src">from the code</span>. The election crate builds on its own here, and its 60 unit tests pass at the pin,
+            covering takeover, renewal deadlines, the liveness budget and readiness markers <span class="recon">measured here</span>
+            (<code>lab/results/control-plane/run_leader_election_tests.sh</code> → <code>leader_election_tests.txt</code>).
+          </p>
+
+          <h3>A 25 ms tick</h3>
+          <p>
+            The leader's dispatcher polls the queue every 25 ms. The constant's comment explains why so short a tick is cheap.
+            <code>l40_api/cluster/controller/server/src/public_operation_dispatcher.rs:46-51</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>/// How often the dispatcher looks for newly queued operations. The claim is
+/// one indexed `FOR UPDATE SKIP LOCKED` statement that returns no rows when the
+/// queue is empty, so a short tick keeps pickup latency low at little cost.
+/// Pickup waits half a tick on average, which at 200 ms was a large share of
+/// a warm-pool create's latency.
+const DEFAULT_TICK: Duration = Duration::from_millis(25);</code></pre>
+          <p>
+            The tick has been 25 ms since 2026-10-08 (<code>6c413779a</code>, PR #216) <span class="recon">measured here</span>
+            (<code>git blame</code> on the pinned clone). No pickup latency was measured: nothing ran here.
+          </p>
+
+          <h3>The claim encodes the policy</h3>
+          <p>
+            Each tick takes <code>pg_try_advisory_xact_lock</code> and turns JIT off in the same round trip
+            (<code>l30_storage/public/operation/store/src/claim_queue.rs:26-27</code>), then runs one statement that picks,
+            locks with <code>FOR UPDATE SKIP LOCKED</code>, and claims. Its doc comment states the rules
+            (<code>claim_queue.rs:100-130</code>) <span class="src">from the code</span>. At most one operation per sandbox starts:
+            none while one runs under a live claim; otherwise a stale claim first, "so its token is rotated before anything else on
+            the sandbox can start beside its old execution"; otherwise the earliest due; otherwise an unconditional delete that "never
+            overtakes a create". There are 16 execution slots by default (ceiling 128) and a claim takes at most 64 rows; 2 slots are
+            kept for teardowns and 2 for other work (<code>public_operation_dispatcher.rs:58-71</code>). One organization's
+            non-teardown work may hold at most 8 slots while another organization has work waiting, and 2 slots of headroom stay free
+            when it runs past the limit alone (<code>:72-81</code>) <span class="src">from the code</span>. Figure
+            {{fig-p1-claim-funnel}} draws the statement as a funnel.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-claim-funnel">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One claim statement, read as a funnel from due rows to claimed rows</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 430" style="min-width: 700px" role="img" aria-label="Due rows pass an advisory lock and FOR UPDATE SKIP LOCKED, then the one-per-sandbox rule, then the split between teardowns and other work, then the per-organization cap of 8, then LIMIT 64, and come out as claimed rows with attempts and claim_generation incremented.">
+                <g>
+                  <rect x="40" y="20" width="1000" height="46" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                  <text class="svg-step" x="60" y="40">Due rows in public_operations</text>
+                  <text class="svg-sub" x="60" y="57">queued and due, or running under a claim not renewed for 60 s</text>
+                  <rect x="90" y="76" width="900" height="46" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                  <text class="svg-step" x="110" y="96">Claim lock and row locks</text>
+                  <text class="svg-sub" x="110" y="113">pg_try_advisory_xact_lock(key), JIT off; FOR UPDATE SKIP LOCKED</text>
+                  <rect x="140" y="132" width="800" height="46" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                  <text class="svg-step" x="160" y="152">One per sandbox</text>
+                  <text class="svg-sub" x="160" y="169">stale claim first, then earliest due; a delete never overtakes a create</text>
+                  <rect x="190" y="188" width="700" height="46" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                  <text class="svg-step" x="210" y="208">Teardowns apart from other work</text>
+                  <text class="svg-sub" x="210" y="225">16 slots: 2 kept for teardowns, 2 for other work</text>
+                  <rect x="240" y="244" width="600" height="46" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                  <text class="svg-step" x="260" y="264">Per organization</text>
+                  <text class="svg-sub" x="260" y="281">at most 8 while another org waits; 2 headroom</text>
+                  <rect x="290" y="300" width="500" height="46" rx="6" fill="#e0ebf2" stroke="#3c6f97"/>
+                  <text class="svg-step" x="310" y="320">LIMIT</text>
+                  <text class="svg-sub" x="310" y="337">at most 64 rows per claim</text>
+                  <rect x="240" y="364" width="600" height="50" rx="6" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                  <text class="svg-step" x="260" y="385">Claimed: state running, new claim_token</text>
+                  <text class="svg-sub" x="260" y="403">attempts+1, claim_generation+1, claimed_at = NOW()</text>
+                </g>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Fairness, serialisation and fencing live in one SQL statement under one lock, not in controller memory. Read from
+              <code>claim_queue.rs:100-130</code>, <code>:355-371</code> and <code>public_operation_dispatcher.rs:58-81</code>; the
+              funnel order is a <span class="recon">reconstruction</span> of the statement's CTEs.
+            </p>
+          </figure>
+
+          <p>
+            The last step is an <code>UPDATE … FROM picked</code>.
+            <code>l30_storage/public/operation/store/src/claim_queue.rs:355-367</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>         claimed AS (
+             UPDATE public_operations o
+             SET state = $5,
+                 attempts = o.attempts + 1,
+                 claim_token = $3,
+                 claim_generation = o.claim_generation + 1,
+                 claimed_at = NOW(),
+                 started_at = COALESCE(o.started_at, NOW()),
+                 progress_message = CASE
+                     WHEN o.progress_message = '' THEN 'operation claimed'
+                     ELSE o.progress_message
+                 END,
+                 updated_at = NOW()</code></pre>
+          <p>
+            <code>claim_generation</code> is a fencing token: later writes compare it, so an executor whose claim was taken over cannot
+            overwrite its successor. Execution is decoupled from claiming: slow operations hold a slot in a <code>JoinSet</code> but do
+            not delay pickup, and a per-process set of busy keys hands back a claim that would overlap a local execution
+            (<code>public_operation_dispatcher.rs:438-443</code>). The executor renews its claim every third of the stale window, 20 s,
+            "so two renewals can be lost before it goes stale"; if a renewal finds another claimant, it walks away without recording
+            anything (<code>l40_api/public/operation/engine/src/public_operation_driver.rs:969-973</code>,
+            <code>:519-522</code>) <span class="src">from the code</span>. A stopping dispatcher lets executions run 5 s, then hands
+            claims back within 3 s, inside the 10 s drain (<code>public_operation_dispatcher.rs:92-100</code>). Its enable switch fails
+            open on a malformed value, deliberately, because otherwise every create would stay queued
+            (<code>:167-171</code>), a gotcha (<a href="../trust-and-adoption/#D15">D15</a>).
+          </p>
+          <p>
+            The policy arrived in pieces after launch: non-blocking pickup on 2026-10-05, the per-sandbox keyed queue on 10-21, the
+            reserved teardown and other slots and deadline expiry on 10-27, the per-org cap on 10-28 <span class="recon">measured here</span>
+            (<code>git log --grep=dispatcher</code> on the pinned clone).
+          </p>
+
+          <h3>Two different 60 s</h3>
+          <p>
+            The claim's 60 s and the Lease's 60 s are unrelated. One is a column on a row, renewed by whichever process executes the
+            operation. The other is a Kubernetes object, renewed by the leader. Figure {{fig-p1-two-60s}} draws them on the same axis.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-two-60s">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The operation claim and the leader Lease: two 60 s windows with different rules</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="Top timeline, the operation claim on a row: renewals at 20 and 40 seconds, stale at 60 seconds, after which any dispatcher may reclaim it. Bottom timeline, the leader Lease: renewal attempts every 16 seconds, the holder stops acting at 48 seconds, 10 seconds of drain and 2 seconds of skew, and the Lease expires at 60 seconds, when a standby retrying every 8 seconds may take it.">
+                <defs>
+                  <marker id="fig-p1-two-60s-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="34">Operation claim · a row</text>
+                <rect x="160" y="50" width="880" height="28" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <g stroke="#252525" stroke-width="2">
+                  <line x1="453" y1="44" x2="453" y2="84"/>
+                  <line x1="747" y1="44" x2="747" y2="84"/>
+                </g>
+                <line x1="1040" y1="40" x2="1040" y2="88" stroke="#ad4b43" stroke-width="2.5"/>
+                <g class="svg-sub">
+                  <text x="168" y="68">claimed</text>
+                  <text x="461" y="68">renew (20 s)</text>
+                  <text x="755" y="68">renew (40 s)</text>
+                  <text x="1032" y="104" text-anchor="end">stale at 60 s: any dispatcher may reclaim</text>
+                  <text x="168" y="104">renew every stale/3; two may be lost</text>
+                </g>
+                <text class="svg-lane" x="20" y="164">Leader Lease · Kubernetes object</text>
+                <rect x="160" y="180" width="704" height="28" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <rect x="864" y="180" width="147" height="28" fill="#f7e3c8" stroke="#d98226"/>
+                <rect x="1011" y="180" width="29" height="28" fill="#f3dfdc" stroke="#ad4b43"/>
+                <g stroke="#252525" stroke-width="2">
+                  <line x1="395" y1="174" x2="395" y2="214"/>
+                  <line x1="629" y1="174" x2="629" y2="214"/>
+                  <line x1="864" y1="170" x2="864" y2="218"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="168" y="198">acquired</text>
+                  <text x="403" y="198">renew (16 s)</text>
+                  <text x="637" y="198">renew (32 s)</text>
+                  <text x="872" y="198">drain 10 s</text>
+                  <text x="856" y="234" text-anchor="end">48 s: renew deadline, stop acting</text>
+                  <text x="1040" y="252" text-anchor="end">58–60 s: 2 s skew; expiry at 60 s</text>
+                  <text x="168" y="234">standbys retry every 8 s</text>
+                </g>
+                <line x1="160" y1="286" x2="1040" y2="286" stroke="#b8b8b1"/>
+                <g class="svg-sub" text-anchor="middle">
+                  <text x="160" y="304">0 s</text><text x="307" y="304">10</text><text x="453" y="304">20</text>
+                  <text x="600" y="304">30</text><text x="747" y="304">40</text><text x="893" y="304">50</text><text x="1040" y="304">60</text>
+                </g>
+                <text class="svg-note" x="160" y="326">A clean stop releases the Lease at once; a wedged one abandons it to expire.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The row lease protects one operation from two executors; the Lease protects the whole reconciler set from two leaders.
+              Constants from <code>public_operation_driver.rs:29-30</code>, <code>:969-973</code> and the election crate's
+              <code>lib.rs:198-213</code>, <code>:372-389</code>, <code>:633-635</code>; the timelines are a
+              <span class="recon">reconstruction</span>, not a trace.
+            </p>
+          </figure>
+
+          <h3>The inline shortcut</h3>
+          <p>
+            The dispatcher is not the only executor. Optionally, the API process that admits a create, wake, resume or start claims the
+            new row in the same transaction and runs it itself, through the same driver; only a metric tag tells the two apart
+            (<code>public_operation_driver.rs:1-8</code>). Inline execution is off by default and sits behind an env master, a kinds list
+            (empty by default), a per-org flag, a permit (128 by default, at most 1,024) and an org limit
+            (<code>l40_api/public/operation/engine/src/inline_operations.rs:65-66</code>, <code>:86-98</code>)
+            <span class="src">from the code</span>. If the API process dies mid-execution, its claim stops renewing and the dispatcher
+            reclaims it after the 60 s window (<code>space/docs/architecture.md:154-156</code>) <span class="src">from the docs</span>: an
+            operation that would have been picked up in about a tick waits a minute, a gotcha
+            (<a href="../trust-and-adoption/#D16">D16</a>). The two org limits are counted separately and the inline one "is soft:
+            admissions that commit at the same moment can pass it by up to their number less one" (<code>:171-176</code>), a gotcha
+            (<a href="../trust-and-adoption/#D14">D14</a>). Suspend, pause, stop, delete and kill always run on the dispatcher.
+          </p>

@@ -1,0 +1,121 @@
+          <h2 id="p3-inside-the-guest"><span class="secnum">{{S}}</span>Spawning without a shell</h2>
+          <p>
+            The start request has crossed the vsock. In the guest, spaced's execution library turns it into a Linux process. Every choice
+            it makes leans the same way: the guest agent keeps itself alive and in control, and the workload gets exactly what it asked
+            for and no more. This section reads that library, then the file path the running example's write takes, then the one
+            channel a workload has back to the host.
+          </p>
+
+          <h3>argv in, nothing implicit</h3>
+          <p>
+            The guest protocol's <code>StartRequest</code> begins with a promise in a comment: "Executable and arguments, never an
+            implicit shell command" (<code>space/proto/spaced/operations/v1/operations.proto:211-214</code>)
+            <span class="src">from the code</span>. <code>["python3","-c","print(2+2)"]</code> execs <code>python3</code> directly. Pipes,
+            globs and <code>&amp;&amp;</code> mean nothing unless the agent passes <code>["sh","-c","…"]</code> itself. Limits are checked
+            before anything runs: at most 4,096 argv entries and 256 KiB of them, a process id of at most 128 bytes, a user name of at most
+            64 (<code>l20_domain/guest/process/src/process.rs:21-26</code>).
+          </p>
+          <p>
+            spaced resolves the account, by default <code>user</code> (<code>l20_domain/guest/process/src/process.rs:29</code>), and then
+            builds the environment from nothing. <code>l40_api/spaced/guest/execution/src/process.rs:2395-2402</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>        let mut command = Command::new(program);
+        command.args(args);
+        command.env_clear();
+        command.env("PATH", DEFAULT_LOGIN_PATH);
+        command.env("HOME", account.home());
+        command.env("USER", account.name().as_str());
+        command.env("LOGNAME", account.name().as_str());
+        command.env("SHELL", account.shell());</code></pre>
+          <p>
+            Then come <code>TERM=xterm-256color</code> and <code>LANG=C.UTF-8</code> for a PTY, the sandbox's configured environment unless
+            the request set <code>clean_env</code>, and last the request's own <code>env</code>, so the caller wins
+            (<code>:2406-2428</code>). Before exec the child is moved into the <code>workloads/</code> cgroup and its OOM score is reset.
+            spaced runs with a protective score and children inherit it, so without the reset the kernel's OOM killer could pick spaced
+            over the workload (<code>:2429-2439</code>). A non-PTY child gets its own process group (<code>:2440-2443</code>). Its stdout
+            and stderr are pipes; stdin is <code>/dev/null</code> unless the request asked for it (<code>:2456-2477</code>).
+          </p>
+
+          <h3>Bounded admission</h3>
+          <p>
+            A start request carries repeated argv and environment fields, so decoding one costs memory before any check runs. spaced
+            rations decoding: 8 payload slots, of which a <code>Start</code> takes 4 and a <code>SendInput</code> 1, so at most two starts
+            decode at once (<code>l20_domain/spaced/guest/protocol/src/process_limits.rs:1-7</code>). A start that stalls more than 10 s in
+            its account lookup or <code>spawn</code>, under memory pressure for example, trades its payload slots for one of 8 detached-start
+            slots, "so stalled starts cannot refuse every later one" (<code>process.rs:111-122</code>) <span class="src">from the code</span>.
+            The process table itself has 128 record slots; when all 128 belong to running processes, a new start is refused
+            (<code>process.rs:38-41</code>, <code>:106</code>).
+          </p>
+
+          <h3>SIGKILL, and nothing gentler</h3>
+          <p>
+            When a command's timeout fires, or spaced shuts down, the whole process group gets <code>SIGKILL</code>. The exit is reported as
+            <code>TimedOut(SIGKILL)</code> or <code>Signaled(SIGKILL)</code> (<code>process.rs:195-224</code>). There is no
+            <code>SIGTERM</code> first and no grace period: outside one test, <code>SIGTERM</code> does not appear in the execution crate <span class="recon">measured here</span> (<code>grep -rn SIGTERM</code> over the pinned crate). A subtler
+            case is a leader that exits normally while descendants still hold its stdout. spaced waits 1 s for the output to drain
+            (<code>PROCESS_OUTPUT_DRAIN_TIMEOUT</code>, <code>:99</code>) and then kills the group
+            (<code>:2088-2152</code>) <span class="src">from the code</span>. So <code>cmd &amp;</code> inside a command dies a second after
+            the command, unless its output is redirected away from the pipe (<a href="../trust-and-adoption/#D41">D41</a>, class D). The
+            public exit status has four values: <code>exited</code>, <code>signaled</code>, <code>timed_out</code> and <code>unknown</code>
+            (<code>l20_domain/public/api/src/lib.rs:877-882</code>).
+          </p>
+
+          <h3>The file write, and what is not synced</h3>
+          <p>
+            The running example writes a file after its command. The write goes through the public API, or through the data plane when Native
+            files are switched on with <code>SPACE_DATA_PLANE_NATIVE_FILES</code>, which is off by default; then the data plane carries the
+            bytes and the API still decides (<code>l40_api/data/plane/server/src/lib.rs:283</code>;
+            <code>space/docs/architecture.md:281</code>) <span class="src">from the code</span>. In the guest, operations as another user go
+            through per-user <code>spaced-fsworker</code> processes, at most 16 of them (<code>filesystem/worker/linux.rs:101</code>). A read
+            opens the file as the user and passes the descriptor to the router with <code>pidfd_getfd</code>, then streams 64 KiB chunks
+            (<code>filesystem/worker/linux.rs:852</code>; <code>filesystem/read.rs:10</code>). Non-append uploads over 256 KiB use 2 MiB huge-page
+            buffers with <code>O_DIRECT</code> (<code>l10_foundation/upload/writer/src/lib.rs:1-30</code>); that crate's 8 unit tests pass here
+            <span class="recon">measured here</span> (<code>lab/results/guest-dataplane/test_upload_writer.txt</code>).
+          </p>
+          <p>
+            Durability is traded on purpose. A replacement write goes to a temporary file published by rename, and only a write in place is
+            synced before acknowledgement. <code>l40_api/spaced/guest/execution/src/filesystem/write.rs:69-75</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>async fn finalize_written_file(file: &amp;mut impl DurableFile, replacing: bool) -&gt; Result&lt;(), Status&gt; {
+    file.flush().await.map_err(map_io_error)?;
+    if !replacing {
+        file.sync_all().await.map_err(map_io_error)?;
+    }
+    Ok(())
+}</code></pre>
+          <p>
+            The design note gives the reason: "a sync forces an ext4 journal commit, whose 4 KiB blocks are each their own disk request",
+            which for small uploads "costs several times the requests of the data itself, against the drive's operations limit"
+            (<code>space/docs/space/design/guest-io.md:223-226</code>) <span class="src">from the docs</span>. An acknowledged replacement
+            can therefore be lost to a crash or a forced stop (<a href="../trust-and-adoption/#D45">D45</a>, class D, documented). Persistence
+            is handled at lifecycle boundaries instead. Before an ordinary stop, sandbox-manager asks the guest to <code>syncfs</code> within
+            one 30 s budget and proceeds if that fails; "A delete never flushes; it discards the disk" (<code>guest-io.md:236-247</code>).
+          </p>
+
+          <h3>The guest can say idle, never shut down</h3>
+          <p>
+            A workload has one channel to the host: the Meta API on <code>/run/spaced.sock</code>, with <code>Ping</code>,
+            <code>SetActivityState</code>, <code>RequestActiveFor</code> and <code>RequestShutdown</code>, relayed over vsock port 5001
+            (<code>space/proto/spaced/guest/v1/guest.proto:6-12</code>). sandbox-manager honours idle, active and active-for, which feed the
+            idle clock Part 1 described (<code>l40_api/sbx/mgr/server/src/service/host_control.rs:242-287</code>). The shutdown request is wired
+            end to end and always refused. <code>host_control.rs:276-287</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    async fn request_shutdown(
+        &amp;self,
+        request: Request&lt;HostControlShutdownRequest&gt;,
+    ) -&gt; Result&lt;Response&lt;HostControlShutdownResponse&gt;, Status&gt; {
+        let _ = self.authenticated_host_control_sandbox(&amp;request)?;
+        let _ = validate_optional_reason(request.into_inner().reason)?;
+        Ok(Response::new(HostControlShutdownResponse {
+            outcome: Some(HostControlShutdownOutcome::Denied(HostControlDenied {
+                reason: "guest-requested shutdown is disabled".to_string(),
+            })),
+        }))
+    }</code></pre>
+          <p>
+            That is policy, not a bug (<a href="../trust-and-adoption/#D47">D47</a>, class E): tenant code may influence when its sandbox
+            sleeps, but not end it. Whether non-root workloads can reach <code>/run/spaced.sock</code> at all was not checked here; it needs a
+            running guest.
+          </p>

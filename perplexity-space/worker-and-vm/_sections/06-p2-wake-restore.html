@@ -1,0 +1,219 @@
+          <h2 id="p2-wake-restore"><span class="secnum">{{S}}</span>The next day: 409, wake, restore</h2>
+          <p>
+            The next morning the agent's command is refused with 409 <code>sandbox_not_running</code>, because the default
+            <code>wake.on</code> is empty. It calls <code>POST /v1/sandboxes/{id}:wake</code> and polls the operation. That rule
+            and the exchange are <a href="../control-plane/#p1-day-two">Part 1</a>'s. This section covers what the accepted
+            <code>:wake</code> does on a worker.
+          </p>
+          <p>
+            <strong>Pull, then an idle VMM.</strong> sandbox-manager pulls <code>vmstate</code>, <code>memory</code>,
+            <code>rootfs.ext4</code> and <code>snapshot.json</code> through volume-manager if they are not already local. It
+            then reflinks <code>snapshot/rootfs.ext4</code> to <code>instance/rootfs.ext4</code>, and that reflink is "the
+            signal that <code>prepare_sandbox</code> uses to skip the template clone"
+            (<code>l40_api/sbx/mgr/server/src/snapshot_restore.rs:1-22</code>) <span class="src">from the code</span>.
+            The same module comment puts the cache at <code>/space/cache/sandboxes/&lt;id&gt;/</code>, but the code uses
+            <code>/space/cache/firecracker/sandboxes/&lt;id&gt;</code> (<code>:7</code> against
+            <code>l20_domain/host/layout/src/lib.rs:31</code>; doc drift,
+            <a href="../trust-and-adoption/#D19">D19</a>). node-manager takes a <code>RestoreVmState</code> permit from its
+            lifecycle limiter (<code>snapshots.rs:788-791</code>). It starts Firecracker idle, with no config file and only the
+            API socket (<code>launch_prepare.rs:638-644</code>), and then places the snapshot files in the jail. Its comment
+            describes how.
+          </p>
+          <p><code>l40_api/node/mgr/server/src/service/snapshots.rs:871-875</code>:</p>
+<pre><code>        // Place snapshot files in the jail chroot from source_dir.
+        // vmstate: small (~11 KB), reflink-copy into jail.
+        // memory: large (~1 GB), bind-mount from source to avoid copying.
+        //         FC has it mmap'd; writes trigger btrfs CoW on the source (which
+        //         is a reflink clone of snapshot.base), so only dirty pages cost disk.</code></pre>
+          <p>
+            The placement is right; the mechanism in the comment is not. Firecracker v1.15.1 maps a File-backed snapshot
+            privately.
+          </p>
+          <p><code>firecracker/src/vmm/src/vstate/memory.rs:584-589</code>:</p>
+<pre><code>    create(
+        regions.into_iter(),
+        libc::MAP_PRIVATE,
+        Some(file),
+        track_dirty_pages,
+    )</code></pre>
+          <p>
+            With <code>MAP_PRIVATE</code>, guest writes go to private anonymous pages in RAM and never reach the file, so they
+            cannot trigger btrfs copy-on-write on anything. Disk is touched at the next suspend, when Firecracker writes the
+            Diff. Firecracker's own doc comment says what happens then.
+          </p>
+          <p><code>firecracker/src/vmm/src/vstate/vm.rs:328-333</code>:</p>
+<pre><code>    /// Takes a snapshot of the virtual machine running inside the given [`Vmm`] and saves it to
+    /// `mem_file_path`.
+    ///
+    /// If `snapshot_type` is [`SnapshotType::Diff`], and `mem_file_path` exists and is a snapshot
+    /// file of matching size, then the diff snapshot will be directly merged into the existing
+    /// snapshot. Otherwise, existing files are simply overwritten.</code></pre>
+          <p>
+            Capture and restore use the same file name in the jail (<code>snapshots.rs:542</code>, <code>:869</code>). So
+            the next Diff is merged into the reflinked memory file, and repeated suspend and wake cycles always leave a
+            complete image without a separate rebase step. The outcome the comment promises, "only dirty pages cost disk",
+            holds. The reason it gives does not. That is doc drift, class C (<a href="../trust-and-adoption/#D17">D17</a>).
+            How large these files really get across repeated suspends was not measured here. Figure {{fig-p2-memory-restore}}
+            draws the corrected path.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-memory-restore">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Memory on restore: a bind-mounted file, a private mapping, and a Diff merged back into the same file</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="The snapshot memory file in the sandbox cache on btrfs is bind-mounted into the jail. Firecracker maps it MAP_PRIVATE: guest reads come from the file, guest writes go to private anonymous pages in RAM and never reach the file. At the next suspend Firecracker writes a Diff snapshot of the dirty pages into the same-size memory file, merging it into a complete image; node-manager reflinks that out of the jail for upload. SPACE's own code comment says guest writes trigger btrfs copy-on-write on the source, which is wrong for Firecracker 1.15.1 (finding D17).">
+                <defs>
+                  <marker id="fig-p2-memory-restore-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-memory-restore-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text class="svg-lane" x="10" y="26">Restore</text>
+                <rect x="10" y="40" width="210" height="80" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="22" y="62">snapshot/memory</text>
+                <text class="svg-sub" x="22" y="84">sandbox cache, btrfs</text>
+                <text class="svg-sub" x="22" y="102">pulled if not local</text>
+                <line x1="220" y1="80" x2="278" y2="80" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-memory-restore-ab)"/>
+                <text class="svg-note" x="226" y="72">bind</text>
+                <rect x="280" y="40" width="190" height="80" rx="5" fill="#fff" stroke="#3c6f97"/>
+                <text class="svg-step" x="292" y="62">jail: memory</text>
+                <text class="svg-sub" x="292" y="84">same file, in chroot</text>
+                <text class="svg-sub" x="292" y="102">vmstate: reflinked</text>
+                <line x1="470" y1="80" x2="528" y2="80" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-memory-restore-ab)"/>
+                <text class="svg-note" x="476" y="72">mmap</text>
+                <rect x="530" y="40" width="220" height="80" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="542" y="62">guest RAM (MAP_PRIVATE)</text>
+                <text class="svg-sub" x="542" y="84">reads: from the file</text>
+                <text class="svg-sub" x="542" y="102">writes: anonymous pages</text>
+                <rect x="790" y="40" width="280" height="80" rx="5" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="802" y="62">SPACE's comment (D17)</text>
+                <text class="svg-sub" x="802" y="84">"writes trigger btrfs CoW</text>
+                <text class="svg-sub" x="802" y="102">on the source": not in FC 1.15.1</text>
+                <text class="svg-lane" x="10" y="176">Next suspend</text>
+                <line x1="640" y1="120" x2="640" y2="188" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-memory-restore-ar)"/>
+                <text class="svg-note" x="648" y="158">dirty-page log (tracking on at load)</text>
+                <rect x="530" y="190" width="220" height="80" rx="5" fill="#fff" stroke="#252525"/>
+                <text class="svg-step" x="542" y="212">PUT /snapshot/create</text>
+                <text class="svg-sub" x="542" y="234">snapshot_type: Diff</text>
+                <text class="svg-sub" x="542" y="252">only dirty pages</text>
+                <path d="M530,230 L375,230 L375,122" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p2-memory-restore-ab)"/>
+                <text class="svg-note" x="384" y="222">merged into the</text>
+                <text class="svg-note" x="384" y="252">same-size file</text>
+                <line x1="750" y1="230" x2="788" y2="230" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-memory-restore-ab)"/>
+                <rect x="790" y="190" width="280" height="80" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="802" y="212">reflink out, then upload</text>
+                <text class="svg-sub" x="802" y="234">a complete memory image,</text>
+                <text class="svg-sub" x="802" y="252">no separate rebase step</text>
+                <text class="svg-note" x="10" y="312">Disk is written only when a Diff lands; between suspends, guest writes live in RAM.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">Between suspends the memory file never changes; the guest's writes live in RAM. Each Diff turns the file into a complete image again. <span class="src">from the code</span> in both repositories (<code>snapshots.rs</code>, <code>memory.rs</code>, <code>vm.rs</code>).</p>
+          </figure>
+
+          <p>
+            <strong>Load paused, fix, then resume.</strong> node-manager sends <code>PUT /snapshot/load</code> with this body.
+            The rendering is a <span class="recon">reconstruction</span> from <code>l10_foundation/firecracker/api/src/lib.rs:511-533</code>.
+            Its shape is asserted by the crate's own tests, and all 11 pass here <span class="recon">measured here</span>
+            (<code>run_fc_api_tests.sh</code> → <code>lab/results/node-vm/fc_api_tests.txt</code>).
+          </p>
+<pre><code>PUT /snapshot/load  {"snapshot_path":"/&lt;vmstate&gt;","mem_backend":{"backend_type":"File","backend_path":"/&lt;memory&gt;"},
+                     "resume_vm":false,"track_dirty_pages":true,"clock_realtime":true}</code></pre>
+          <p>
+            <code>clock_realtime</code> is added only on x86_64. Firecracker's API describes it as "advancing kvmclock by the
+            wall-clock time elapsed since the snapshot was taken"
+            (<code>firecracker/src/firecracker/swagger/firecracker.yaml:1634-1641</code>). So the guest that slept overnight
+            wakes at the current time on x86_64, and at its old time on aarch64, where SPACE omits the flag
+            (<a href="../trust-and-adoption/#D38">D38</a>, class E). After a resume boot, spaced-host also sends the host clock
+            into the guest (Part 3). While the VM is still paused, node-manager fixes one more inherited setting.
+          </p>
+          <p><code>l40_api/node/mgr/server/src/service/snapshots.rs:950-955</code>:</p>
+<pre><code>        // The loaded drive limiter is the one of the VM the snapshot was taken
+        // from. Replace it with the sandbox's own while the VM is still
+        // paused; a sandbox must not run under another VM's limits.
+        if let Some(limiter) = rootfs_limiter
+            &amp;&amp; let Err(error) = client
+                .update_drive_rate_limiter("rootfs", &amp;crate::fc_api::rate_limiter_json(limiter))</code></pre>
+          <p>
+            It then enforces the worker's operator IOPS ceiling before adopting the VM (<code>:965-972</code>). Any
+            reimplementation must do the same (a gotcha, <a href="../trust-and-adoption/#D23">D23</a>). Because Firecracker
+            creates the vsock socket during the load, node-manager changes its group to sandbox-manager's with mode 0770
+            afterwards, and any failed post-load step kills the VM so that a retry starts fresh (<code>:975-996</code>). Then it
+            resumes the VM. The agent polls the operation to <code>succeeded</code> and runs its command again.
+          </p>
+          <p>
+            <strong>What a restore loses.</strong> A live CPU change made before the suspend is gone; a restore returns to the
+            stored allocation (<code>space/docs/architecture.md:194-198</code>) <span class="src">from the docs</span>.
+            Boot-argument changes reach only cold boots. The code says "Rebuild templates and base snapshots to roll out new
+            boot arguments to workloads restored from memory state"
+            (<code>l40_api/node/runtime/core/src/boot.rs:86-87</code>; <a href="../trust-and-adoption/#D22">D22</a>).
+            A NIC limiter is likewise whatever the snapshot recorded, since the client has no network PATCH. And a sandbox with
+            <code>hugepages = true</code> cannot be restored at all. sandbox-manager refuses with "snapshot restore requires
+            file-backed memory; set hugepages = false", because Firecracker restores huge-page snapshots only through UFFD and
+            SPACE always loads <code>File</code> (<code>l40_api/sbx/mgr/server/src/config.rs:40-45</code>;
+            <a href="../trust-and-adoption/#D30">D30</a>).
+          </p>
+          <p>
+            <strong>Another node.</strong> The wake does not have to land on the node that suspended. A sandbox is
+            "portable", restorable "on any healthy node" so that its source can drain, when "a <code>state='ready'</code> full
+            backup for that exact artifact has been registered"
+            (<code>l30_storage/sandbox/portability/src/lib.rs:5-9</code>). "Full" here is
+            <code>SnapshotKind::Full</code>, the second row of Figure {{fig-p2-three-fulls}}. The rootfs can still be a send
+            stream, because the receiving node computes the same <code>received_uuid</code> for its own copy of the template
+            (Figure {{fig-p2-cross-node}}).
+          </p>
+
+          <figure class="figure wide" id="fig-p2-cross-node">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One incremental rootfs stream, received on a different node, with no template stream shipped</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 330" style="min-width: 700px" role="img" aria-label="Node A and node B each hold the same template build in a btrfs subvolume stamped with the same received_uuid U, a UUIDv5 of seed@hash. Node A sends the sandbox's read-only instance snapshot as btrfs send -p against its template subvolume; the stream goes through zstd to the object store under suspend_snapshots/shard/sandbox/snapshot_id/rootfs.btrfs-send. Node B pulls it and runs btrfs receive, which finds its own template subvolume as the parent by the same received_uuid.">
+                <defs>
+                  <marker id="fig-p2-cross-node-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-cross-node-ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <rect x="10" y="20" width="350" height="250" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="24" y="44">Node A (suspends)</text>
+                <rect x="30" y="60" width="310" height="70" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="42" y="82">template subvolume seed@&lt;hash&gt;</text>
+                <text class="svg-sub" x="42" y="104">received_uuid = U</text>
+                <rect x="30" y="170" width="310" height="70" rx="5" fill="#fff" stroke="#3c6f97"/>
+                <text class="svg-step" x="42" y="192">instance, read-only snapshot</text>
+                <text class="svg-sub" x="42" y="214">a CoW child of the template</text>
+                <line x1="185" y1="168" x2="185" y2="132" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#fig-p2-cross-node-ap)"/>
+                <text class="svg-note" x="193" y="155">send -p parent</text>
+                <rect x="410" y="110" width="260" height="110" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="422" y="132">object store</text>
+                <text class="svg-sub" x="422" y="154">suspend_snapshots/</text>
+                <text class="svg-sub" x="422" y="172">&lt;shard&gt;/&lt;sandbox&gt;/</text>
+                <text class="svg-sub" x="422" y="190">&lt;snapshot_id&gt;/</text>
+                <text class="svg-sub" x="422" y="208">rootfs.btrfs-send</text>
+                <path d="M340,205 L375,205 L375,165 L408,165" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p2-cross-node-ab)"/>
+                <text class="svg-note" x="368" y="258">btrfs send -p → zstd</text>
+                <rect x="720" y="20" width="350" height="250" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="734" y="44">Node B (restores)</text>
+                <rect x="740" y="60" width="310" height="70" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="752" y="82">template subvolume seed@&lt;hash&gt;</text>
+                <text class="svg-sub" x="752" y="104">received_uuid = U (same)</text>
+                <rect x="740" y="170" width="310" height="70" rx="5" fill="#fff" stroke="#3c6f97"/>
+                <text class="svg-step" x="752" y="192">btrfs receive</text>
+                <text class="svg-sub" x="752" y="214">parent found by U</text>
+                <path d="M670,165 L705,165 L705,205 L738,205" stroke="#3c6f97" stroke-width="1.2" fill="none" marker-end="url(#fig-p2-cross-node-ab)"/>
+                <line x1="895" y1="168" x2="895" y2="132" stroke="#765b98" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#fig-p2-cross-node-ap)"/>
+                <text class="svg-note" x="903" y="155">parent</text>
+                <text class="svg-note" x="10" y="298">U = UUIDv5(SPACE_TEMPLATE_RECEIVED_UUID_NS, "seed@&lt;hash&gt;"): computed, never exchanged.</text>
+                <text class="svg-note" x="10" y="318">Restoring on B requires a ready full backup (SnapshotKind::Full) for the sandbox's exact artifact.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">Each node computes the same parent identity from the template's name and hash, so an incremental send from node A has a valid parent on node B. <span class="src">from the code</span> (<code>received_uuid.rs</code>, <code>object_store.rs</code>); the cross-node flow is a <span class="recon">reconstruction</span>, not run (no btrfs here).</p>
+          </figure>
+
+          <p>
+            Waking from a suspend is one way to skip a kernel boot. On a single direct-mode node, base snapshots of a booted
+            template let creates restore instead. On Kubernetes, warm pools take that role, because the control plane
+            overwrites local node settings (<code>space/docs/base-snapshots.md:5-12</code>). A create that asks for
+            <code>pool</code> or <code>base-snapshot</code> falls back silently, through <code>base-snapshot</code> to
+            <code>cold</code>, and the output's <code>Boot mode:</code> line is the only sign (<code>:52-53</code>)
+            <span class="src">from the docs</span> (<a href="../trust-and-adoption/#D28">D28</a>).
+          </p>

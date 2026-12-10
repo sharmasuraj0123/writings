@@ -1,0 +1,164 @@
+          <h2 id="p2-worker-shape"><span class="secnum">{{S}}</span>One sandbox, many host objects</h2>
+          <p>
+            SPACE runs agent code in Firecracker microVMs, but on a worker the VM is the disposable part. Two things last
+            longer than any VM. One is a template, named by the hash of its expanded disk image. The other is a snapshot:
+            Diff memory plus, by default, a <code>btrfs send -p</code> stream of the root filesystem. This part follows
+            the worker side of the collection's running example. It starts where
+            <a href="../control-plane/#p1-substrate">Part 1</a> leaves off, with a sandbox pod scheduled on a node. It ends
+            with the sandbox restored the day after a suspend. The command that prints <code>4</code> happens in between and
+            belongs to <a href="../command-and-network/">Part 3</a>.
+          </p>
+          <p>
+            The collection's thesis is that SPACE's engineering sits around the VM rather than in it. On the worker that
+            shows up in line counts. The Firecracker client crate is 904 lines of Rust: a 536-line <code>lib.rs</code> and 368
+            lines of tests. The sandbox-manager server is 218,300 lines in 280 files, and its <code>src/service</code> tree
+            alone is 172,212 <span class="recon">measured here</span> (<code>lab/results/node-vm/sizes.txt</code>, script
+            <code>measure_sizes.sh</code>). The largest service modules are lifecycle gRPC (20,786 lines), runtime upgrade
+            (19,685), node drain (10,973), recovery (7,756) and cross-node recovery (4,923). Most of that code is about surviving
+            restarts, upgrades and drains, not about booting VMs.
+          </p>
+          <p>
+            <strong>The shim.</strong> On Kubernetes the sandbox is a pod that runs <code>registry.k8s.io/pause:3.10</code>
+            under RuntimeClass <code>space</code>. containerd hands the pod's task to a runtime-v2 shim registered as
+            <code>io.containerd.space.v2</code>, written in Go. The shim maps the task onto sandbox-manager calls over a Unix
+            socket, with runtime <code>fc</code> and default template <code>seed</code>
+            (<code>space/shim/main.go:9-11</code>, <code>space/shim/space.go:57-60</code>) <span class="src">from the code</span>.
+            It reads its instructions from <code>space.pplx.net/*</code> annotations in the OCI spec: <code>sandbox-id</code>,
+            <code>vcpu</code>, <code>memory-mib</code>, <code>checkpoint</code>, <code>network-policy</code>,
+            <code>execution-generation</code>, <code>suspend-restore-storage-uri</code> and more (<code>space.go:65-80</code>).
+            containerd's verbs map one to one: Pause becomes Pause and Checkpoint becomes Suspend
+            (<code>space.go:1854-1873</code>, <code>:1910-1929</code>).
+          </p>
+          <p>
+            Three details show the shim working around Kubernetes rather than with it. It moves itself into a
+            <code>space-runtime</code> child of the pod cgroup. The pod cgroup would otherwise be empty, and systemd would
+            garbage-collect it and make kubelet kill the pod (<code>space/shim/cgroup.go:18-23</code>). It enters the pod's
+            network namespace only to discover the pod IP (<code>netns_linux.go:32-53</code>). It installs an nftables table
+            <code>space_dataplane</code> there that redirects the pod IP's port 9800 to the node API
+            (<code>data_plane_proxy.go:60</code>, <code>space.go:61-62</code>). It also refuses destructive teardown when a lifecycle observation is missing
+            or unknown (<code>lifecycle.go:9-10</code>). Its Go tests pass here, 135 PASS and 1 SKIP, but only after linking the Rust-rendered pod
+            fixtures they read from <code>../crates/l40_api/sandbox/pod/fixtures/</code>; a shim copied out alone fails
+            3 subtests <span class="recon">measured here</span> (<code>lab/results/node-vm/shim_tests.txt</code>; a gotcha,
+            <a href="../trust-and-adoption/#D26">D26</a>).
+          </p>
+          <p>
+            <strong>Three tiers of privilege.</strong> sandbox-manager (<code>pplx-space-sbx-mgr</code>) is, in its own words, a
+            "Node-local sandbox lifecycle service". It is unprivileged and carries <code>#![forbid(unsafe_code)]</code>
+            (<code>l40_api/sbx/mgr/server/src/lib.rs:1-3</code>). It never holds the VMM's control socket. The runtime-control
+            module says lifecycle services "do not receive a VMM's host-path-capable control socket", and VM state,
+            pause, resume and snapshots are node-manager RPCs instead
+            (<code>l40_api/node/runtime/core/src/control.rs:1-2</code>) <span class="src">from the code</span>.
+            node-manager runs as root. Its <code>PrepareSandbox</code> makes the directories, CoW-clones the template rootfs
+            into an instance subvolume, writes the config and chowns it (<code>space/proto/node/v1/node.proto:77-79</code>).
+            For the launch itself, node-manager calls a third process, the RuntimeSupervisor. That process forks the jailer
+            and the sidecars, and its whole interface is seven RPCs.
+          </p>
+          <p><code>space/proto/node/runtime/v1/runtime.proto:6-15</code>:</p>
+<pre><code>service RuntimeSupervisor {
+  // Every mutation requires explicit execution identity; no unfenced mode.
+  rpc BindExecution(BindExecutionRequest) returns (BindExecutionResponse);
+  rpc RetireExecution(RetireExecutionRequest) returns (RetireExecutionResponse);
+  rpc LaunchRuntime(LaunchRuntimeRequest) returns (LaunchRuntimeResponse);
+  rpc LaunchSidecar(LaunchSidecarRequest) returns (LaunchSidecarResponse);
+  rpc StopProcess(StopProcessRequest) returns (StopProcessResponse);
+  rpc StopSandboxRuntime(StopSandboxRuntimeRequest) returns (StopSandboxRuntimeResponse);
+  rpc UpdateCgroup(UpdateCgroupRequest) returns (UpdateCgroupResponse);
+}</code></pre>
+          <p>
+            Counted over the protos, node-manager exposes 71 RPCs, sandbox-manager 80, the RuntimeSupervisor 7 and the
+            runtime manager 7 <span class="recon">measured here</span> (<code>lab/results/node-vm/rpc_counts.txt</code>). The
+            execution identity is the same fencing idea Part 1 uses for Kubernetes executions: a stale caller cannot mutate a
+            sandbox that has since moved on. Figure {{fig-p2-process-tree}} puts the tiers on one page.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-process-tree">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One sandbox on a worker: the shim, three privilege tiers, the jailed VMM and two sidecars</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 410" style="min-width: 700px" role="img" aria-label="Top row, left to right: containerd and kubelet hand a pod task to the shim io.containerd.space.v2, which calls sandbox-manager over a Unix socket; sandbox-manager calls root node-manager, which calls the RuntimeSupervisor with seven fenced RPCs. Second row: the supervisor forks the jailer, which execs Firecracker as UID 10,000 plus slot in cgroup space/id; node-manager alone talks to Firecracker over firecracker.sock; sandbox-manager talks to the spaced-host sidecar; net-gateway runs as UID 2,000,000 plus slot. Both sidecars sit in cgroup space/sbx-id inside the sandbox's network namespace.">
+                <defs>
+                  <marker id="fig-p2-process-tree-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="10" y="30">Worker host, outside any jail</text>
+                <rect x="10" y="46" width="180" height="100" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="20" y="68">containerd + kubelet</text>
+                <text class="svg-sub" x="20" y="88">pod task, pause:3.10</text>
+                <text class="svg-sub" x="20" y="106">RuntimeClass space</text>
+                <rect x="230" y="46" width="180" height="100" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="240" y="68">shim (Go)</text>
+                <text class="svg-sub" x="240" y="88">io.containerd.space.v2</text>
+                <text class="svg-sub" x="240" y="106">runtime fc, seed</text>
+                <text class="svg-sub" x="240" y="124">cgroup space-runtime</text>
+                <rect x="450" y="46" width="180" height="100" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="460" y="68">sandbox-manager</text>
+                <text class="svg-sub" x="460" y="88">unprivileged</text>
+                <text class="svg-sub" x="460" y="106">forbid(unsafe_code)</text>
+                <text class="svg-sub" x="460" y="124">218,300 lines</text>
+                <rect x="670" y="46" width="180" height="100" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="680" y="68">node-manager</text>
+                <text class="svg-sub" x="680" y="88">root</text>
+                <text class="svg-sub" x="680" y="106">jails, clones, chown</text>
+                <text class="svg-sub" x="680" y="124">81,913 lines</text>
+                <rect x="890" y="46" width="180" height="100" rx="5" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="900" y="68">RuntimeSupervisor</text>
+                <text class="svg-sub" x="900" y="88">7 RPCs, all fenced</text>
+                <text class="svg-sub" x="900" y="106">by execution id</text>
+                <text class="svg-sub" x="900" y="124">5,648 lines</text>
+                <line x1="190" y1="96" x2="228" y2="96" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-process-tree-ar)"/>
+                <line x1="410" y1="96" x2="448" y2="96" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-process-tree-ar)"/>
+                <line x1="630" y1="96" x2="668" y2="96" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-process-tree-ar)"/>
+                <line x1="850" y1="96" x2="888" y2="96" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-process-tree-ar)"/>
+                <text class="svg-sub" x="210" y="166" text-anchor="middle">runtime-v2 task</text>
+                <text class="svg-sub" x="430" y="166" text-anchor="middle">gRPC, Unix socket</text>
+                <text class="svg-sub" x="650" y="166" text-anchor="middle">gRPC, 71 RPCs</text>
+                <text class="svg-sub" x="870" y="166" text-anchor="middle">gRPC, 7 RPCs</text>
+                <rect x="220" y="212" width="640" height="120" rx="6" fill="none" stroke="#765b98" stroke-dasharray="5 4"/>
+                <text class="svg-lane" x="230" y="352">One sandbox: its own netns, one slot of 300</text>
+                <rect x="230" y="226" width="180" height="94" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="240" y="248">net-gateway</text>
+                <text class="svg-sub" x="240" y="268">UID 2,000,000 + slot</text>
+                <text class="svg-sub" x="240" y="286">space/sbx-&lt;id&gt;</text>
+                <text class="svg-sub" x="240" y="304">egress → Part 3</text>
+                <rect x="450" y="226" width="180" height="94" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="460" y="248">spaced-host</text>
+                <text class="svg-sub" x="460" y="268">vsock bridge</text>
+                <text class="svg-sub" x="460" y="286">space/sbx-&lt;id&gt;</text>
+                <text class="svg-sub" x="460" y="304">guest calls → Part 3</text>
+                <rect x="670" y="226" width="180" height="94" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="680" y="248">Firecracker 1.15.1</text>
+                <text class="svg-sub" x="680" y="268">UID 10,000 + slot</text>
+                <text class="svg-sub" x="680" y="286">space/&lt;id&gt;</text>
+                <text class="svg-sub" x="680" y="304">vsock CID slot + 3</text>
+                <rect x="890" y="226" width="180" height="94" rx="5" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="900" y="248">jailer</text>
+                <text class="svg-sub" x="900" y="268">sealed fd, execveat</text>
+                <text class="svg-sub" x="900" y="286">new PID namespace</text>
+                <text class="svg-sub" x="900" y="304">max OOM score</text>
+                <line x1="980" y1="146" x2="980" y2="224" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-process-tree-ar)"/>
+                <text class="svg-note" x="988" y="200">LaunchRuntime</text>
+                <line x1="890" y1="273" x2="852" y2="273" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-process-tree-ar)"/>
+                <line x1="760" y1="146" x2="760" y2="224" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-process-tree-ar)"/>
+                <text class="svg-note" x="768" y="200">HTTP/1, firecracker.sock</text>
+                <line x1="540" y1="146" x2="540" y2="224" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-process-tree-ar)"/>
+                <text class="svg-note" x="548" y="200">gRPC, Unix socket</text>
+                <text class="svg-note" x="10" y="384">LaunchSidecar starts both sidecars; they join the netns and drop to an unprivileged UID.</text>
+                <text class="svg-note" x="10" y="402">The VMM socket never reaches sandbox-manager: pause, resume and snapshots are node-manager RPCs.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">The process that decides what happens to a sandbox has the least privilege. Root work goes through node-manager. Every fork goes through a seven-RPC supervisor that refuses unfenced calls. Line counts <span class="recon">measured here</span>; everything else <span class="src">from the code</span>.</p>
+          </figure>
+
+          <p>
+            <strong>Slot-derived numbers.</strong> Each sandbox takes one network slot, and the slot fixes three numbers. The VM
+            runs as UID 10,000 + slot, the gateway as UID 2,000,000 + slot, and the guest's vsock CID is slot + 3
+            (<code>l20_domain/host/layout/src/gateway.rs:5-8</code>,
+            <code>l40_api/sbx/mgr/server/src/service/start.rs:2524-2530</code>). node-manager defaults to 300 slots
+            (<code>l40_api/node/mgr/server/src/net.rs:15-16</code>) <span class="src">from the code</span>. So a
+            running sandbox is not one host object but many: Firecracker plus the spaced-host and net-gateway sidecars, two
+            cgroups, a network namespace, a slot UID, and a jail directory. A jittered watchdog records health for Firecracker,
+            spaced-host, spaced-guest and net-gateway, and read paths use that cache instead of probing
+            (<code>l40_api/sbx/mgr/server/src/watchdog.rs:1-8</code>). Before any of this, the worker needs the
+            disk image the sandbox boots from.
+          </p>

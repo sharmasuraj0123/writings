@@ -1,0 +1,257 @@
+          <h2 id="p1-day-two"><span class="secnum">{{S}}</span>Idle, refused, woken, deleted</h2>
+          <p>
+            The agent ran its command, wrote its file and went quiet. This section follows the sandbox through the night and the next
+            morning at the control-plane layer. It is also where the collection explains, once, why the next morning's command is
+            refused; <a href="../worker-and-vm/#p2-wake-restore">Part 2</a> and <a href="../command-and-network/#p3-command-is-a-session">Part 3</a>
+            link here rather than restating it.
+          </p>
+
+          <h3>The policy the agent did not ask for</h3>
+          <p>
+            The create sent no lifecycle settings, so the handler installed a default.
+            <code>l40_api/api/src/routes/public/sandboxes.rs:82</code> sets
+            <code>DEFAULT_NATIVE_IDLE_TIMEOUT_SECS</code> to <code>6 * 60 * 60</code>, and <code>:676-681</code> inserts
+            <code>access_idle_policy(DEFAULT_NATIVE_IDLE_TIMEOUT_SECS, true, false)</code> when <code>auto_lifecycle</code> is absent
+            <span class="src">from the code</span>. The six hours have not changed since the public release
+            <span class="recon">measured here</span> (<code>git blame</code>). The two booleans are <code>auto_pause</code> and
+            <code>auto_resume</code>. <code>l40_api/sandbox/lifecycle/src/timeout_policy.rs:38-55</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>pub fn access_idle_policy(
+    timeout_secs: u64,
+    auto_pause: bool,
+    auto_resume: bool,
+) -&gt; AutoLifecyclePolicy {
+    let action = if auto_pause {
+        AutoLifecycleIdleAction::Suspend
+    } else {
+        AutoLifecycleIdleAction::Delete
+    };
+    AutoLifecyclePolicy {
+        wake: AutoLifecycleWakePolicy {
+            on: if auto_pause &amp;&amp; auto_resume {
+                vec![AutoLifecycleWakeSource::Access]
+            } else {
+                Vec::new()
+            },
+        },</code></pre>
+          <p>
+            With <code>(true, false)</code> the idle action is suspend and <code>wake.on</code> is empty. After six idle hours the
+            worker suspends the sandbox: its memory and disk are snapshotted and its worker resources released, which
+            <a href="../worker-and-vm/#p2-suspend">Part 2</a> follows on the node. The repository's vocabulary keeps the verbs apart:
+            pause keeps the Firecracker VM resident in memory; suspend persists memory and state and releases worker resources; and
+            wake "intentionally accept[s] any valid start, resume, or restore path" (<code>space/AGENTS.md:134-137</code>)
+            <span class="src">from the docs</span>. On Kubernetes a successful suspend has already committed
+            <code>suspended</code> under the execution fence, so an unfenced trailing write cannot re-suspend a sandbox that a racing wake
+            has just started (<code>l40_api/substrate/core/src/lib.rs:1190-1197</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>The wake rule</h3>
+          <p>
+            Next morning the agent sends <code>POST /v1/sandboxes/{id}/commands</code>. Before any session exists, the route decides
+            whether the command may run. <code>l40_api/api/src/routes/public/sessions.rs:222-232</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>/// A command wakes a sandbox at rest, or one heading there, only as its
+/// `auto_lifecycle.wake.on` allows (`command` or `access`), the rule the node
+/// applies when the attach starts the process. Answering here keeps a refused
+/// command from turning into an attach that reports a retryable error
+/// indefinitely. Nothing starts a stopped sandbox for a command: the wake
+/// action refuses `stopped`, and the node refuses guest access to it.
+fn command_admission(
+    lifecycle: SandboxLifecycle,
+    policy: &amp;AutoLifecyclePolicy,
+) -&gt; CommandAdmission {
+    activity_admission(ExecutionActivityKind::Command, lifecycle, policy)</code></pre>
+          <p>
+            The rule in one sentence: <strong>a command wakes a resting sandbox only if its <code>auto_lifecycle.wake.on</code> contains
+            <code>command</code> or <code>access</code>, and the Native default leaves it empty.</strong> A sandbox that is
+            <code>started</code> or on its way there is admitted; one that is created, paused, suspended, pausing or suspending is
+            admitted and woken if the policy allows, and refused otherwise (<code>sessions.rs:240-262</code>)
+            <span class="src">from the code</span>. The docs give the answer the agent sees: "A command or file call to such a suspended
+            sandbox gets <code>409</code> <code>conflict</code>, <code>sandbox is suspended, not running</code>, with the details
+            <code>reason</code> <code>sandbox_not_running</code>, <code>state</code> <code>suspended</code>, and <code>wake</code>, which
+            names the request to make: <code>POST /v1/sandboxes/{id}:wake</code>" (<code>space/docs/first-sandbox.md:115</code>)
+            <span class="src">from the docs</span>. It is not retryable; repeating the command cannot help. This is the default
+            behaviour, and every agent SDK on top of SPACE has to own it, a gotcha (<a href="../trust-and-adoption/#D3">D3</a>).
+          </p>
+          <p>
+            Two other create bodies would have avoided the 409. Setting <code>idle_timeout</code>, with <code>idle_action</code> absent or
+            <code>suspend</code>, builds the same policy with <code>auto_resume</code> true, so access wakes the sandbox
+            (<code>sandboxes.rs:663-672</code>); setting <code>auto_lifecycle</code> directly can name <code>command</code>. The shorthands
+            and <code>auto_lifecycle</code> cannot be combined (<code>l20_domain/public/api/src/lib.rs:1324-1346</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            So the agent calls <code>POST /v1/sandboxes/{id}:wake</code> with a fresh <code>Idempotency-Key</code>. Wake is an M1 operation
+            under the same 1,800 s deadline as a create, may run inline in the API process when inline execution is on, and is claimed
+            by the dispatcher otherwise (<code>l40_api/public/operation/engine/src/inline_operations.rs:86-91</code>)
+            <span class="src">from the code</span>. The agent polls it to <code>succeeded</code>, repeats the running-state and
+            process-readiness checks the docs ask for after a wake (<code>first-sandbox.md:113</code>), and its command now runs as on day
+            one. The restore on the worker is <a href="../worker-and-vm/#p2-wake-restore">Part 2</a>'s.
+          </p>
+
+          <h3>Sixteen stored values, fifteen public states</h3>
+          <p>
+            The state the agent polls is a projection. The stored lifecycle has 16 values; nine are transient, and only
+            <code>started</code> and <code>paused</code> mean a VM still exists
+            (<code>l20_domain/sandbox/model/src/sandbox.rs:1889-1907</code>, <code>:1969-1982</code>, <code>:1994-1996</code>). A seventeenth,
+            <code>deleted</code>, "is a tombstone written by raw SQL, which is not a variant here" (<code>:1932-1933</code>). The public API
+            reports <code>started</code> as <code>running</code> and folds three values into neighbours
+            (<code>l20_domain/public/api/src/lib.rs:695-712</code>) <span class="src">from the code</span>. Figure
+            {{fig-p1-lifecycle}} draws the mapping.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-lifecycle">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Stored lifecycle values and the public states they are reported as</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 560" style="min-width: 700px" role="img" aria-label="Sixteen stored lifecycle values on the left, nine of them transient, map to fifteen public states on the right. Created and creating map to creating, started to running, suspending and checkpointing to suspending, quarantined and failed to failed. The public state migrating has no stored value mapped to it. The public state deleted comes from a tombstone written by raw SQL.">
+                <text class="svg-lane" x="60" y="34">Stored lifecycle (16)</text>
+                <text class="svg-lane" x="600" y="34">Public state (15)</text>
+                <g stroke="#b8b8b1" stroke-width="1.2" fill="none">
+                  <line x1="230" y1="62" x2="600" y2="62"/>
+                  <line x1="230" y1="90" x2="600" y2="62"/>
+                  <line x1="230" y1="118" x2="600" y2="90"/>
+                  <line x1="230" y1="174" x2="600" y2="146"/>
+                  <line x1="230" y1="202" x2="600" y2="174"/>
+                  <line x1="230" y1="230" x2="600" y2="202"/>
+                  <line x1="230" y1="258" x2="600" y2="230"/>
+                  <line x1="230" y1="286" x2="600" y2="258"/>
+                  <line x1="230" y1="342" x2="600" y2="286"/>
+                  <line x1="230" y1="370" x2="600" y2="314"/>
+                  <line x1="230" y1="398" x2="600" y2="342"/>
+                  <line x1="230" y1="426" x2="600" y2="370"/>
+                  <line x1="230" y1="482" x2="600" y2="398"/>
+                </g>
+                <g stroke="#252525" stroke-width="2" fill="none">
+                  <line x1="230" y1="146" x2="600" y2="118"/>
+                  <line x1="230" y1="314" x2="600" y2="258"/>
+                  <line x1="230" y1="454" x2="600" y2="398"/>
+                </g>
+                <g stroke="#b8b8b1">
+                  <rect x="60" y="50" width="170" height="24" rx="4" fill="#f7f7f5"/>
+                  <rect x="60" y="78" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="106" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="134" width="170" height="24" rx="4" fill="#dfede5"/>
+                  <rect x="60" y="162" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="190" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="218" width="170" height="24" rx="4" fill="#dfede5"/>
+                  <rect x="60" y="246" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="274" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="302" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="330" width="170" height="24" rx="4" fill="#f7f7f5"/>
+                  <rect x="60" y="358" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="386" width="170" height="24" rx="4" fill="#f7f7f5"/>
+                  <rect x="60" y="414" width="170" height="24" rx="4" fill="#f7e3c8"/>
+                  <rect x="60" y="442" width="170" height="24" rx="4" fill="#f7f7f5"/>
+                  <rect x="60" y="470" width="170" height="24" rx="4" fill="#f7f7f5"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="70" y="67">created</text>
+                  <text x="70" y="95">creating</text>
+                  <text x="70" y="123">starting</text>
+                  <text x="70" y="151">started</text>
+                  <text x="70" y="179">restoring</text>
+                  <text x="70" y="207">pausing</text>
+                  <text x="70" y="235">paused</text>
+                  <text x="70" y="263">resuming</text>
+                  <text x="70" y="291">suspending</text>
+                  <text x="70" y="319">checkpointing</text>
+                  <text x="70" y="347">suspended</text>
+                  <text x="70" y="375">stopping</text>
+                  <text x="70" y="403">stopped</text>
+                  <text x="70" y="431">deleting</text>
+                  <text x="70" y="459">quarantined</text>
+                  <text x="70" y="487">failed</text>
+                </g>
+                <g stroke="#b8b8b1" fill="#fff">
+                  <rect x="600" y="50" width="170" height="24" rx="4"/>
+                  <rect x="600" y="78" width="170" height="24" rx="4"/>
+                  <rect x="600" y="106" width="170" height="24" rx="4"/>
+                  <rect x="600" y="134" width="170" height="24" rx="4"/>
+                  <rect x="600" y="162" width="170" height="24" rx="4"/>
+                  <rect x="600" y="190" width="170" height="24" rx="4"/>
+                  <rect x="600" y="218" width="170" height="24" rx="4"/>
+                  <rect x="600" y="246" width="170" height="24" rx="4"/>
+                  <rect x="600" y="274" width="170" height="24" rx="4"/>
+                  <rect x="600" y="302" width="170" height="24" rx="4"/>
+                  <rect x="600" y="330" width="170" height="24" rx="4"/>
+                  <rect x="600" y="358" width="170" height="24" rx="4"/>
+                  <rect x="600" y="386" width="170" height="24" rx="4"/>
+                </g>
+                <rect x="600" y="414" width="170" height="24" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <rect x="600" y="442" width="170" height="24" rx="4" fill="#fff" stroke="#b8b8b1" stroke-dasharray="4 3"/>
+                <g class="svg-sub">
+                  <text x="610" y="67">creating</text>
+                  <text x="610" y="95">starting</text>
+                  <text x="610" y="123">running</text>
+                  <text x="610" y="151">restoring</text>
+                  <text x="610" y="179">pausing</text>
+                  <text x="610" y="207">paused</text>
+                  <text x="610" y="235">resuming</text>
+                  <text x="610" y="263">suspending</text>
+                  <text x="610" y="291">suspended</text>
+                  <text x="610" y="319">stopping</text>
+                  <text x="610" y="347">stopped</text>
+                  <text x="610" y="375">deleting</text>
+                  <text x="610" y="403">failed</text>
+                  <text x="610" y="431">migrating</text>
+                  <text x="610" y="459">deleted</text>
+                </g>
+                <g class="svg-note">
+                  <text x="790" y="431">nothing maps here (D10)</text>
+                  <text x="790" y="459">tombstone, raw SQL</text>
+                  <text x="790" y="123">stored started</text>
+                  <text x="790" y="263">+ checkpointing</text>
+                  <text x="790" y="403">+ quarantined</text>
+                  <text x="790" y="67">+ created</text>
+                </g>
+                <rect x="60" y="514" width="14" height="14" rx="2" fill="#f7e3c8" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="82" y="525">transient (9)</text>
+                <rect x="200" y="514" width="14" height="14" rx="2" fill="#dfede5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="222" y="525">a VM exists</text>
+                <text class="svg-note" x="360" y="526">Thick lines: values the public API renames or folds.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Agents see fifteen words for sixteen stored values, and one of the fifteen, <code>migrating</code>, is never produced. Read
+              from <code>sandbox/model/src/sandbox.rs:1889-1907</code> and <code>public/api/src/lib.rs:677-712</code>
+              <span class="src">from the code</span>.
+            </p>
+          </figure>
+
+          <p>
+            <code>migrating</code> is part of the frozen M1 contract: it is in the OpenAPI baseline and the smoke conformance list
+            (<code>space/space_smoke/m1_conformance.py:80</code>), yet no stored lifecycle maps to it and a search finds no other use of
+            <code>SandboxLifecycleState::Migrating</code> <span class="recon">measured here</span>, a gotcha
+            (<a href="../trust-and-adoption/#D10">D10</a>). The column underneath is loose too: <code>public_operations.state</code> has a
+            CHECK constraint, <code>sandboxes.lifecycle</code> has none, and the Rust list of all values is not enforced complete
+            (<code>space/db/postgres/20261002070625_baseline.up.sql:643</code>, <code>:686</code>; <code>sandbox.rs:1911-1914</code>), a
+            gotcha (<a href="../trust-and-adoption/#D11">D11</a>). Database triggers carry side effects: leaving <code>restoring</code>
+            clears the restore lease and every change stamps <code>lifecycle_changed_at</code> (<code>baseline.up.sql:53-91</code>)
+            <span class="src">from the code</span>. The Postgres store has 65 up-migrations at the pin; its baseline creates 70 tables
+            <span class="recon">measured here</span> (<code>lab/results/control-plane/migrations.txt</code>).
+          </p>
+
+          <h3>Backstops and the delete</h3>
+          <p>
+            Rows can go stale when processes die, so the controller runs loops that keep them honest: 39 spawn sites, 19 on both
+            substrates and 20 only on Kubernetes <span class="recon">measured here</span> (<code>reconciler_loops.txt</code>). Trigger
+            fanout turns durable node-reconcile intents into best-effort node-api pokes every 500 ms
+            (<code>l40_api/cluster/reconciler/src/trigger_fanout.rs:33-42</code>). The transient-lifecycle sweeper ages out
+            rows stuck over 10 minutes, but only after asking the node, because "a row stuck past the age threshold can still have a
+            live, serving VM behind it" (<code>l40_api/cluster/controller/server/src/</code> <code>transient_lifecycle_sweeper/mod.rs:42-49</code>, <code>:711</code>).
+            A loop that panics kills the controller so Kubernetes restarts it (<code>reconcilers.rs:1271-1277</code>)
+            <span class="src">from the code</span>.
+          </p>
+          <p>
+            Finally the agent sends <code>DELETE</code>. It becomes a delete operation that may use the two teardown slots and never
+            expires unrun, and it cancels any still-unclaimed create. On Kubernetes its <code>delete_execution</code> is unfenced on
+            purpose: "a delete is the caller asking for the sandbox to be gone whatever pod currently backs it"
+            (<code>l40_api/substrate/kubernetes/src/adapter/substrate_adapter.rs:50-52</code>) <span class="src">from the code</span>.
+            The row the agent created two days ago ends as a tombstone; what happens to the VM, its cgroups and its snapshots is
+            <a href="../worker-and-vm/">Part 2</a>'s last chapter.
+          </p>

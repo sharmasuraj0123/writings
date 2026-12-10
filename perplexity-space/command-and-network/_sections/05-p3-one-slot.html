@@ -1,0 +1,212 @@
+          <h2 id="p3-one-slot"><span class="secnum">{{S}}</span>One slot, nothing routed</h2>
+          <p>
+            The command's output came back over the vsock. The command itself, if it opens a socket, sends packets the other way: out of the
+            guest's network card. Part 2 left the VM with that card attached to a TAP device
+            (<a href="../worker-and-vm/#p2-jail-and-boot">Part 2, §04</a>). This section is what node-manager builds around the TAP, and the
+            claim is in the title. The kernel forwards nothing a guest sends. Every TCP and UDP packet is captured and handed to a userspace
+            gateway, which opens its own connection if policy allows (<a href="#p3-gateway-decides">§06</a>).
+          </p>
+
+          <h3>The same /30 everywhere</h3>
+          <p>
+            Every guest in every slot has the same link. <code>l20_domain/net/common/src/guest_link.rs:22-24</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>address!(GUEST, IPV4_ADDR, 169, 254, 0, 21);
+address!(GATEWAY, GATEWAY_IPV4_ADDR, 169, 254, 0, 22; GATEWAY_IPV4_CIDR, 30);
+address!(NETMASK, IPV4_NETMASK, 255, 255, 255, 252);</code></pre>
+          <p>
+            Only the host side differs per slot. node-manager always creates its own namespace, <code>sns-&lt;slot&gt;</code>, even on
+            Kubernetes, where it bridges by veth to the CNI pod's namespace and masquerades there
+            (<code>l40_api/node/mgr/server/src/net.rs:182-186</code>, <code>:312-314</code>). The host-side veth gets
+            <code>10.12.0.(slot+1)/32</code> and the namespace end a /31 from offset 32,768, which allows at most 16,383 slots; the default maximum
+            is 300 per worker (<code>net.rs:15</code>, <code>:235-261</code>, <code>:281-283</code>). Inside the namespace sits a persistent
+            <code>tap0</code> owned by the slot's uid, 10,000 plus the slot; the gateway runs as 2,000,000 plus the slot
+            (<code>net/linux.rs:68-75</code>; <code>l20_domain/host/layout/src/gateway.rs:6-16</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            One address for every guest is what lets a snapshot restore onto any slot: the guest's own configuration never changes. The
+            guest's cached gateway MAC does, so a netdev rule at priority -500 reclassifies a restored guest's stale-MAC frames as addressed to
+            the host, and the same chain drops 802.1Q and 802.1ad frames (<code>l40_api/node/mgr/server/src/firewall.rs:49-79</code>). That
+            chain is written in nft's native syntax because nftables 1.0.4 on Amazon Linux 2023 "skips the device-bound chain without error"
+            when given JSON (<code>:62-65</code>) <span class="src">from the code</span>. Figure {{fig-p3-slot}} draws one slot: the two
+            namespaces, the veth, the TAP, and the nft hooks in priority order.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-slot">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One slot: two namespaces, a veth, a TAP, and the nft hooks in priority order</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1060 430" style="min-width: 700px" role="img" aria-label="Left, the root or CNI pod namespace with table inet space: masquerade 10.12.0.0/16, drop sandbox-to-sandbox, drop non-root host processes to the sandbox subnet, drop hard-deny CIDRs; the sveth end at 10.12.0.slot plus 1. A veth joins it to the sandbox namespace sns-slot, which lists its hooks by priority: -500 netdev ingress on tap0 for stale MAC and VLAN; -200 forward guardrails; -176 operator drop rules; -175 pre-TPROXY spoof, MPTCP and packaged guardrails; -150 ip proxy TPROXY to 15001 and 15002 with mark 1; -100 NAT prerouting DNAT for ingress; 0 forward fail-closed; 100 NAT postrouting SNAT of mark 2 packets. Below, the gateway process space-netgtw-svc. Right, the guest at 169.254.0.21 joined to tap0 at 169.254.0.22. A blue arrow: every guest TCP and UDP packet goes to the gateway; the gateway's own connection, mark 2, goes out through the veth and is masqueraded.">
+                <defs>
+                  <marker id="fig-p3-slot-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <!-- root / pod netns -->
+                <rect x="20" y="40" width="280" height="330" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-lane" x="32" y="62">root or CNI pod netns</text>
+                <g class="svg-sub">
+                  <text x="32" y="92">table inet space</text>
+                  <text x="32" y="116">masquerade 10.12.0.0/16</text>
+                  <text x="32" y="138">drop sveth → sveth</text>
+                  <text x="32" y="160">drop non-root → sandboxes</text>
+                  <text x="32" y="182">drop hard-deny CIDRs</text>
+                  <text x="32" y="204">  from sveth-*</text>
+                  <text x="32" y="342">sveth: 10.12.0.(slot+1)/32</text>
+                </g>
+                <!-- sns -->
+                <rect x="340" y="40" width="480" height="330" rx="6" fill="#fff" stroke="#3c6f97" stroke-width="1.2"/>
+                <text class="svg-lane" x="352" y="62">sns-&lt;slot&gt; (SPACE's own)</text>
+                <g class="svg-sub">
+                  <text x="352" y="92" fill="#252525">prio</text><text x="400" y="92" fill="#252525">hook / table</text><text x="580" y="92" fill="#252525">does</text>
+                  <text x="352" y="116">-500</text><text x="400" y="116">netdev, tap0</text><text x="580" y="116">stale MAC, VLAN drop</text>
+                  <text x="352" y="138">-200</text><text x="400" y="138">forward guardrails</text><text x="580" y="138">hard-deny CIDRs</text>
+                  <text x="352" y="160">-176</text><text x="400" y="160">operator rules</text><text x="580" y="160">typed, drop-only</text>
+                  <text x="352" y="182">-175</text><text x="400" y="182">pre-TPROXY</text><text x="580" y="182">spoof, MPTCP, JSON file</text>
+                  <text x="352" y="204" fill="#3c6f97">-150</text><text x="400" y="204" fill="#3c6f97">ip proxy</text><text x="580" y="204" fill="#3c6f97">TPROXY, mark 1</text>
+                  <text x="352" y="226">-100</text><text x="400" y="226">nat prerouting</text><text x="580" y="226">DNAT for ingress</text>
+                  <text x="352" y="248" fill="#ad4b43">0</text><text x="400" y="248" fill="#ad4b43">forward</text><text x="580" y="248" fill="#ad4b43">drop all from tap0</text>
+                  <text x="352" y="270">100</text><text x="400" y="270">nat postrouting</text><text x="580" y="270">SNAT mark-2 traffic</text>
+                  <text x="352" y="342">vpeer: /31</text>
+                  <text x="712" y="342">tap0 .22/30</text>
+                </g>
+                <rect x="470" y="290" width="200" height="40" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="570" y="308" text-anchor="middle">space-netgtw-svc</text>
+                <text class="svg-sub" x="570" y="323" text-anchor="middle">:15001 tcp · :15002 udp</text>
+                <!-- veth -->
+                <line x1="300" y1="337" x2="340" y2="337" stroke="#252525" stroke-width="2"/>
+                <text class="svg-sub" x="320" y="358" text-anchor="middle">veth</text>
+                <!-- guest -->
+                <rect x="870" y="250" width="170" height="90" rx="6" fill="#ece6f3" stroke="#765b98" stroke-width="1.2"/>
+                <text class="svg-step" x="955" y="274" text-anchor="middle">guest eth0</text>
+                <text class="svg-sub" x="955" y="294" text-anchor="middle">169.254.0.21/30</text>
+                <text class="svg-sub" x="955" y="312" text-anchor="middle">every slot alike</text>
+                <line x1="820" y1="337" x2="870" y2="337" stroke="#252525" stroke-width="2"/>
+                <!-- packet path -->
+                <path d="M870,300 L680,310" fill="none" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-slot-b)"/>
+                <text class="svg-sub" x="955" y="360" text-anchor="middle">every TCP and UDP</text>
+                <text class="svg-sub" x="955" y="376" text-anchor="middle">packet → gateway</text>
+                <path d="M470,312 L310,312" fill="none" stroke="#3c6f97" stroke-width="1.4" marker-end="url(#fig-p3-slot-b)"/>
+                <text class="svg-sub" x="352" y="300">own socket, mark 2</text>
+                <text class="svg-note" x="20" y="410">Thin blue: packets. Red row: the fail-closed forward drop. The host's TAP and veth names are per slot; the guest side never is.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Nothing crosses the namespace by forwarding: the priority-0 drop catches anything the TPROXY rule did not take, and the only
+              traffic that leaves is the gateway's own, marked 2 and SNATed to the veth. Hooks and addresses <span class="src">from the code</span>
+              (<code>firewall.rs</code>, <code>net.rs</code>, <code>firewall/rules.rs</code>); the drawing is ours.
+            </p>
+          </figure>
+
+          <h3>Drops first, then capture</h3>
+          <p>
+            Inside the namespace, node-manager creates an <code>ip sandbox</code> table; "Create, not add", so a table left over by a failed
+            teardown fails the transaction and the namespace is rebuilt (<code>firewall.rs:288-290</code>). At priority -175, before the
+            established-connection bypass, it drops packets from <code>tap0</code> whose source is not 169.254.0.21 and any MPTCP
+            (<code>:292-320</code>). The rest of that pre-TPROXY chain is not in Rust. It is read at runtime from
+            <code>/etc/space/nftables/sandbox-pre-tproxy-guardrails.json</code>, packaged from <code>docker/space/nftables/</code>
+            (<code>:41-42</code>, <code>:444-447</code>) <span class="src">from the code</span>. The packaged file holds 8 rules: an
+            established/related return, a reject for UDP/443, and drops for IMDS on port 80, the ECS credentials endpoint, time sync on 123,
+            and the three RFC1918 ranges <span class="recon">measured here</span> (<code>lab/results/network/measure.out</code>).
+          </p>
+          <p>
+            Part of the isolation boundary is therefore a data file. The Rust hard-deny list has no RFC1918 beyond SPACE's own 10.11/16 and
+            10.12/16; a missing file fails setup closed (<a href="../trust-and-adoption/#D52">D52</a>, class D). The QUIC reject arrived three
+            days after the public release, in <code>885e61c7d</code> (#41) on 2026-10-08 <span class="recon">measured here</span>
+            (<code>git log</code> on the file); HTTP/3 clients fall back to TCP, where the gateway's SNI and Host checks apply
+            (<a href="../trust-and-adoption/#D56">D56</a>, class E). Operators can add typed, drop-only rules, rendered into their own chain at
+            -176 (<code>l20_domain/firewall/rules/model/src/lib.rs:1-10</code>; <code>firewall/rules.rs:22-26</code>).
+          </p>
+          <p>
+            Then the forward chain. <code>firewall.rs:1441-1454</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>fn forward_install_commands_json(vpeer: &amp;str) -&gt; [String; 3] {
+    [
+        format!(
+            r#"  &#123;&#123; "add": &#123;&#123; "chain": &#123;&#123; "family": "ip", "table": "{SANDBOX_TABLE}", "name": "forward",
+    "type": "filter", "hook": "forward", "prio": 0 &#125;&#125; &#125;&#125; &#125;&#125;"#
+        ),
+        format!(
+            r#"  &#123;&#123; "add": &#123;&#123; "rule": &#123;&#123; "family": "ip", "table": "{SANDBOX_TABLE}", "chain": "forward",
+    "comment": "fail-closed-guest-egress",
+    "expr": [
+      &#123;&#123; "match": &#123;&#123; "left": &#123;&#123; "meta": &#123;&#123; "key": "iifname" &#125;&#125; &#125;&#125;,
+                     "right": "tap0", "op": "==" &#125;&#125; &#125;&#125;,
+      &#123;&#123; "drop": null &#125;&#125;
+    ] &#125;&#125; &#125;&#125; &#125;&#125;"#</code></pre>
+          <p>
+            A second rule drops vpeer-to-<code>tap0</code> (<code>:1455-1467</code>). When sandbox-manager launches the gateway sidecar, node-manager
+            adds the <code>ip proxy</code> table at -150: packets already marked, or from the gateway's uid, return; every other TCP packet
+            from <code>tap0</code> is TPROXYed to 15001 and every UDP packet to 15002, each marked 1 (<code>:597-694</code>). Policy routing sends
+            mark 1 to table 100, <code>local 0.0.0.0/0 dev lo</code>, so the packet is delivered to a local socket whatever its destination
+            (<code>net.rs:593-605</code>; <code>l20_domain/net/common/src/lib.rs:30-42</code>). node-manager pre-binds the
+            <code>IP_TRANSPARENT</code> listeners and launches <code>space-netgtw-svc</code> with <code>CAP_NET_ADMIN</code>; the gateway never
+            touches namespaces or nft itself, and a failure to install TPROXY fails the launch
+            (<code>l40_api/node/mgr/server/src/service/runtime.rs:679-781</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>A ruleset in a real kernel, around stand-ins</h3>
+          <p>
+            Without <code>/dev/net/tun</code> or KVM there is no TAP and no guest here, but nft and TPROXY are kernel features, and an
+            unprivileged user and network namespace can load them. The lab rendered three transactions from <code>firewall.rs</code> with
+            <code>render_nft.py</code>: the namespace table with the packaged JSON spliced in, the forward drops, and the <code>ip proxy</code>
+            table. It added the fwmark route, made a veth whose namespace end is named <code>tap0</code>, put a child namespace at
+            169.254.0.21 to play the guest, and ran a Python <code>IP_TRANSPARENT</code> listener on 15001/15002 that answers every TCP flow
+            with <code>gateway-stand-in</code>. Ten probes went out
+            (<code>unshare -rn bash lab/results/network/netns_lab.sh &lt;space-src&gt;</code> → <code>netns_lab.out</code>)
+            <span class="recon">measured against a stand-in</span>. Figure {{fig-p3-lab-fates}} lists their fates.
+          </p>
+
+          <figure class="figure" id="fig-p3-lab-fates">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Ten probes through the transcribed ruleset, and what in the lab was real</p>
+            </div>
+            <div class="figure-body">
+              <table style="min-width: 640px">
+                <thead>
+                  <tr><th>Probe from the stand-in guest</th><th>SPACE's rules say</th><th>Observed</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>TCP 93.184.216.34:443</td><td>TPROXY to 15001</td><td style="background: var(--blue-soft)">reached the listener, original destination kept</td></tr>
+                  <tr><td>TCP 203.0.113.7:22</td><td>TPROXY, any port</td><td style="background: var(--blue-soft)">reached the listener</td></tr>
+                  <tr><td>TCP 10.1.2.3:80</td><td>drop, RFC1918 (JSON file)</td><td style="background: var(--red-soft)">timeout, silently dropped</td></tr>
+                  <tr><td>TCP 192.168.1.1:80</td><td>drop, RFC1918 (JSON file)</td><td style="background: var(--red-soft)">timeout, silently dropped</td></tr>
+                  <tr><td>TCP 169.254.169.254:80</td><td>drop, IMDS (JSON file)</td><td style="background: var(--red-soft)">timeout, silently dropped</td></tr>
+                  <tr><td>TCP 169.254.169.254:8080</td><td>nft: TPROXY; gateway guardrail refuses (code, not run)</td><td style="background: var(--orange-soft)">reached the listener, which admits everything</td></tr>
+                  <tr><td>UDP 8.8.8.8:53</td><td>TPROXY to 15002</td><td style="background: var(--blue-soft)">reached the listener (probe bytes, not DNS)</td></tr>
+                  <tr><td>UDP 1.2.3.4:443</td><td>reject, QUIC (JSON file)</td><td style="background: var(--red-soft)">ECONNREFUSED; rule counter 1</td></tr>
+                  <tr><td>UDP 1.2.3.4:4433</td><td>TPROXY to 15002</td><td style="background: var(--blue-soft)">reached the listener</td></tr>
+                  <tr><td>TCP :443 from 169.254.0.23</td><td>drop, anti-spoof (-175)</td><td style="background: var(--red-soft)">timeout, silently dropped</td></tr>
+                </tbody>
+              </table>
+              <table style="min-width: 640px">
+                <thead>
+                  <tr><th>Part of the path</th><th>In the lab</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>kernel nft, TPROXY, policy routing</td><td style="background: var(--green-soft)">real (this machine's kernel)</td></tr>
+                  <tr><td>namespace, forward and proxy rules</td><td style="background: var(--green-soft)">transcribed from <code>firewall.rs</code>, loaded</td></tr>
+                  <tr><td><code>tap0</code> and the guest</td><td style="background: var(--orange-soft)">a veth and a child namespace</td></tr>
+                  <tr><td>gateway</td><td style="background: var(--orange-soft)">a Python listener; no policy, DNS, SNI or TLS</td></tr>
+                  <tr><td>L2 netdev table (stale MAC, VLAN)</td><td style="background: var(--red-soft)">not loaded: "Operation not supported"</td></tr>
+                  <tr><td>namespace sysctls</td><td style="background: var(--red-soft)">not set: <code>/proc/sys</code> read-only</td></tr>
+                  <tr><td>host table, operator rules, DHCP, ingress</td><td style="background: var(--red-soft)">not exercised</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Every surviving flow reached a local socket with its original destination intact, and nothing was forwarded. That is the kernel's
+              verdict on SPACE's rules, <span class="recon">measured against a stand-in</span>; what the real gateway does next is not shown.
+              The 8080 row is the one gap the nft layer leaves: the JSON IMDS rule covers port 80 only, and the gateway's guardrail list, read in
+              code (<code>l20_domain/net/common/src/lib.rs:125-176</code>), is what would refuse it.
+            </p>
+          </figure>
+
+          <p>
+            The lab shows the shape of the boundary: drops are silent, QUIC gets an ICMP unreachable, and everything else lands on the gateway's
+            ports with its destination preserved. It does not show that SPACE's live worker loads exactly this ruleset; a diff of
+            <code>nft -j list ruleset</code> on a worker against <code>render_nft.py</code>'s output would. Nor does it show what happens if the
+            gateway process dies. TPROXY to an absent socket plus the forward drop should fail closed, but that was not tested.
+          </p>

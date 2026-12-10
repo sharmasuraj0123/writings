@@ -1,0 +1,183 @@
+          <h2 id="p1-row"><span class="secnum">{{S}}</span>A request is a row</h2>
+          <p class="lede">
+            SPACE (Sandboxed Platform for Agentic Code Execution) is Perplexity's open-source platform for running agent code
+            inside Firecracker microVMs. The VM is the part everyone names, but most of SPACE's engineering sits around it. A
+            request becomes a Postgres row before any VM exists. The code that talks to Firecracker is small next to the
+            lifecycle service around it. Guest input and output are proxied, never routed. Credentials stay outside the guest.
+            This four-part collection reads SPACE at one pin, main at <code>5e7fdce4</code> on 10 December 2026, and follows one
+            agent's sandbox from the first request to its deletion.
+          </p>
+          <p>
+            This first part is the control plane: the public API, the operation record, the controller that executes it, and
+            the seam where a row becomes a Kubernetes pod. Its thesis is that SPACE accepts an agent's request by writing a row,
+            not by booting a VM. The answer to a create is <code>202 Accepted</code> with two ids, and the rest of the system
+            converges on that row later. <a href="../worker-and-vm/">Part 2</a> follows the row onto a worker node, where a
+            pause pod becomes a Firecracker microVM built from a template. <a href="../command-and-network/">Part 3</a> follows a
+            command into the guest and a packet out through the gateway. <a href="../trust-and-adoption/">Part 4</a> asks who holds
+            root and which credentials go where, and whether an agent platform should adopt SPACE whole, borrow pieces, or do
+            neither.
+          </p>
+
+          <h3>The running example</h3>
+          <p>
+            One agent uses one sandbox for two days. It sends <code>POST /v1/sandboxes</code> from the template
+            <code>seed:latest</code> and polls the returned operation until the sandbox is <code>running</code>. It creates a command
+            session for <code>python3 -c 'print(2+2)'</code>, attaches to its events and reads <code>4</code> and exit code 0. It
+            writes a file. Then it goes quiet, and after six idle hours the sandbox is suspended. The next day its command is refused
+            with <code>409 sandbox_not_running</code>. It calls <code>POST …:wake</code>, polls, and runs the command again. Finally it
+            deletes the sandbox. Each part takes a slice of that story. This part owns the requests, the rows they become, and the
+            day-two rule that refuses the command (<a href="#p1-day-two">§07</a>).
+          </p>
+
+          <h3>Desired state, not a call chain</h3>
+          <p>
+            SPACE's own architecture page states the model in one sentence. <code>space/docs/architecture.md:57</code>
+            <span class="src">from the docs</span>: "The API records desired state in PostgreSQL. Controllers and worker services
+            reconcile the running system with that state, so an accepted request is not a readiness signal." The same page draws the
+            path a create takes on Kubernetes: Postgres, cluster controller, sandbox pod, SPACE runtime shim, worker services,
+            Firecracker microVM, guest process (<code>:99-101</code>). The repository's top-level <code>AGENTS.md</code> adds that
+            mutations persist intent and enqueue node reconciliation, and that periodic reconciliation is the correctness backstop
+            (<code>space/AGENTS.md:120-124</code>) <span class="src">from the docs</span>.
+          </p>
+          <p>
+            The create handler follows that model. It mints the sandbox id, <code>sbx_</code> plus a UUIDv7, at admission, before any
+            VM exists (<code>l40_api/api/src/routes/public/sandboxes.rs:302</code>, <code>:396-401</code>). In one Postgres
+            transaction it then inserts a <code>public_operations</code> row with a 7-day garbage-collection horizon and the caller's
+            W3C trace context, appends an <code>operation.created</code> event in state <code>queued</code>, and records the
+            idempotency key against the new operation id
+            (<code>l40_api/public/operation/engine/src/public_operations.rs:2127-2177</code>). The handler answers
+            <code>StatusCode::ACCEPTED</code> with <code>operation_id</code> and <code>sandbox_id</code>, plus the finished operation
+            only if an optional inline run completed in time (<code>sandboxes.rs:133-137</code>, <code>:479-515</code>)
+            <span class="src">from the code</span>. Nothing downstream has to be up for the 202. It is recorded intent.
+          </p>
+          <p>
+            Figure {{fig-p1-journey}} draws the whole example at this layer, one lane per component. The left half is day one; the
+            right half is day two. Every arrow is a request or a row write that the following sections take apart.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-journey">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The running example at the control-plane layer: two days, thirteen steps</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 580" style="min-width: 700px" role="img" aria-label="Swimlanes for agent, API, Postgres, controller, Kubernetes and node. Day one: the agent posts a create, the API writes the operation row, event and idempotency record in one transaction and answers 202, the controller's dispatcher claims the row, creates a pause pod, the shim turns it into a microVM, the operation succeeds and the agent polls. An optional inline path lets the API run the operation itself. After six idle hours the sandbox suspends. Day two: the command gets 409, the agent calls wake, the dispatcher claims the wake and the worker restores, the agent polls and runs the command, and finally deletes the sandbox.">
+                <defs>
+                  <marker id="fig-p1-journey-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p1-journey-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p1-journey-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ad4b43"/></marker>
+                  <marker id="fig-p1-journey-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text class="svg-step" x="150" y="24">Day 1</text>
+                <text class="svg-step" x="700" y="24">Day 2</text>
+                <g class="svg-lane">
+                  <text x="20" y="64">Agent</text>
+                  <text x="20" y="114">API</text>
+                  <text x="20" y="164">Postgres</text>
+                  <text x="20" y="214">Controller</text>
+                  <text x="20" y="264">Kubernetes</text>
+                  <text x="20" y="314">Node · Part 2</text>
+                </g>
+                <g stroke="#deded9" stroke-width="1">
+                  <line x1="140" y1="60" x2="1065" y2="60"/>
+                  <line x1="140" y1="110" x2="1065" y2="110"/>
+                  <line x1="140" y1="160" x2="1065" y2="160"/>
+                  <line x1="140" y1="210" x2="1065" y2="210"/>
+                  <line x1="140" y1="260" x2="1065" y2="260"/>
+                  <line x1="140" y1="310" x2="1065" y2="310"/>
+                </g>
+                <line x1="650" y1="36" x2="650" y2="330" stroke="#b8b8b1" stroke-dasharray="4 4"/>
+                <text class="svg-note" x="560" y="344">6 h idle: suspended</text>
+                <!-- day 1 -->
+                <line x1="170" y1="60" x2="170" y2="106" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="230" y1="110" x2="230" y2="156" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-journey-b)"/>
+                <line x1="290" y1="110" x2="290" y2="64" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="350" y1="210" x2="350" y2="164" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="410" y1="210" x2="410" y2="256" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="470" y1="260" x2="470" y2="306" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="530" y1="210" x2="530" y2="164" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-journey-b)"/>
+                <line x1="590" y1="60" x2="590" y2="106" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <path d="M244,112 C270,150 300,190 336,208" fill="none" stroke="#765b98" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#fig-p1-journey-p)"/>
+                <text class="svg-note" x="196" y="236">inline: off by default</text>
+                <!-- day 2 -->
+                <line x1="700" y1="60" x2="700" y2="106" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="730" y1="110" x2="730" y2="64" stroke="#ad4b43" stroke-width="2" marker-end="url(#fig-p1-journey-r)"/>
+                <text class="svg-sub" x="738" y="92" fill="#ad4b43">409</text>
+                <line x1="790" y1="60" x2="790" y2="106" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="820" y1="110" x2="820" y2="156" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p1-journey-b)"/>
+                <line x1="880" y1="210" x2="880" y2="164" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="910" y1="210" x2="910" y2="306" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="970" y1="60" x2="970" y2="106" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <line x1="1035" y1="60" x2="1035" y2="106" stroke="#252525" stroke-width="2" marker-end="url(#fig-p1-journey-k)"/>
+                <g fill="#fff" stroke="#d98226" stroke-width="1.2">
+                  <circle cx="170" cy="84" r="9"/><circle cx="230" cy="134" r="9"/><circle cx="290" cy="84" r="9"/>
+                  <circle cx="350" cy="186" r="9"/><circle cx="410" cy="234" r="9"/><circle cx="470" cy="284" r="9"/>
+                  <circle cx="530" cy="186" r="9"/><circle cx="590" cy="84" r="9"/>
+                  <circle cx="700" cy="84" r="9"/><circle cx="790" cy="84" r="9"/><circle cx="880" cy="186" r="9"/>
+                  <circle cx="970" cy="84" r="9"/><circle cx="1035" cy="84" r="9"/>
+                </g>
+                <g class="svg-num" text-anchor="middle">
+                  <text x="170" y="88">1</text><text x="230" y="138">2</text><text x="290" y="88">3</text>
+                  <text x="350" y="190">4</text><text x="410" y="238">5</text><text x="470" y="288">6</text>
+                  <text x="530" y="190">7</text><text x="590" y="88">8</text>
+                  <text x="700" y="88">9</text><text x="790" y="88">10</text><text x="880" y="190">11</text>
+                  <text x="970" y="88">12</text><text x="1035" y="88">13</text>
+                </g>
+                <!-- step list -->
+                <line x1="20" y1="366" x2="1060" y2="366" stroke="#deded9"/>
+                <g class="svg-sub">
+                  <text x="20" y="392">1  POST /v1/sandboxes, seed:latest, Idempotency-Key</text>
+                  <text x="20" y="414">2  one tx: operation row + created event + 24 h key record</text>
+                  <text x="20" y="436">3  202 {operation_id, sandbox_id}: no VM exists yet</text>
+                  <text x="20" y="458">4  leader's dispatcher claims the row (25 ms tick)</text>
+                  <text x="20" y="480">5  one pod: pause:3.10, RuntimeClass space</text>
+                  <text x="20" y="502">6  the runtime shim swaps the pause for a microVM</text>
+                  <text x="20" y="524">7  operation succeeded, sandbox running</text>
+                  <text x="20" y="546">8  agent polls GET /v1/operations/{id}, about 1/s</text>
+                  <text x="560" y="392">9  POST …/commands: 409 sandbox_not_running</text>
+                  <text x="560" y="414">10 POST /v1/sandboxes/{id}:wake: 202, a new row</text>
+                  <text x="560" y="436">11 dispatcher claims the wake; worker restores</text>
+                  <text x="560" y="458">12 poll to succeeded, then the command runs</text>
+                  <text x="560" y="480">13 DELETE: 202, a delete operation</text>
+                </g>
+                <text class="svg-note" x="560" y="524">Thick black: requests and control. Thin blue: row</text>
+                <text class="svg-note" x="560" y="546">writes. Dashed purple: the optional inline path.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The agent never waits on a VM: step 3 returns before step 4 starts, and steps 9 to 12 are the price of the default idle
+              policy. The ordering is a <span class="recon">reconstruction</span> from the create handler, the operation store, the
+              dispatcher and the session routes; no SPACE ran. Steps 6 and 11 continue in <a href="../worker-and-vm/">Part 2</a>, the
+              command in step 12 in <a href="../command-and-network/">Part 3</a>.
+            </p>
+          </figure>
+
+          <h3>The example on the wire</h3>
+          <p>
+            Here is the same story as requests and answers. It is a <span class="recon">reconstruction</span> from the create, operation,
+            session and lifecycle handlers: the shape is right, the field order is illustrative, and no credential is shown. The 409
+            wording comes from <code>space/docs/first-sandbox.md:115</code> <span class="src">from the docs</span>.
+          </p>
+<pre><code>POST /v1/sandboxes   Authorization: Bearer &lt;64 hex&gt;   Idempotency-Key: k1
+{"template":"seed:latest"}
+→ 202  x-request-id: req_&lt;uuidv7&gt;
+  {"operation_id":"op_&lt;uuidv7&gt;","sandbox_id":"sbx_&lt;uuidv7&gt;"}
+GET /v1/operations/op_…            → 200 {"state":"queued"} … {"state":"succeeded"}
+GET /v1/sandboxes/sbx_…            → 200 {"state":"running"}   (then probe processes?limit=1)
+same POST, same key, same body     → 202, same operation_id     (replay)
+same POST, same key, other body    → 409 {"code":"idempotency_conflict","retryable":false}
+-- 6 h idle → suspended (default policy, wake.on = [])
+POST /v1/sandboxes/sbx_…/commands  → 409 {"code":"conflict"}  reason=sandbox_not_running
+                                      state=suspended  wake=POST /v1/sandboxes/{id}:wake
+POST /v1/sandboxes/sbx_…:wake      Idempotency-Key: k2 → 202 {"operation_id":"op_…"}
+GET /v1/operations/op_…            → … {"state":"succeeded"}; the command is admitted
+DELETE /v1/sandboxes/sbx_…         Idempotency-Key: k3 → 202 (a delete operation)</code></pre>
+          <p>
+            Three ids carry the story: <code>sbx_</code> for the sandbox, <code>op_</code> for each lifecycle request, and
+            <code>req_</code> for each HTTP exchange. Every one is a UUIDv7 behind a type prefix
+            (<code>l20_domain/public/api/src/lib.rs:32-39</code>; the request id, returned in <code>x-request-id</code>,
+            in <code>l40_api/public/api/http/src/request_id.rs:15-31</code>) <span class="src">from the code</span>. The sections that
+            follow take the rows in order: the table that defines which requests exist (§02), who may send them and what makes a retry
+            safe (§03), the operation record and its clocks (§04), the single controller that claims it (§05), the pod it turns into
+            (§06), and the day-two path (§07).
+          </p>

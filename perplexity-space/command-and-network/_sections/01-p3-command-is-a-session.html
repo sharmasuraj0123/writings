@@ -1,0 +1,222 @@
+          <h2 id="p3-command-is-a-session"><span class="secnum">{{S}}</span>A command is a row</h2>
+          <p class="lede">
+            SPACE proxies both directions of a sandbox's input and output, and routes neither. A command is not a remote call: it is
+            a Postgres row and a hashed token, and the process starts only when a client attaches to the data plane. The data plane
+            rebuilds the start from the row, crosses four hops and Firecracker's text handshake into a guest agent that trusts only
+            the host, and streams output from a small in-guest journal that forgets a finished command after 60 seconds. On the way
+            out, nothing a guest sends is forwarded. Every packet is captured by the kernel and handed to a per-sandbox gateway that
+            decides by address and by DNS names it answered itself, never by port.
+          </p>
+          <p>
+            This is the third of four parts. <a href="../control-plane/">Part 1</a> turned the agent's create into an operation row
+            and ended where the API authorizes a command or a wake. <a href="../worker-and-vm/">Part 2</a> built the microVM and ended
+            with a VM that has a vsock device and a network card. This part follows one command in and one packet out.
+            <a href="../trust-and-adoption/">Part 4</a> picks up the credentials the gateway injects and the certificate chain it
+            signs with.
+          </p>
+
+          <h3>Creating runs nothing</h3>
+          <p>
+            The running example's sandbox from <code>seed:latest</code> is <code>running</code>. The agent sends
+            <code>POST /v1/sandboxes/{id}/commands</code> with <code>{"command":["python3","-c","print(2+2)"]}</code>. That route is one
+            of the 14 operations marked M1-supported, and its partner, <code>GET /v1/sessions/{id}/events</code>, is served by a different
+            service, the data plane (<code>l20_domain/public/api/src/routes.rs:204</code>, <code>:250-252</code>)
+            <span class="src">from the code</span>. The getting-started guide says it in one line: create a command session, "then
+            attach to its event stream to start the process" (<code>space/docs/first-sandbox.md:29</code>)
+            <span class="src">from the docs</span>.
+          </p>
+          <p>
+            The handler <code>create_command</code> checks the owner, requires an <code>Idempotency-Key</code>, decides admission (below),
+            and asks the session store for a row (<code>l40_api/api/src/routes/public/sessions.rs:154-206</code>). The row lands in
+            <code>data_plane_sessions</code>, and its <code>adapter_state</code> jsonb column holds the whole command request: argv,
+            working directory, environment, user and timeout (<code>l40_api/api/src/routes/mirror.rs:150-186</code>;
+            <code>space/db/postgres/20261002070625_baseline.up.sql:737-770</code>) <span class="src">from the code</span>. The store
+            also mints an attachment token: <code>dpt_</code> followed by the hex of 32 random bytes. Only the token's hex SHA-256 is
+            stored (<code>l40_api/data/plane/sessions/src/lib.rs:413-438</code>). The clocks are four constants,
+            <code>l40_api/data/plane/sessions/src/lib.rs:34-39</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>/// How long a session create's idempotency record replays it.
+const IDEMPOTENCY_TTL_HOURS: i64 = 24;
+const SESSION_OPERATION_PROGRESS: &amp;str = "session created";
+const DEFAULT_ATTACH_TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_ATTACH_DEADLINE: Duration = Duration::from_secs(60);
+const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);</code></pre>
+          <p>
+            The answer is <code>201 Created</code> with a <code>session_id</code>, a <code>process_id</code> and an <code>attach</code>
+            block holding the WebSocket <code>url</code>, the SSE <code>events_url</code>, the <code>token</code> and its expiry
+            (<code>l20_domain/public/api/src/lib.rs:2005-2021</code>, <code>:2112-2125</code>) <span class="src">from the code</span>.
+            The docs add that the two ids "currently contain the same <code>proc_…</code> value" (<code>space/docs/first-sandbox.md:103</code>).
+            A client that sends <code>Accept: text/event-stream</code> can skip the second request: when the API has a command-stream
+            proxy configured, it streams the events itself after the create (<code>sessions.rs:166</code>, <code>:199-204</code>).
+          </p>
+          <p>
+            Two consequences follow from storing the request whole. The command's environment sits in Postgres for the session's
+            24 hours; SPACE's docs warn against secrets in a sandbox's <code>name</code> and <code>metadata</code>, not in command
+            <code>env</code>, and what deletes expired rows was not traced
+            (<a href="../trust-and-adoption/#D40">D40</a>, class D). And a replay of the create under the same key mints a fresh token
+            and overwrites the one stored hash with an <code>UPDATE … SET token_hash</code>
+            (<code>l30_storage/data/plane/session/store/src/lib.rs:459-483</code>). Of two concurrent retries, only the last
+            response's token works (<a href="../trust-and-adoption/#D43">D43</a>, class D).
+          </p>
+
+          <p>
+            The same row serves every session kind. A terminal session is a command with different defaults: <code>/bin/sh</code> when no
+            command is given, a PTY, standard input open, the default user and no timeout
+            (<code>l40_api/data/plane/server/src/lib.rs:200</code>; <code>native/protocol.rs:10-38</code>)
+            <span class="src">from the code</span>. A command that asks for a PTY cannot be created with
+            <code>Accept: text/event-stream</code>, because server-sent events carry no input; only a WebSocket attach can start it
+            (<code>l20_domain/public/api/src/lib.rs:1707-1716</code>).
+          </p>
+
+          <h3>Attaching runs it, once</h3>
+          <p>
+            The session id is the process id. <code>process_id_for_session</code> derives one from the other, "so the session id is that
+            process's identity", and the data plane's <code>StartRequest</code> carries the same string as both <code>process_id</code>
+            and <code>idempotency_key</code> (<code>l20_domain/public/api/src/lib.rs:2099-2110</code>;
+            <code>l40_api/data/plane/server/src/native/protocol.rs:3-8</code>) <span class="src">from the code</span>. A start that
+            succeeded but whose binding was never saved therefore cannot run twice.
+            <code>l40_api/data/plane/server/src/native/streams.rs:68-88</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    match started {
+        // The guest already holds the process this session assigned, so the
+        // start succeeded earlier and its binding was never persisted. The
+        // process id is derived rather than discovered, so recovery does not
+        // depend on that binding: connect to the existing process instead of
+        // running the command a second time. A guest that predates assigned
+        // ids mints its own and never answers this, so for it only a
+        // persisted binding, or its own handling of the start's idempotency
+        // key (the session id), keeps a repeated start from running the
+        // command again.
+        Err(StreamBridgeError::BackendStatus(status))
+            if status.code() == tonic::Code::AlreadyExists =&gt;
+        {
+            reconnect_process_stream(
+                client,
+                attached,
+                &amp;process_id_for_session(session_id),
+                output_cursor,
+            )
+            .await
+        }</code></pre>
+          <p>
+            The guest backs this up. spaced refuses any start without an idempotency key with <code>FAILED_PRECONDITION</code>, and
+            answers a start whose process id is already published with "in use" before it looks up the account
+            (<code>l40_api/spaced/guest/execution/src/process.rs:2387-2388</code>, <code>:2319-2339</code>)
+            <span class="src">from the code</span>. Three layers, one rule: a retry reconnects; it never re-runs.
+          </p>
+
+          <h3>When the sandbox is resting</h3>
+          <p>
+            Admission has three answers: <code>Admit</code> for a sandbox running or on its way there, <code>AdmitAndWake</code>, and
+            <code>Refuse</code> (<code>sessions.rs:209-233</code>) <span class="src">from the code</span>. They follow the collection's
+            wake rule, explained once in <a href="../control-plane/#p1-day-two">Part 1, §07</a>: a command wakes a resting sandbox only if
+            its <code>auto_lifecycle.wake.on</code> contains <code>command</code> or <code>access</code>, and the Native default leaves it
+            empty. When it admits and wakes, the handler enqueues an implicit wake after the row is written (<code>:186-196</code>), and the
+            attach waits for the route (<a href="#p3-output-stream">§04</a>). The running example's next-day command is therefore refused
+            with <code>409 sandbox_not_running</code> and must be preceded by <code>POST …:wake</code>.
+          </p>
+          <p>
+            Figure {{fig-p3-command-timeline}} lays out day one and the second day's run once the wake has succeeded. The
+            <span class="recon">reconstruction</span> is assembled from the handlers above and the data plane's attach path; no SPACE
+            ran here, so the timers are constants from the code, not observed durations.
+          </p>
+
+          <figure class="figure wide" id="fig-p3-command-timeline">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The running example's command: a row first, a process only on attach</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 600" style="min-width: 700px" role="img" aria-label="Sequence diagram with lanes for agent, API, Postgres, data plane and guest. Day one: the agent posts the command; the API writes a session row with the request and a token hash; it answers 201 with the token; the agent attaches to the events stream on the data plane; the data plane resolves the token hash to a route; it sends Start with the session id as process id and idempotency key; frames stream back: attached, process_started, stdout 4, process_exited 0, after the data plane records the exit. Day two, after the wake operation succeeded: create, attach, start, output. A timer strip shows the 5 minute token, 60 second attach deadline and 24 hour session from the create, and output kept 60 seconds and the exit 15 minutes after the process exits.">
+                <defs>
+                  <marker id="fig-p3-command-timeline-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-command-timeline-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text class="svg-step" x="160" y="24">Day 1</text>
+                <text class="svg-step" x="770" y="24">Day 2, after the wake succeeded</text>
+                <g class="svg-lane">
+                  <text x="20" y="64">Agent</text>
+                  <text x="20" y="114">API</text>
+                  <text x="20" y="164">Postgres</text>
+                  <text x="20" y="214">Data plane</text>
+                  <text x="20" y="264">Guest spaced</text>
+                </g>
+                <g stroke="#deded9" stroke-width="1">
+                  <line x1="140" y1="60" x2="1065" y2="60"/>
+                  <line x1="140" y1="110" x2="1065" y2="110"/>
+                  <line x1="140" y1="160" x2="1065" y2="160"/>
+                  <line x1="140" y1="210" x2="1065" y2="210"/>
+                  <line x1="140" y1="260" x2="1065" y2="260"/>
+                </g>
+                <line x1="740" y1="36" x2="740" y2="280" stroke="#b8b8b1" stroke-dasharray="4 4"/>
+                <!-- day 1 -->
+                <line x1="180" y1="60" x2="180" y2="106" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-command-timeline-k)"/>
+                <line x1="240" y1="110" x2="240" y2="156" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-command-timeline-b)"/>
+                <line x1="300" y1="110" x2="300" y2="64" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-command-timeline-k)"/>
+                <line x1="360" y1="60" x2="360" y2="206" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-command-timeline-k)"/>
+                <line x1="420" y1="210" x2="420" y2="114" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-command-timeline-b)"/>
+                <line x1="480" y1="210" x2="480" y2="256" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-command-timeline-k)"/>
+                <line x1="540" y1="260" x2="540" y2="214" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-command-timeline-b)"/>
+                <line x1="600" y1="210" x2="600" y2="114" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-command-timeline-b)"/>
+                <line x1="660" y1="210" x2="660" y2="64" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-command-timeline-b)"/>
+                <!-- day 2 -->
+                <line x1="800" y1="60" x2="800" y2="106" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-command-timeline-k)"/>
+                <line x1="870" y1="60" x2="870" y2="206" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-command-timeline-k)"/>
+                <line x1="940" y1="210" x2="940" y2="256" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-command-timeline-k)"/>
+                <line x1="1010" y1="210" x2="1010" y2="64" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-command-timeline-b)"/>
+                <g fill="#fff" stroke="#d98226" stroke-width="1.2">
+                  <circle cx="180" cy="84" r="9"/><circle cx="240" cy="134" r="9"/><circle cx="300" cy="84" r="9"/>
+                  <circle cx="360" cy="134" r="9"/><circle cx="420" cy="184" r="9"/><circle cx="480" cy="234" r="9"/>
+                  <circle cx="540" cy="234" r="9"/><circle cx="600" cy="134" r="9"/><circle cx="660" cy="134" r="9"/>
+                  <circle cx="800" cy="84" r="9"/><circle cx="870" cy="134" r="9"/><circle cx="940" cy="234" r="9"/>
+                  <circle cx="1010" cy="134" r="9"/>
+                </g>
+                <g class="svg-num" text-anchor="middle">
+                  <text x="180" y="88">1</text><text x="240" y="138">2</text><text x="300" y="88">3</text>
+                  <text x="360" y="138">4</text><text x="420" y="188">5</text><text x="480" y="238">6</text>
+                  <text x="540" y="238">7</text><text x="600" y="138">8</text><text x="660" y="138">9</text>
+                  <text x="800" y="88">10</text><text x="870" y="138">11</text><text x="940" y="238">12</text>
+                  <text x="1010" y="138">13</text>
+                </g>
+                <!-- timers -->
+                <line x1="20" y1="300" x2="1060" y2="300" stroke="#deded9"/>
+                <text class="svg-lane" x="20" y="326">Timers</text>
+                <rect x="300" y="314" width="50" height="14" rx="2" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <text class="svg-sub" x="358" y="325">attach deadline 60 s</text>
+                <rect x="300" y="336" width="130" height="14" rx="2" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <text class="svg-sub" x="438" y="347">dpt_ token 5 min</text>
+                <rect x="300" y="358" width="420" height="14" rx="2" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.8"/>
+                <text class="svg-sub" x="730" y="369">session and create replay: 24 h</text>
+                <rect x="660" y="384" width="40" height="14" rx="2" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <text class="svg-sub" x="708" y="395">output: exit + 60 s</text>
+                <rect x="660" y="406" width="150" height="14" rx="2" fill="#ece6f3" stroke="#765b98" stroke-width="0.8"/>
+                <text class="svg-sub" x="818" y="417">exit record: exit + 15 min</text>
+                <text class="svg-note" x="20" y="410">bars start at the</text>
+                <text class="svg-note" x="20" y="426">step above; not to scale</text>
+                <!-- step list -->
+                <line x1="20" y1="440" x2="1060" y2="440" stroke="#deded9"/>
+                <g class="svg-sub">
+                  <text x="20" y="464">1  POST …/commands {"command":[python3,-c,…]}</text>
+                  <text x="20" y="484">2  one row: adapter_state = request, sha256(dpt_…)</text>
+                  <text x="20" y="504">3  201 {session_id, process_id, attach.token}</text>
+                  <text x="20" y="524">4  GET /v1/sessions/{id}/events, Bearer dpt_…</text>
+                  <text x="20" y="544">5  hash → route and scope, via the cluster API</text>
+                  <text x="20" y="564">6  Start: process_id = idempotency_key = session id</text>
+                  <text x="560" y="464">7  output from the guest journal, by cursor</text>
+                  <text x="560" y="484">8  exit recorded; waits at most 3 s</text>
+                  <text x="560" y="504">9  attached, process_started, stdout "4\n",</text>
+                  <text x="560" y="524">   process_exited exit_code 0</text>
+                  <text x="560" y="544">10–13 same again on day 2: create, attach,</text>
+                  <text x="560" y="564">   Start, output (after Part 1's 409 and :wake)</text>
+                </g>
+                <text class="svg-note" x="560" y="590">Thick black: requests and control. Thin blue: data.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Step 3 returns before anything runs; step 6 is the only point where the command starts, and the session id it carries is
+              what makes a retried attach reconnect instead of running <code>print(2+2)</code> again. The day-two 409 and the wake that
+              precedes step 10 are drawn once, in Part 1's Figure 1. Ordering is a <span class="recon">reconstruction</span>; constants
+              are <span class="src">from the code</span> (<code>sessions/src/lib.rs:34-39</code>,
+              <code>process.rs:42-53</code>, <code>data/plane/server/src/lib.rs:170-176</code>).
+            </p>
+          </figure>

@@ -1,0 +1,293 @@
+          <h2 id="p3-gateway-decides"><span class="secnum">{{S}}</span>The gateway decides, and owns DNS</h2>
+          <p>
+            Every guest packet now lands on a socket owned by <code>space-netgtw-svc</code>, the net-gateway sidecar of <a href="../worker-and-vm/#p2-worker-shape">Part 2</a> and, in its own words, the "SPACE per-sandbox network gateway (transparent
+            L4 proxy)" (<code>l50_app/net/gateway/svc/src/main.rs:12-18</code>) <span class="src">from the code</span>. There is one per sandbox.
+            It reads each flow's original destination, decides, and if the answer is yes opens its own connection, marked 2 so its packets
+            bypass the capture. Perplexity's product announcement of 15 July 2026, which predates the open-source release, describes outbound
+            traffic as controlled at the node level and says credentials never pass into the sandbox, without DNS or TLS mechanics (fetched
+            10 December 2026). The mechanics are this section.
+          </p>
+
+          <h3>Where policy comes from</h3>
+          <p>
+            A warm-pool gateway starts with <code>--no-identity</code>, closed; any other starts in <code>PendingPolicy</code>
+            (<code>main.rs:40-42</code>, <code>:109-113</code>). The gateway pulls its policy from sandbox-manager's host-control
+            <code>GetNetworkPolicy</code>; <code>RefreshNetworkPolicy</code> only tells it to pull again
+            (<code>l40_api/net/gateway/AGENTS.md:19-21</code>) <span class="src">from the docs</span>. The policy is a
+            <code>NetworkPolicyV1</code> with five fields: <code>version</code>, <code>egress</code>, <code>tls_interception</code>,
+            <code>network_credential_rules</code> and <code>tls_interception_exemptions</code>. Destinations are an IP, a CIDR, an exact domain or a
+            wildcard domain, and <code>Default</code> is <code>deny_all()</code> with interception off
+            (<code>l20_domain/net/common/src/lib.rs:326-348</code>, <code>:1272-1276</code>, <code>:1398-1403</code>)
+            <span class="src">from the code</span>. A policy's identity is the SHA-256 of its normalized JSON (<code>:388-398</code>).
+            When a new policy arrives, the gateway re-sweeps open TCP flows against it (<code>egress/tcp.rs:96-130</code>).
+          </p>
+          <p>
+            Two sources add to a tenant's policy. Operators can define named egress profiles in <code>SPACE_EGRESS_PROFILES</code>: additive allows
+            and exemptions, chosen per create with <code>X-Space-Egress-Profiles</code>, for federated creates only and without wildcards; composing
+            them only appends, so a tenant's denies keep winning (<code>space/docs/egress-profiles.md:5-38</code>) <span class="src">from the docs</span>.
+            And under a default-deny policy, both the E2B translation and profile composition add explicit allows for <code>8.8.8.8/32</code> and
+            <code>1.1.1.1/32</code> (<code>l40_api/api/src/e2b.rs:36-63</code>; <code>l20_domain/net/egress/profiles/src/lib.rs:285-311</code>),
+            while a full E2B-door <code>network.policy</code> gets no such allowance (<code>space/docs/ecw-network-policy.md:18-20</code>).
+          </p>
+
+          <h3>Five rungs, and no port</h3>
+          <p>
+            The address decision is a ladder. <code>l20_domain/net/common/src/lib.rs:456-480</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    pub fn egress_decision_for_socket_parts(
+        &amp;self,
+        ip: IpAddr,
+        _port: u16,
+        dns_allowed_ip: bool,
+    ) -&gt; EgressDecision {
+        self.egress_decision_for_ip_with_dns_allow(ip, dns_allowed_ip)
+    }
+
+    pub fn egress_decision_for_ip_with_dns_allow(
+        &amp;self,
+        ip: IpAddr,
+        dns_allowed_ip: bool,
+    ) -&gt; EgressDecision {
+        match self.egress_match_for_ip(ip) {
+            EgressAddressMatch::PlatformGuardrail { guardrail_id } =&gt; {
+                return EgressDecision::platform_guardrail(guardrail_id);
+            }
+            EgressAddressMatch::ExplicitDeny =&gt; {
+                return EgressDecision::Deny {
+                    reason: DenyReason::Rule,
+                };
+            }
+            EgressAddressMatch::ExplicitAllow =&gt; return EgressDecision::Allow,
+            EgressAddressMatch::NoMatch =&gt; {}</code></pre>
+          <p>
+            After those three come a DNS-derived allow and the policy's default (<code>:482-494</code>). The leading underscore on
+            <code>_port</code> is the finding: allowing a domain or an address opens every TCP and UDP port on it, and
+            <code>NetworkPolicyV1</code> cannot say "443 only" (<a href="../trust-and-adoption/#D48">D48</a>, class D). The guardrail rung is
+            a fixed list of seven ranges: the IMDS /32, 169.254/16, SPACE's 10.11/16 and 10.12/16, 127/8, <code>::1</code> and
+            <code>fe80::/10</code>, with the guest's own 169.254.0.21 carved out (<code>:125-176</code>). RFC1918 is not on it; it lives only
+            in §05's JSON file, although the <code>DenyReason</code> comment says the guardrails cover "IMDS, RFC1918, …" (<code>:209</code>;
+            <a href="../trust-and-adoption/#D53">D53</a>, class C). Figure {{fig-p3-egress-ladder}} adds what TCP and UDP do after the ladder.
+          </p>
+
+          <figure class="figure" id="fig-p3-egress-ladder">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The egress decision: a port-blind ladder, then name checks for flows allowed only by DNS</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 700 440" style="min-width: 640px" role="img" aria-label="A flow enters as an IP, a port and whether DNS allowed the IP; a stamp says the port is discarded. Five rungs in order: platform guardrail, seven CIDRs, deny; explicit deny of an IP or CIDR, deny; explicit allow, allow; DNS-derived allow, allow but only if name checks pass; default action, deny-all unless the policy says otherwise. Below: a TCP flow allowed only by DNS must present an SNI or Host that is explicitly allowed and bound to this IP, and fails closed without one; a UDP flow allowed only by DNS is denied; under default-allow a domain deny is not a blocklist, and a TLS flow naming the denied domain is tunnelled unless exempt.">
+                <defs>
+                  <marker id="fig-p3-egress-ladder-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <rect x="20" y="20" width="300" height="34" rx="4" fill="#fff" stroke="#252525"/>
+                <text class="svg-sub" x="34" y="42">flow: (ip, port, dns_allowed_ip)</text>
+                <rect x="400" y="22" width="150" height="30" rx="3" fill="#f3dfdc" stroke="#ad4b43" stroke-dasharray="4 3"/>
+                <text class="svg-sub" x="475" y="42" text-anchor="middle" fill="#ad4b43">port discarded</text>
+                <line x1="320" y1="37" x2="396" y2="37" stroke="#ad4b43" stroke-width="1"/>
+                <g stroke="#252525" stroke-width="2">
+                  <line x1="170" y1="54" x2="170" y2="70" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                  <line x1="170" y1="104" x2="170" y2="120" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                  <line x1="170" y1="154" x2="170" y2="170" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                  <line x1="170" y1="204" x2="170" y2="220" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                </g>
+                <g stroke-width="1.2">
+                  <rect x="20" y="74" width="300" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                  <rect x="20" y="124" width="300" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                  <rect x="20" y="174" width="300" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                  <rect x="20" y="224" width="300" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                  <rect x="20" y="274" width="300" height="30" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                </g>
+                <line x1="170" y1="254" x2="170" y2="270" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                <g class="svg-sub">
+                  <text x="32" y="94">1 platform guardrail (7 CIDRs)</text>
+                  <text x="32" y="144">2 explicit deny: IP or CIDR</text>
+                  <text x="32" y="194">3 explicit allow: IP or CIDR</text>
+                  <text x="32" y="244">4 DNS-derived allow</text>
+                  <text x="32" y="294">5 the policy's default</text>
+                </g>
+                <g stroke="#252525" stroke-width="1.2">
+                  <line x1="320" y1="89" x2="396" y2="89" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                  <line x1="320" y1="139" x2="396" y2="139" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                  <line x1="320" y1="189" x2="396" y2="189" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                  <line x1="320" y1="239" x2="396" y2="239" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                  <line x1="320" y1="289" x2="396" y2="289" marker-end="url(#fig-p3-egress-ladder-k)"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="404" y="93" fill="#ad4b43">deny, platform_guardrail</text>
+                  <text x="404" y="143" fill="#ad4b43">deny, reason Rule</text>
+                  <text x="404" y="193" fill="#367f59">allow</text>
+                  <text x="404" y="243" fill="#367f59">allow, then name checks ↓</text>
+                  <text x="404" y="293">deny-all unless set</text>
+                </g>
+                <line x1="20" y1="322" x2="680" y2="322" stroke="#deded9"/>
+                <g class="svg-sub">
+                  <text x="20" y="346">TCP, allowed only by DNS: SNI (or HTTP Host) must be explicitly</text>
+                  <text x="20" y="362">  allowed and bound to this IP; no SNI or malformed → closed.</text>
+                  <text x="20" y="386">UDP, allowed only by DNS: denied, host_unavailable (no name to bind).</text>
+                  <text x="20" y="410">Default-allow plus a domain deny: not a blocklist. A hard-coded IP</text>
+                  <text x="20" y="426">  passes; an SNI naming the denied domain is tunnelled unless exempt.</text>
+                </g>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Ports never enter the decision, and names enter only through the gateway's own DNS answers. Ladder
+              <span class="src">from the code</span> (<code>net/common/src/lib.rs:456-511</code>; <code>egress/tcp.rs:154-216</code>;
+              <code>egress.rs:133-152</code>); the drawing is ours.
+            </p>
+          </figure>
+
+          <h3>The gateway answers DNS itself</h3>
+          <p>
+            A domain allow cannot be checked against an IP packet. The gateway bridges the two by owning DNS. The guest's resolvers are 1.1.1.1
+            and 8.8.8.8, which slot DHCP hands out (<code>l20_domain/net/common/src/slot_dhcp.rs:123-128</code>), and the gateway answers all
+            traffic to those two addresses itself, resolving upstream with Hickory (<code>l40_api/net/gateway/reserved/dns/src/lib.rs:1-52</code>)
+            <span class="src">from the code</span>. It matches by IP only, so any TCP port to them is parsed as DNS-over-TCP
+            (<code>:195-197</code>; <code>tcp_proxy.rs:452-492</code>). Queries for refused names get REFUSED before any lookup. Then
+            <code>reserved/dns/src/lib.rs:241-248</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>            match request.question.query_type {
+                RecordType::AAAA =&gt; Ok(ResolutionAnswer::LocalNoData),
+                RecordType::A =&gt; self
+                    .resolve_a(resolver, request, admitted_policy, shutdown)
+                    .await
+                    .map(ResolutionAnswer::Upstream)
+                    .map_err(ResolutionFailure::Lookup),
+                _ =&gt; Err(ResolutionFailure::InvalidRequest(ResponseCode::NotImp)),</code></pre>
+          <p>
+            A records only; AAAA is always empty, and SRV, TXT or MX through the default resolvers get NOTIMP. DNS-over-HTTPS or DNS-over-TLS to
+            1.1.1.1 or 8.8.8.8 cannot work (<a href="../trust-and-adoption/#D50">D50</a>, class D). Answers are sanitized: a question-rooted
+            CNAME chain of at most 8 hops, guardrail and denied addresses stripped, TTLs capped at 300 s; lookups run 64 at a time per resolver,
+            4 s per attempt and 8 s in total (<code>:35-47</code>, <code>:715-815</code>). What the gateway learns goes into one cache.
+            <code>l40_api/net/gateway/server/src/dns.rs:21-28</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>/// Bounded cache of DNS-learned `ip -&gt; allowed domain` mappings.
+///
+/// An entry is created only for a domain allow resolving to an IP the policy
+/// allows, and only from answers the gateway obtained itself through the
+/// reserved resolvers: replies on guest-addressed UDP/53 flows are guest-chosen
+/// data and never reach this cache. Reads re-check the installed policy so a
+/// stale entry cannot grant access in the interval before a policy-install
+/// sweep removes it.</code></pre>
+          <p>
+            Entries live 60 to 300 s, with at most 32 names per IP and 4,096 in all; the per-IP bound is "a correctness bound as well as a memory
+            bound", because one shared edge address must hold many tenants' names (<code>dns.rs:14-19</code>). Figure {{fig-p3-dns-attribution}}
+            follows one lookup to the connection it permits.
+          </p>
+
+          <figure class="figure" id="fig-p3-dns-attribution">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">DNS attribution: the lookup that lets a later connection through</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 700 410" style="min-width: 640px" role="img" aria-label="Sequence with four lanes: guest, gateway, Hickory upstream, attribution cache. 1, guest sends an A query for api.example.com to 8.8.8.8, captured by TPROXY. 2, the gateway checks the name: deny, then allow, then default; refused names get REFUSED; AAAA empty; other types NOTIMP. 3, Hickory looks it up, 4 s per attempt, 8 s total. 4, the answer is sanitized: CNAME chain at most 8, denied addresses stripped, TTL at most 300 s. 5, the cache records IP to name for 60 to 300 s. 6, the guest gets the answer. 7, the guest opens TCP to that IP on port 443 with SNI api.example.com. 8, the gateway checks that the SNI is allowed and bound to that exact IP, then tunnels or intercepts.">
+                <defs>
+                  <marker id="fig-p3-dns-attribution-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p3-dns-attribution-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p3-dns-attribution-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <g class="svg-lane" text-anchor="middle">
+                  <text x="50" y="26">guest</text>
+                  <text x="140" y="26">gateway</text>
+                  <text x="220" y="26">Hickory</text>
+                  <text x="292" y="26">cache</text>
+                </g>
+                <g stroke="#deded9" stroke-width="1">
+                  <line x1="50" y1="36" x2="50" y2="370"/>
+                  <line x1="140" y1="36" x2="140" y2="370"/>
+                  <line x1="220" y1="36" x2="220" y2="370"/>
+                  <line x1="292" y1="36" x2="292" y2="370"/>
+                </g>
+                <line x1="50" y1="56" x2="136" y2="56" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-dns-attribution-b)"/>
+                <rect x="130" y="86" width="20" height="16" fill="#f7e3c8" stroke="#d98226"/>
+                <line x1="140" y1="136" x2="216" y2="136" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-dns-attribution-k)"/>
+                <line x1="220" y1="176" x2="144" y2="176" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-dns-attribution-b)"/>
+                <line x1="140" y1="216" x2="288" y2="216" stroke="#765b98" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#fig-p3-dns-attribution-p)"/>
+                <line x1="140" y1="256" x2="54" y2="256" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p3-dns-attribution-b)"/>
+                <line x1="50" y1="296" x2="136" y2="296" stroke="#252525" stroke-width="2" marker-end="url(#fig-p3-dns-attribution-k)"/>
+                <line x1="288" y1="336" x2="144" y2="336" stroke="#765b98" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#fig-p3-dns-attribution-p)"/>
+                <g class="svg-sub">
+                  <text x="330" y="52">1 A api.example.com → 8.8.8.8:53</text>
+                  <text x="330" y="66">  (TPROXY to the gateway's :15002)</text>
+                  <text x="330" y="92">2 name: deny → allow → default</text>
+                  <text x="330" y="106">  REFUSED if denied; AAAA empty; else NOTIMP</text>
+                  <text x="330" y="140">3 upstream lookup: 4 s per try, 8 s total</text>
+                  <text x="330" y="172">4 sanitize: CNAME ≤ 8, denied IPs</text>
+                  <text x="330" y="186">  stripped, TTL ≤ 300 s</text>
+                  <text x="330" y="220">5 bind IP → name, 60–300 s, ≤ 32/IP</text>
+                  <text x="330" y="260">6 answer to the guest</text>
+                  <text x="330" y="292">7 TCP to that IP:443,</text>
+                  <text x="330" y="306">  ClientHello SNI api.example.com</text>
+                  <text x="330" y="332">8 SNI allowed and bound to this</text>
+                  <text x="330" y="346">  exact IP → tunnel or intercept</text>
+                </g>
+                <text class="svg-note" x="20" y="396">Blue: DNS data. Black: requests. Purple dash: the binding, written then read.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Attribution is exact-name and comes only from lookups the gateway made: a guest that resolves through its own resolver, or
+              connects to a hard-coded IP, never creates a binding, so a domain allow does not cover it. Steps
+              <span class="src">from the code</span> (<code>reserved/dns/src/lib.rs</code>, <code>dns.rs</code>, <code>egress/tcp.rs</code>);
+              ordering is a <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h3>Admitting a TCP flow</h3>
+          <p>
+            For TCP, the gateway peeks at the ClientHello before deciding. <code>l40_api/net/gateway/server/src/egress/tcp.rs:154-176</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>    let decision = policy.egress_decision_for_socket(destination, dns_allowed);
+    let interception = policy.tls_interception_for(destination.ip(), attributed_host);
+    let explicit_domain_deny = scan
+        .server_name()
+        .is_some_and(|host| policy.denies_domain(host));
+    let exempt = !policy.tls_interception.is_off() &amp;&amp; interception.is_off();
+    if explicit_domain_deny
+        &amp;&amp; ((exempt &amp;&amp; decision.is_allowed())
+            || matches!(
+                decision,
+                EgressDecision::Deny {
+                    reason: DenyReason::Default
+                }
+            ))
+    {
+        return Err(DenyReason::Rule);
+    }
+    if let EgressDecision::Deny { reason } = decision {
+        return Err(reason);
+    }
+    let Some(fail_closed_reason) = dns_allow_required(destination, policy) else {
+        return Ok(AdmittedTcp::Tunnel(destination));
+    };</code></pre>
+          <p>
+            Read it with a default-allow policy and a deny for one domain. The address decision allows; the flow is not exempt; so an SNI naming
+            the denied domain falls through and is tunnelled. A domain deny withdraws DNS-derived permission and refuses reserved-DNS lookups,
+            but it is not a blocklist: a hard-coded IP or a private resolver reaches the host (<code>l20_domain/net/common/src/lib.rs:527-534</code>;
+            <a href="../trust-and-adoption/#D49">D49</a>, class D). A flow that depends on DNS takes the stricter path below the excerpt: its SNI must
+            be explicitly allowed and attributed to this IP, plaintext becomes host-bound HTTP with every request's <code>Host</code> checked, and a
+            missing or malformed SNI fails closed (<code>tcp.rs:177-216</code>; <code>tcp_proxy/http_host.rs:1-7</code>). A UDP flow that depends on
+            DNS is denied, because a datagram carries no name (<code>egress.rs:133-152</code>).
+          </p>
+
+          <h3>Interception, against Mozilla's roots</h3>
+          <p>
+            Interception is opt-in per policy. With it on, the gateway terminates TLS with a leaf it signs, parses HTTP/1.1 and HTTP/2 with hyper,
+            and re-originates TLS (<code>tls_interception.rs:1</code>; <code>tcp_proxy/tls_http.rs:1-2</code>). This is where Part 4's credential
+            injection happens (<a href="../trust-and-adoption/#p4-credentials">Part 4, §03</a>). Three conditions follow
+            (<a href="../trust-and-adoption/#D51">D51</a>, class D). Upstreams are verified against the compiled-in Mozilla
+            <code>webpki_roots</code>, so an origin on a private CA fails (<code>tls_interception.rs:43-66</code>). The gateway's CA is one P-256
+            key per gateway issuing 86,400 s leaves, chained through a node intermediate to a SPACE root in AWS Private CA, the only signing
+            backend (<code>certificates/authority.rs:1-2</code>, <code>:31</code>, <code>:189-205</code>; <code>l40_api/credmgr/server/src/node_ca.rs:1-6</code>; <code>credmgr/intermediate/ca/src/lib.rs:8</code>); Part 4
+            draws that chain. And the gateway installs no trust in the guest, "the guest owns root trust" (<code>authority.rs:212</code>): the seed
+            rootfs builder adds a SPACE root to the guest's store only if one was staged at build time
+            (<code>space/templates/firecracker/seed/rootfs-builder.sh:902-912</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Non-HTTP TLS breaks under interception: the docs name TURN-over-TLS getting "an HTTP 400 response and a closed connection", and call
+            exemptions "a stopgap" (<code>space/docs/tls-interception-exemptions.md:5-9</code>) <span class="src">from the docs</span>. An
+            exemption selects transport only, grants no egress, and for a hostname needs a live DNS binding (<code>:35-42</code>). Operators
+            set them with <code>SPACE_TLS_INTERCEPTION_EXEMPTIONS</code>, which the API and cluster controller read, but
+            <code>docs/configuration.md</code>, which says unlisted variables "are not read by release binaries", does not mention it
+            <span class="recon">measured here</span> (<code>grep -c</code> → 0; <a href="../trust-and-adoption/#D54">D54</a>, class C).
+          </p>

@@ -1,0 +1,198 @@
+          <h2 id="p1-auth-idempotency"><span class="secnum">{{S}}</span>Who is asking, and have we seen this before?</h2>
+          <p>
+            Before the create can write its row, two questions are settled: who the caller is, and whether this request has already
+            been made. An agent harness retries on every timeout, so the second question matters as much as the first. SPACE answers
+            the first with one bearer slot and the second with a mandatory key and a hash of the request body.
+          </p>
+          <p>
+            A Native request passes its layers in a fixed order, outermost first: the public request-id layer, the error-envelope
+            normaliser, <code>require_native_auth</code>, the hidden-operation gate, a per-mount owner-scope check, and for 27
+            operations (files, processes, sessions, ports and guest-querying reads) a scope that fails a worker call over when the
+            sandbox pod does not answer
+            (<code>l40_api/api/src/routes/public/mod.rs:217-257</code>, <code>:314-355</code>)
+            <span class="src">from the code</span>. Lifecycle and control operations never fail over.
+          </p>
+
+          <h3>One bearer slot, keys that act as users</h3>
+          <p>
+            The <code>Authorization: Bearer</code> header carries either a console session token or a service API key. Sessions are
+            tried first, then the key lookup (<code>l40_api/api/src/middleware/auth.rs:353-356</code>). The
+            E2B-compatible surface reads an <code>x-api-key</code> header instead (<code>:65-70</code>, <code>:415-421</code>); that door
+            is <a href="../trust-and-adoption/#p4-e2b-door">Part 4</a>'s subject. Keys and session tokens are 32 random bytes in hex,
+            64 characters with no prefix, stored as unsalted SHA-256 hex
+            (<code>l40_api/api/src/routes/admin/api_keys.rs:320-324</code>;
+            <code>l40_api/accounts/auth/src/auth.rs:103-115</code>). The lookup scopes a key to its surface,
+            <code>native</code> or <code>ecw</code>, inside the SQL itself, so a key for the wrong surface looks exactly like no key
+            (<code>auth.rs:207-220</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            A key acts as a user. The code says whom: "its <code>created_by</code>, which must be a user of the key's org, or the org's
+            oldest user when <code>created_by</code> is NULL" (<code>auth.rs:13-18</code>). Revocation overwrites the stored hash with
+            <code>revoked:&lt;id&gt;</code>, so every lookup stops matching in one statement, and the lookup has no expiry column
+            (<code>l30_storage/accounts/store/src/api_keys.rs:46-87</code>, <code>:245-264</code>)
+            <span class="src">from the code</span>. Keys therefore never expire, and an orphaned key silently borrows the identity of
+            whoever joined the org first, a gotcha (<a href="../trust-and-adoption/#D4">D4</a>).
+          </p>
+          <p>
+            A service key with no user to act as is not refused outright. It may call an allowlist of eight reads (get and list
+            sandboxes, get an operation, list and get processes, stat, list and read files), and everything else answers 403
+            (<code>l40_api/api/src/middleware/auth.rs:134-163</code>, <code>:379-388</code>). The allowlist's comment explains why it is a list and not a rule:
+            "'read-only' is not derivable from the HTTP method: <code>files:stat</code>, <code>files:list</code> and
+            <code>files:read</code> are all POST" (<code>:148-149</code>)
+            <span class="src">from the code</span>. The create handler demands both an org and a user, so such a key cannot create
+            (<code>l40_api/api/src/routes/public/sandboxes.rs:89-96</code>).
+          </p>
+          <p>
+            Keys are minted two ways. The admin API returns a key once, with <code>Cache-Control: no-store</code>, and writes an audit
+            event naming the admin, org, key and user (<code>api_keys.rs:135-191</code>). <code>scripts/seed-api-key.sh</code>
+            generates a token and prints the <code>INSERT INTO api_keys</code> row, or runs it through a short-lived pod with
+            <code>--execute</code>, and writes no admin audit event (<code>space/scripts/seed-api-key.sh:1-5</code>, <code>:40</code>,
+            <code>:182-190</code>) <span class="src">from the code</span>. The admin API itself accepts console sessions only, never
+            keys (<code>l40_api/api/src/routes/admin/mod.rs:86-88</code>).
+          </p>
+
+          <h3>The key, the hash and the lock</h3>
+          <p>
+            Every Native mutating route that takes an <code>Idempotency-Key</code> requires one; without it the answer is 400
+            <code>Idempotency-Key header is required</code> (<code>l40_api/api/src/routes/mirror.rs:62-72</code>). The
+            header must be 1 to 1,024 bytes of printable ASCII, space or tab
+            (<code>l10_foundation/idempotency/key/src/lib.rs:13-16</code>, <code>:89-105</code>), and its scope is
+            (org, API product, method, path template, key), so the same key on two routes never collides
+            (<code>l30_storage/public/operation/store/src/idempotency.rs:20-27</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            The create fingerprint is SHA-256 of the parsed request, serialised again, computed before the server applies its
+            defaults. A retry therefore hashes the same during a rolling deploy that changes a default
+            (<code>sandboxes.rs:651-674</code>, <code>:1301-1313</code>). Lifecycle fingerprints hash the sandbox id, the action and a
+            rollback flag, so path parameters count (<code>:1315-1353</code>) <span class="src">from the code</span>. Then, inside the
+            create's transaction, <code>l40_api/public/operation/engine/src/public_operations.rs:2084-2103</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>    if let Some(idempotency) = input.idempotency.as_ref() {
+        lock_idempotency_key(tx, input.org_id, input.api_product, idempotency).await?;
+        if let Some(existing) =
+            find_idempotency_record(tx, input.org_id, input.api_product, idempotency).await?
+        {
+            if existing.request_fingerprint == *idempotency.request_fingerprint
+                &amp;&amp; let Some(operation_id) = existing.operation_id
+            {
+                return Ok((
+                    CreatePublicOperationResult::Existing(operation_id),
+                    SupersededCreates::default(),
+                ));
+            }
+            return Ok((
+                CreatePublicOperationResult::IdempotencyConflict {
+                    operation_id: existing.operation_id,
+                    expected_fingerprint: existing.request_fingerprint,
+                },
+                SupersededCreates::default(),
+            ));</code></pre>
+          <p>
+            Same key and same hash replays the existing operation. Same key and a different hash is HTTP 409,
+            <code>idempotency_conflict</code>, not retryable, with the message "idempotency key was already used with a different
+            request body" (<code>sandboxes.rs:501-505</code>). An expired record is deleted and the key reused
+            (<code>public_operations.rs:2104-2114</code>). Records bound to an operation live 24 hours by the database clock
+            (<code>public_operations.rs:28</code>; <code>idempotency.rs:157-197</code>) <span class="src">from the code</span>.
+            Figure {{fig-p1-idempotency-tree}} draws the decision.
+          </p>
+
+          <figure class="figure wide" id="fig-p1-idempotency-tree">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">What a create does with its Idempotency-Key, from header to 202</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 400" style="min-width: 700px" role="img" aria-label="A missing key is a 400. Otherwise the request is hashed, the key scope is locked with an advisory lock, and the live record is looked up. The same fingerprint replays the old operation; a different fingerprint is a 409 idempotency_conflict. With no record, or an expired one, the same transaction deletes the expired record, takes the quota and queue locks, inserts the operation row, its created event and a 24-hour key record, and the answer is 202.">
+                <defs>
+                  <marker id="fig-p1-idempotency-tree-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <rect x="20" y="40" width="190" height="56" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="32" y="63">Idempotency-Key?</text>
+                <text class="svg-sub" x="32" y="83">1–1,024 printable bytes</text>
+                <rect x="250" y="40" width="220" height="56" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="262" y="63">Fingerprint</text>
+                <text class="svg-sub" x="262" y="83">SHA-256, parsed request</text>
+                <rect x="510" y="40" width="200" height="56" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="522" y="63">Advisory lock</text>
+                <text class="svg-sub" x="522" y="83">org, method, path, key</text>
+                <rect x="750" y="40" width="150" height="56" rx="6" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-step" x="762" y="63">Live record?</text>
+                <text class="svg-sub" x="762" y="83">same scope</text>
+                <g stroke="#252525" stroke-width="2" fill="none">
+                  <line x1="210" y1="68" x2="246" y2="68" marker-end="url(#fig-p1-idempotency-tree-k)"/>
+                  <line x1="470" y1="68" x2="506" y2="68" marker-end="url(#fig-p1-idempotency-tree-k)"/>
+                  <line x1="710" y1="68" x2="746" y2="68" marker-end="url(#fig-p1-idempotency-tree-k)"/>
+                  <line x1="115" y1="96" x2="115" y2="166" marker-end="url(#fig-p1-idempotency-tree-k)"/>
+                  <line x1="790" y1="96" x2="680" y2="166" marker-end="url(#fig-p1-idempotency-tree-k)"/>
+                  <line x1="870" y1="96" x2="940" y2="166" marker-end="url(#fig-p1-idempotency-tree-k)"/>
+                  <line x1="825" y1="96" x2="825" y2="286" marker-end="url(#fig-p1-idempotency-tree-k)"/>
+                  <line x1="860" y1="335" x2="886" y2="335" marker-end="url(#fig-p1-idempotency-tree-k)"/>
+                </g>
+                <text class="svg-note" x="122" y="138">missing</text>
+                <text class="svg-note" x="250" y="124">unknown fields were already</text>
+                <text class="svg-note" x="250" y="142">dropped; defaults come after</text>
+                <text class="svg-note" x="250" y="160">the hash (D1)</text>
+                <rect x="20" y="170" width="190" height="56" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="32" y="193">400</text>
+                <text class="svg-sub" x="32" y="213">header is required</text>
+                <rect x="560" y="170" width="190" height="56" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="572" y="193">Same fingerprint</text>
+                <text class="svg-sub" x="572" y="213">replay: same op id</text>
+                <rect x="850" y="170" width="210" height="56" rx="6" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text class="svg-step" x="862" y="193">Other fingerprint</text>
+                <text class="svg-sub" x="862" y="213">409, not retryable</text>
+                <text class="svg-note" x="832" y="262">none, or expired</text>
+                <rect x="300" y="290" width="560" height="90" rx="6" fill="#fff" stroke="#252525" stroke-width="1.5"/>
+                <text class="svg-step" x="314" y="313">Same transaction, continued</text>
+                <text class="svg-sub" x="314" y="334">delete an expired record; quota lock if limits are set;</text>
+                <text class="svg-sub" x="314" y="352">sandbox queue lock; insert the public_operations row,</text>
+                <text class="svg-sub" x="314" y="370">operation.created (queued), key record for 24 h</text>
+                <rect x="890" y="307" width="170" height="56" rx="6" fill="#dfede5" stroke="#367f59"/>
+                <text class="svg-step" x="902" y="330">202 Accepted</text>
+                <text class="svg-sub" x="902" y="350">operation_id, sandbox_id</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              A retry is safe only if it repeats the same key and the same body; the server decides which by hash, under a lock, in the
+              transaction that would create the row. Read from <code>public_operations.rs:2084-2177</code> and
+              <code>sandboxes.rs:651-674</code>, <code>:1301-1313</code>; the branch order is a <span class="recon">reconstruction</span>.
+            </p>
+          </figure>
+
+          <h3>What the hash does not see</h3>
+          <p>
+            <code>CreateSandboxRequest</code> carries no <code>deny_unknown_fields</code>, so serde drops an unknown JSON field before
+            the fingerprint is taken (<code>l20_domain/public/api/src/lib.rs:1233-1241</code>) <span class="src">from the code</span>.
+            An agent that misspells an optional field, say <code>idle_timout</code>, gets the defaults and a 202, and nothing tells
+            it the field was ignored. Any retry under the same key that differs from the original only in unknown fields hashes
+            the same and replays the original operation; a corrected body hashes differently and gets the 409 above. The typo is never
+            reported either way, a gotcha (<a href="../trust-and-adoption/#D1">D1</a>; the reading of the hash is a
+            <span class="recon">reconstruction</span> from <code>sandboxes.rs:651-674</code> and <code>:1301-1313</code>).
+          </p>
+          <p>
+            File routes are weaker. The sandbox replays a file write for 60 s from memory, and the API only binds the key to a
+            fingerprint for 10 minutes; the change-tracking routes read the key into an unused <code>_idempotency_key</code>
+            (<code>space/docs/api/index.md:55-59</code> <span class="src">from the docs</span>;
+            <code>l40_api/public/operation/engine/src/public_operations/key_bindings.rs:3-35</code>;
+            <code>l40_api/api/src/routes/public/files.rs:495</code>, <code>:538</code>) <span class="src">from the code</span>,
+            a gotcha (<a href="../trust-and-adoption/#D7">D7</a>). The reference client shows the discipline the design expects: it
+            saves the key and body to disk "BEFORE the network call", so a crash retries identically
+            (<code>space/examples/first_sandbox.py:136-146</code>) <span class="src">from the code</span>.
+          </p>
+
+          <h3>A quota that is not a cap</h3>
+          <p>
+            Per-org sandbox limits are off unless <code>SPACE_NATIVE_ORG_SANDBOX_LIMIT</code> or its per-org overrides are set
+            (<code>l40_api/api/src/native_sandbox_limits.rs:1-25</code>). When set, the create counts the org's live
+            sandboxes plus in-flight creates inside its own transaction, under an advisory lock taken shared below the limit minus
+            twice a headroom of max(limit/10, 64) and exclusive otherwise, so limits of 128 or less always lock exclusively
+            (<code>l40_api/public/operation/engine/src/public_operations/sandbox_quota.rs:20-26</code>,
+            <code>:76-85</code>). A refusal is 429 <code>quota_exceeded</code>, not retryable, and records nothing
+            <span class="src">from the code</span>. The count is exact only among Native creates: E2B-compatible, fork and admin
+            creates and the failed-sandbox repair take no quota lock (<code>sandbox_quota.rs:31-35</code>), so an org can pass its
+            limit, a gotcha (<a href="../trust-and-adoption/#D2">D2</a>). The cluster's activation limiter is a Redis token bucket,
+            60 per second with a burst of 60, that fails open on any Redis error
+            (<code>l40_api/sandbox/admission/src/cluster_admission/mod.rs:1-14</code>, <code>:47-50</code>)
+            <span class="src">from the code</span>.
+          </p>

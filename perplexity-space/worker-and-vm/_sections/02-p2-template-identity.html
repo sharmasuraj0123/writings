@@ -1,0 +1,179 @@
+          <h2 id="p2-template-identity"><span class="secnum">{{S}}</span>A template is a hash</h2>
+          <p>
+            The agent asked for <code>seed:latest</code>. That string goes through one grammar, shared by every caller and
+            modelled on OCI. A bare <code>seed</code> means <code>seed:latest</code>, <code>seed:v1</code> is a mutable tag,
+            <code>seed@sha256:…</code> picks one exact artifact, and <code>seed@index:sha256:…</code> is the resolved logical
+            index (<code>l20_domain/template/model/src/lib.rs:5-13</code>) <span class="src">from the code</span>.
+            The parser splits on <code>@</code> first and then on the last <code>:</code>, and it refuses a reference that
+            names both a tag and a digest (<code>reference.rs:330-340</code>). The runtime (Firecracker, Cloud Hypervisor or
+            gVisor) is a separate axis, never part of the template string (<code>digest.rs:15-17</code>).
+          </p>
+          <p>
+            The grammar was also run, not only read: a scratch binary linked against the pinned template-model crate
+            was fed sample inputs <span class="recon">measured here</span>
+            (<code>lab/results/templates-snapshots/refprobe.txt</code>, probe source in <code>refprobe/</code>). Selected lines:
+          </p>
+<pre><code>"seed" -&gt; OK seed:latest (tag=Some("latest") digest=None prefix=None)
+"Seed:Latest" -&gt; OK Seed:Latest (tag=Some("Latest") digest=None prefix=None)
+"seed:v1@sha256:abc" -&gt; ERR template reference must not combine a tag selector and digest selector
+"seed@sha256:0123" -&gt; ERR invalid template artifact digest prefix: digest prefix must have at least 12 lowercase hex chars, got 4
+"seed@md5:abcd" -&gt; ERR invalid template artifact digest prefix: unsupported digest algorithm 'md5'
+"seed@index:sha256:6dfaca…" as TemplateReference -&gt; Err(InvalidArtifactDigestPrefix(UnsupportedAlgorithm("index")))</code></pre>
+          <p>
+            Two things stand out. Names and tags are case-sensitive and accept uppercase, so <code>Seed:Latest</code> is a
+            different template from <code>seed:latest</code>, unlike OCI repository names. And handing the resolved form
+            <code>seed@index:…</code> back to the input parser fails with an error about an "unsupported digest algorithm
+            'index'", which points at the wrong problem (a gotcha, <a href="../trust-and-adoption/#D35">D35</a>). Digest
+            prefixes need at least 12 lowercase hex characters, and <code>blake3:</code> is accepted beside
+            <code>sha256:</code>. The crate's own 48 unit tests pass here too
+            (<code>template-model-tests.txt</code>).
+          </p>
+          <p>
+            <strong>Tag, release, hash.</strong> In Postgres a tag is a row in <code>template_release_tags</code>, unique on
+            <code>(template_name, tag)</code>, so moving <code>latest</code> is one row update
+            (<code>space/db/postgres/20261002070625_baseline.up.sql:1344</code>). It points at a <code>template_releases</code>
+            row of <code>template_name</code>, <code>type</code>, <code>hash</code>, <code>org_id</code> and
+            <code>execution_metadata</code>. At the pin, a CHECK constraint lets <code>type</code> be only <code>fc</code>
+            (<code>:1211-1219</code>) <span class="src">from the code</span>. Cluster template state spans 14
+            <code>template*</code> tables <span class="recon">measured here</span> (<code>tables.txt</code>).
+          </p>
+          <p>
+            The <code>hash</code> column is the template's identity. It is the hash of the whole <code>rootfs.ext4</code> image
+            file, read in 512 KiB chunks. New registrations use BLAKE3, and <code>SPACE_TEMPLATE_HASH_ALGORITHM</code> can
+            switch to sha256 (<code>l40_api/template/mgr/server/src/content_hash.rs:6-7</code>). The detail that
+            matters is when the hash is taken.
+          </p>
+          <p><code>l40_api/template/mgr/server/src/service/templates.rs:698-705</code>:</p>
+<pre><code>        expand_template_rootfs(template_id, "pending", &amp;staging_dir, "register").await?;
+        let content_hash = compute_template_file_hash(
+            rootfs_path.clone(),
+            self.production_hash_algorithm,
+            "hash expanded rootfs",
+            self.template_read_mode(template_id),
+        )
+        .await?;</code></pre>
+          <p>
+            Registration first grows the image to its runtime disk size, then hashes the grown file. The digest therefore names
+            the image exactly as a sandbox receives it. It follows that the same filesystem with a different
+            <code>disk_size_mb</code> is a different template, a behaviour an adopter should know about
+            (<a href="../trust-and-adoption/#D36">D36</a>, class E). Registering a digest that is already present
+            just refreshes metadata, so registration is idempotent by content (<code>templates.rs:733-734</code>). One doc
+            comment still calls the cache invariant <code>sha256(digest_dir/rootfs.ext4)</code>, while the code uses whatever
+            algorithm the stored hash names (<code>service.rs:2633</code>, <code>:2659</code>; doc drift,
+            <a href="../trust-and-adoption/#D21">D21</a>).
+          </p>
+          <p>
+            <strong>One hash, three places.</strong> A published build is exactly three objects under
+            <code>templates/&lt;name&gt;/&lt;hash&gt;/</code>: <code>metadata.json</code>, <code>rootfs.ext4.zst</code>
+            (zstd level 3) and <code>manifest.json</code>, in that order. The code comment gives the reason: "a partially
+            written build has no manifest at all, which every reader treats as 'not present'"
+            (<code>l20_domain/artifact/model/src/object_store.rs:92-102</code>) <span class="src">from the code</span>.
+            Keys are a pure function of the identifier and never travel on the wire (<code>:4-6</code>). Re-deriving them for a
+            test digest gives <code>templates/seed/sha256:6dfaca78…/</code> plus the three file names
+            <span class="recon">measured here</span> (<code>keys_lab.txt</code>). Once a release is published, the credential
+            manager refuses to vend write credentials for its objects, so storage treats it as immutable
+            (<code>l30_storage/template/release/store/src/lib.rs:17-19</code>).
+            Figure {{fig-p2-template-hash}} draws the three places.
+          </p>
+
+          <figure class="figure wide" id="fig-p2-template-hash">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One hash, three places: the release row, the object-store prefix and the worker's cache directory</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 410" style="min-width: 700px" role="img" aria-label="The tag row (seed, latest), unique on template name and tag, points at a template_releases row whose hash column holds the content hash: BLAKE3 of rootfs.ext4 after expansion to its disk size. The same hash names the object-store prefix templates/seed/hash with metadata.json, rootfs.ext4.zst and manifest.json written last, and the worker's cache directory, whose btrfs subvolume gets received_uuid UUIDv5 of seed@hash. Below, the lineage: scratch to seed, seed to code-runtime and oci-python-smoke.">
+                <defs>
+                  <marker id="fig-p2-template-hash-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-template-hash-ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text class="svg-lane" x="10" y="26">Cluster Postgres</text>
+                <rect x="10" y="40" width="300" height="74" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="20" y="62">template_release_tags</text>
+                <text class="svg-sub" x="20" y="82">(seed, latest) → release id</text>
+                <text class="svg-sub" x="20" y="100">UNIQUE (template_name, tag)</text>
+                <line x1="160" y1="114" x2="160" y2="150" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-template-hash-ar)"/>
+                <rect x="10" y="152" width="300" height="92" rx="5" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-step" x="20" y="174">template_releases</text>
+                <text class="svg-sub" x="20" y="194">template_name, type = 'fc',</text>
+                <text class="svg-sub" x="20" y="212">hash, org_id,</text>
+                <text class="svg-sub" x="20" y="230">execution_metadata</text>
+                <rect x="380" y="112" width="290" height="92" rx="6" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-step" x="392" y="136">content hash</text>
+                <text class="svg-sub" x="392" y="158">BLAKE3 (default) of rootfs.ext4</text>
+                <text class="svg-sub" x="392" y="176">after expansion to disk size</text>
+                <text class="svg-sub" x="392" y="194">512 KiB reads</text>
+                <line x1="310" y1="196" x2="378" y2="176" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-template-hash-ab)"/>
+                <text class="svg-lane" x="740" y="26">Object store</text>
+                <rect x="740" y="40" width="330" height="128" rx="5" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text class="svg-step" x="752" y="62">templates/seed/&lt;hash&gt;/</text>
+                <text class="svg-sub" x="752" y="84">1  metadata.json</text>
+                <text class="svg-sub" x="752" y="102">2  rootfs.ext4.zst (zstd 3)</text>
+                <text class="svg-sub" x="752" y="120">3  manifest.json, last</text>
+                <text class="svg-note" x="752" y="150">no manifest = build not present</text>
+                <line x1="670" y1="140" x2="738" y2="110" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-template-hash-ab)"/>
+                <text class="svg-note" x="676" y="112">prefix</text>
+                <rect x="740" y="232" width="330" height="112" rx="5" fill="#fff" stroke="#3c6f97"/>
+                <text class="svg-step" x="752" y="254">worker cache (template-manager)</text>
+                <text class="svg-sub" x="752" y="276">&lt;hash&gt;/rootfs.ext4 + SQLite row</text>
+                <text class="svg-sub" x="752" y="294">btrfs received_uuid =</text>
+                <text class="svg-sub" x="752" y="312">UUIDv5(ns, "seed@&lt;hash&gt;")</text>
+                <text class="svg-sub" x="752" y="330">LRU under 100 GiB</text>
+                <line x1="670" y1="190" x2="738" y2="262" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-template-hash-ab)"/>
+                <text class="svg-note" x="612" y="240">directory name</text>
+                <line x1="905" y1="168" x2="905" y2="230" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p2-template-hash-ab)"/>
+                <text class="svg-note" x="913" y="204">volume-manager pull,</text>
+                <text class="svg-note" x="913" y="220">expanded digest checked</text>
+                <text class="svg-lane" x="10" y="290">Lineage (base chain)</text>
+                <rect x="10" y="304" width="110" height="34" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="65" y="325" text-anchor="middle">scratch</text>
+                <line x1="120" y1="321" x2="148" y2="321" stroke="#252525" stroke-width="2" marker-end="url(#fig-p2-template-hash-ar)"/>
+                <rect x="150" y="304" width="110" height="34" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text class="svg-sub" x="205" y="325" text-anchor="middle">seed</text>
+                <path d="M260,316 L280,316 L280,300 L298,300" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p2-template-hash-ar)"/>
+                <path d="M260,326 L280,326 L280,350 L298,350" stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p2-template-hash-ar)"/>
+                <rect x="300" y="284" width="170" height="32" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="385" y="304" text-anchor="middle">code-runtime</text>
+                <rect x="300" y="334" width="170" height="32" rx="4" fill="#fff" stroke="#b8b8b1"/>
+                <text class="svg-sub" x="385" y="354" text-anchor="middle">oci-python-smoke</text>
+                <text class="svg-note" x="10" y="398">Same filesystem, different disk_size_mb: a different hash, so a different template (D36).</text>
+              </svg>
+            </div>
+            <p class="figure-caption">The hash ties everything together. Postgres stores it, the object store uses it as a key prefix, and each worker names its cache directory with it. Moving a tag changes one row and no bytes. <span class="src">from the code</span>; the key layout re-derived <span class="recon">measured here</span>.</p>
+          </figure>
+
+          <p>
+            <strong>On the worker.</strong> Each worker's template-manager keeps its own SQLite catalog, separate from cluster
+            Postgres (<code>l30_storage/template/mgr/store/src/lib.rs:1</code>). On a miss it resolves the release
+            through the cluster API. volume-manager pulls the three files in parallel; template-manager never talks to S3
+            itself. The rootfs is decompressed, and the only hard failure is an expanded digest that does not match
+            (<code>l40_api/template/mgr/server/src/volume.rs:18-30</code>). Concurrent misses for one
+            (template, hash) share a single pull. About every 60 s (±20 % jitter) a loop prefetches
+            <code>seed:latest</code>, <code>code-runtime:latest</code> and the newest five releases of each
+            (<code>prefetch.rs:324-359</code>). An LRU sweep keeps the cache under 100 GiB, and it never evicts a build that is
+            pinned by a tag, backs a live instance subvolume, is targeted by a warm pool, or is under 30 minutes old
+            (<code>eviction.rs:22-28</code>, <code>:999-1005</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            Every worker also stamps its template subvolume with the same <code>received_uuid</code>.
+          </p>
+          <p><code>l20_domain/template/model/src/received_uuid.rs:26-29</code>:</p>
+<pre><code>pub fn deterministic_template_received_uuid(name: &amp;str, build_dir: &amp;str) -&gt; Uuid {
+    let name = format!("{name}@{build_dir}");
+    Uuid::new_v5(&amp;SPACE_TEMPLATE_RECEIVED_UUID_NS, name.as_bytes())
+}</code></pre>
+          <p>
+            A Python re-derivation reproduces both values pinned in the Rust tests, for example
+            <code>7c824a00-83ad-518d-a954-053fab95bc5c</code> <span class="recon">measured here</span>
+            (<code>keys_lab.py</code> → <code>keys_lab.txt</code>). Without any coordination, any two nodes that hold the
+            same template agree on that UUID. §05 shows what this buys at suspend time.
+          </p>
+          <p>
+            A fresh cluster cannot create anything until <code>space-template-publish</code> has copied the three artifacts
+            into its bucket and registered rows so that <code>FindTemplateRelease("seed", "latest")</code> resolves
+            (<code>l40_api/template/publisher/src/lib.rs:4-6</code>). One storage default needs care:
+            <code>SPACE_TRUSTED_TEMPLATE_STORAGE_BUCKETS</code> left empty trusts every bucket and endpoint override, and the
+            allowlist is checked only at registration
+            (<code>l20_domain/artifact/model/src/trusted_storage.rs:13-15</code>;
+            <code>space/docs/architecture.md:21-24</code> <span class="src">from the docs</span>).
+          </p>
