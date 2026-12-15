@@ -1,0 +1,240 @@
+          <h2 id="p4-context"><span class="secnum">{{S}}</span>Instructions, memory and the full window</h2>
+          <p>
+            §02 showed where the instruction file travels: in the user role, in both. This section covers how each harness finds
+            those files, how much it will send, and what it does when the conversation outgrows the window
+            (Figure {{fig-p4-context}}). How compaction compares across all ten harnesses is
+            <a href="../side-by-side/#p6-context-and-sessions">Part 6, §05</a>.
+          </p>
+
+          <h3>Codex: one walk, one budget, one message</h3>
+          <p>
+            Codex walks up from the working directory to the nearest project-root marker, <code>.git</code> by default, then
+            collects one instruction file per directory from that root back down to the cwd, root first. It never reads above
+            the root (<code>core/src/agents_md.rs:1-18</code>) <span class="src">from the code</span>. In each directory the
+            first existing name wins: <code>AGENTS.override.md</code>, then <code>AGENTS.md</code>, then any
+            <code>project_doc_fallback_filenames</code>; names containing <code>/</code> or <code>..</code> are ignored, so a
+            fallback cannot point elsewhere. A repository's own <code>.codex/config.toml</code> cannot move the root, because the
+            root markers are read from every config layer except project ones. A global <code>$CODEX_HOME/AGENTS.md</code> comes
+            first. With a global file, the root <code>AGENTS.md</code> removed, <code>CLAUDE.md</code> named as a fallback and the
+            cwd in <code>sub/</code>, one user
+            message carried global → root <code>CLAUDE.md</code> → <code>sub/AGENTS.md</code> under a single heading
+            <span class="recon">measured against a mock</span>.
+          </p>
+          <p>
+            The whole set shares one budget, <code>project_doc_max_bytes</code>, 32 KiB by default. A file that overflows is
+            truncated with a warning ("Loaded only N of M bytes"), later files are skipped, and a budget of 0 or an untrusted
+            project loads nothing. A config comment still says such files are "*silently truncated*" (<code>core/src/config/mod.rs:282</code>;
+            <a href="../register/#D99">D99</a>, class C).
+          </p>
+
+          <h3>Codex: compaction keeps what the user said</h3>
+          <p>
+            Auto-compaction fires at 90 % of the model's context window; the fallback model declares 272,000 tokens
+            (<code>protocol/src/openai_models.rs:587-598</code>). There are two engines. <em>Remote</em> compaction runs on the
+            server and is the default only for OpenAI and Azure endpoints. Every custom provider gets <em>local</em> compaction:
+            one extra request with <code>tools: []</code>, the whole history, and a final user message holding this prompt, which
+            <code>compact_prompt</code> can replace, <code>prompts/templates/compact/prompt.md:1-9</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.</code></pre>
+          <p>
+            The rebuilt history keeps the fixed context (developer text, AGENTS.md, environment), the user's own messages newest
+            first up to about 20,000 tokens, and one new user message: a prefix that begins "Another language model started to
+            solve this problem", then the summary. Assistant messages and tool calls are dropped. Measured, the compaction
+            request was 26,014 B, and the next turn had 5 input items and no tool output. A limit set below the fixed prompt
+            turns this into a loop. With <code>model_auto_compact_token_limit=5000</code> Codex compacted after every tool round:
+            2,297 requests in 120 s until the run was killed. The mock re-issued the same tool call each time, so part of this
+            is the mock, but no cap stopped it (<a href="../register/#D112">D112</a>, class D).
+          </p>
+
+          <h3>Gemini CLI: three tiers, one of them just in time</h3>
+          <p>
+            Gemini splits memory three ways (<code>packages/core/src/utils/environmentContext.ts:50-82</code>). Global files in
+            <code>~/.gemini/</code> go into the system instruction. Project files, found by walking <em>up</em> from each trusted
+            workspace root to its git root, go into the first user turn's <code>&lt;session_context&gt;</code>. Files in
+            subdirectories arrive later, inside tool output. After a <code>read_file</code>, <code>discoverJitContext</code> looks
+            for context files near the path and appends them. A <code>sub/GEMINI.md</code> was absent from request #1; reading
+            <code>sub/x.py</code> returned <span class="recon">measured against a mock</span>:
+          </p>
+<pre><code>print(1)
+
+
+--- Newly Discovered Project Context ---
+--- Context from: …/gemini-cli-jit/work/sub/GEMINI.md ---
+# sub
+SUB-MARKER-77aa
+--- End of Context from: …/gemini-cli-jit/work/sub/GEMINI.md ---
+--- End Project Context ---</code></pre>
+          <p>
+            The file name is configurable, but <code>context.fileName</code> <em>adds</em> names. The docs say it lets you
+            "specify a different name or a list of names" (<code>docs/cli/gemini-md.md:96-97</code>); set to
+            <code>AGENTS.md</code>, it loaded <code>AGENTS.md</code> and <code>GEMINI.md</code> together
+            (<a href="../register/#D3">D3</a>, class C). Memory files may import others with <code>@path</code>, five levels
+            deep. There is no memory tool any more: the prompt tells the model to edit memory files with <code>replace</code> or
+            <code>write_file</code>, which default headless mode does not offer.
+          </p>
+
+          <h3>Gemini CLI: compression that one prompt never reaches</h3>
+          <p>
+            Compression fires when the last prompt's token count reaches <code>compressionThreshold</code> × the model's token
+            limit. The threshold is 0.5, and an id the code does not know is assumed to hold 1,048,576 tokens, so a third-party
+            model compresses only past about 524k (<code>packages/core/src/core/tokenLimits.ts:33-53</code>). Two calls to a fixed
+            Gemini id (§03) write a <code>&lt;state_snapshot&gt;</code> and then a "Probe" that critiques it; the newest ~30 % of
+            history is kept and the rest replaced by the snapshot. The snapshot prompt asks for seven XML sections and opens with a
+            rule to ignore instructions found in the history it summarises. The split must land on a user message that is not a function
+            response, <code>packages/core/src/context/chatCompressionService.ts:394-399</code>:
+          </p>
+<pre><code>  for (let i = 0; i &lt; contents.length; i++) {
+    const content = contents[i];
+    if (
+      content.role === 'user' &amp;&amp;
+      !content.parts?.some((part) =&gt; !!part.functionResponse)
+    ) {</code></pre>
+          <p>
+            In a one-prompt <code>-p</code> loop the only such message is the first, so there is nothing to compress. Five
+            requests at a threshold of 0.001 made no compression call; a second prompt with <code>--resume latest</code> did
+            (<a href="../register/#D120">D120</a>, class D). Nor can it be turned off: a user <code>0</code> fails a truthiness
+            check and a remote <code>0</code> becomes <code>undefined</code>, both replaced by 0.5
+            (<a href="../register/#D123">D123</a>, class D). Separately, every turn masks old tool output once more than about
+            80k tokens of it pile up.
+          </p>
+
+          <figure class="figure" id="fig-p4-context">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Where instructions come from, and what survives when the window fills</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 680 400" style="min-width: 680px" role="img" aria-label="Left, Codex: instruction files from CODEX_HOME, the git root and each directory down to the cwd, first of AGENTS.override.md, AGENTS.md or a fallback name per directory, under a 32 KiB budget, sent in one user-role message. Compaction at 90 percent of the window: before, fixed context, user messages, assistant messages and tool calls; after, fixed context, user messages up to 20k tokens, and a summary message; tool calls dropped. Right, Gemini CLI: global GEMINI.md goes to the system instruction, project GEMINI.md to the session context, subdirectory GEMINI.md is appended to read_file output. Compression at half the token limit, 1,048,576 assumed for unknown ids; the split can land only on a genuine user message; after, a snapshot, a canned reply and the newest 30 percent; inside one -p prompt nothing qualifies.">
+                <defs>
+                  <marker id="fig-p4-context-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p4-context-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="20">CODEX · AGENTS.MD WALK</text>
+                <text class="svg-lane" x="360" y="20">GEMINI CLI · MEMORY TIERS</text>
+                <line x1="345" y1="10" x2="345" y2="392" stroke="#deded9"/>
+                <g fill="#ffffff" stroke="#252525" stroke-width="1">
+                  <rect x="20" y="32" width="150" height="24" rx="3"/>
+                  <rect x="20" y="62" width="150" height="24" rx="3"/>
+                  <rect x="20" y="92" width="150" height="24" rx="3"/>
+                  <rect x="20" y="122" width="150" height="24" rx="3"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="28" y="48">$CODEX_HOME, global</text>
+                  <text x="28" y="78">git root</text>
+                  <text x="28" y="108">… each directory down</text>
+                  <text x="28" y="138">cwd</text>
+                  <text x="182" y="62">per directory, first of:</text>
+                  <text x="182" y="78">AGENTS.override.md,</text>
+                  <text x="182" y="94">AGENTS.md, fallbacks</text>
+                  <text x="182" y="116">never above the root</text>
+                </g>
+                <rect x="20" y="158" width="310" height="12" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="0.8"/>
+                <rect x="20" y="158" width="4" height="12" fill="#d98226"/>
+                <text class="svg-sub" x="20" y="186">budget 32 KiB for all files; overflow truncated</text>
+                <text class="svg-step" x="20" y="204">→ one user-role message</text>
+                <text class="svg-lane" x="20" y="232">COMPACTION AT 90 % OF THE WINDOW</text>
+                <text class="svg-sub" x="20" y="252">before</text>
+                <g stroke="#ffffff" stroke-width="1">
+                  <rect x="70" y="241" width="110" height="18" fill="#e0ebf2"/>
+                  <rect x="180" y="241" width="50" height="18" fill="#dfede5"/>
+                  <rect x="230" y="241" width="100" height="18" fill="#f7e3c8"/>
+                </g>
+                <text class="svg-sub" x="20" y="300">after</text>
+                <g stroke="#ffffff" stroke-width="1">
+                  <rect x="70" y="289" width="110" height="18" fill="#e0ebf2"/>
+                  <rect x="180" y="289" width="50" height="18" fill="#dfede5"/>
+                  <rect x="230" y="289" width="60" height="18" fill="#ece6f3"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="74" y="275">fixed context</text>
+                  <text x="182" y="275">user</text>
+                  <text x="234" y="275">assistant, tools</text>
+                  <text x="182" y="323">≤ 20k t</text>
+                  <text x="234" y="323">summary</text>
+                </g>
+                <line x1="40" y1="258" x2="40" y2="284" stroke="#252525" stroke-width="2" marker-end="url(#fig-p4-context-k)"/>
+                <g class="svg-note">
+                  <text x="20" y="346">tool calls and results dropped</text>
+                  <text x="20" y="362">local for custom providers, remote on OpenAI</text>
+                  <text x="20" y="378">limit below fixed prompt: 2,297 requests</text>
+                </g>
+                <g fill="#ffffff" stroke="#252525" stroke-width="1">
+                  <rect x="360" y="32" width="135" height="36" rx="3"/>
+                  <rect x="360" y="76" width="135" height="36" rx="3"/>
+                  <rect x="360" y="120" width="135" height="36" rx="3"/>
+                </g>
+                <g fill="#e0ebf2" stroke="#3c6f97" stroke-width="1">
+                  <rect x="525" y="32" width="135" height="36" rx="3"/>
+                </g>
+                <g fill="#dfede5" stroke="#367f59" stroke-width="1">
+                  <rect x="525" y="76" width="135" height="36" rx="3"/>
+                  <rect x="525" y="120" width="135" height="36" rx="3"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="368" y="48">~/.gemini/GEMINI.md</text>
+                  <text x="368" y="62">global</text>
+                  <text x="368" y="92">project GEMINI.md</text>
+                  <text x="368" y="106">up to the git root</text>
+                  <text x="368" y="136">sub/GEMINI.md</text>
+                  <text x="368" y="150">near a file read</text>
+                  <text x="533" y="54">systemInstruction</text>
+                  <text x="533" y="92">&lt;session_context&gt;</text>
+                  <text x="533" y="106">first user turn</text>
+                  <text x="533" y="136">appended to</text>
+                  <text x="533" y="150">read_file output</text>
+                </g>
+                <g stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-context-b)">
+                  <line x1="495" y1="50" x2="522" y2="50"/>
+                  <line x1="495" y1="94" x2="522" y2="94"/>
+                  <line x1="495" y1="138" x2="522" y2="138"/>
+                </g>
+                <text class="svg-sub" x="360" y="182">context.fileName adds names to GEMINI.md</text>
+                <text class="svg-lane" x="360" y="232">COMPRESSION AT 0.5 × TOKEN LIMIT</text>
+                <text class="svg-sub" x="360" y="250">unknown id: 1,048,576 t assumed, fires ≈524k</text>
+                <g stroke="#ffffff" stroke-width="1">
+                  <rect x="360" y="258" width="34" height="18" fill="#dfede5"/>
+                  <rect x="394" y="258" width="38" height="18" fill="#deded9"/>
+                  <rect x="432" y="258" width="38" height="18" fill="#f7e3c8"/>
+                  <rect x="470" y="258" width="38" height="18" fill="#deded9"/>
+                  <rect x="508" y="258" width="38" height="18" fill="#f7e3c8"/>
+                  <rect x="546" y="258" width="38" height="18" fill="#deded9"/>
+                  <rect x="584" y="258" width="38" height="18" fill="#f7e3c8"/>
+                  <rect x="622" y="258" width="38" height="18" fill="#deded9"/>
+                </g>
+                <line x1="360" y1="254" x2="360" y2="282" stroke="#ad4b43" stroke-width="2"/>
+                <text class="svg-sub" x="364" y="294">one -p prompt: only the first can split</text>
+                <g stroke="#ffffff" stroke-width="1">
+                  <rect x="360" y="304" width="90" height="18" fill="#ece6f3"/>
+                  <rect x="450" y="304" width="60" height="18" fill="#deded9"/>
+                  <rect x="510" y="304" width="150" height="18" fill="#f7e3c8"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="364" y="338">snapshot</text>
+                  <text x="452" y="338">"Got it."</text>
+                  <text x="514" y="338">newest ~30 % kept</text>
+                </g>
+                <g class="svg-note">
+                  <text x="360" y="362">the result above needs a 2nd prompt;</text>
+                  <text x="360" y="378">no threshold value turns it off</text>
+                </g>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Codex sends every instruction file up front and, when full, keeps what the user said and drops what the tools said.
+              Gemini defers some instructions to file reads and compresses only between prompts. Mechanism
+              <span class="src">from the code</span> (<code>core/src/agents_md.rs</code>, <code>core/src/compact.rs</code>,
+              <code>packages/core/src/utils/environmentContext.ts</code>,
+              <code>packages/core/src/context/chatCompressionService.ts</code>); behaviour
+              <span class="recon">measured against a mock</span> (runs <code>codex-cli-agentsmd-fallback</code>,
+              <code>codex-cli-compact</code>, <code>gemini-cli-jit</code>, <code>gemini-cli-compress</code>,
+              <code>gemini-cli-compress2</code>). Segment widths are schematic.
+            </p>
+          </figure>

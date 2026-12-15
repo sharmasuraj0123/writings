@@ -1,0 +1,203 @@
+          <h2 id="p4-edit"><span class="secnum">{{S}}</span>The edit task: a grammar and a search-and-replace</h2>
+          <p>
+            The second task is "In hello.py, change greet so it returns an f-string." Both harnesses have a dedicated edit tool,
+            and they are different kinds of tool. Codex asks the model for a patch in its own small language. Gemini CLI asks for
+            the old text and the new text. <a href="../side-by-side/#p6-how-they-edit">Part 6, §03</a> sets both beside the
+            other harnesses' edit dialects.
+          </p>
+
+          <h3>Codex: a patch language with a grammar</h3>
+          <p>
+            <code>apply_patch</code> is a Responses API <em>custom</em> tool: the model writes free text instead of JSON
+            arguments, and the text must fit a grammar sent with the tool. Freeform is the only <code>apply_patch</code> type at
+            the pin. The whole grammar is 19 lines, <code>core/assets/tools/apply_patch.lark:1-19</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>start: begin_patch hunk+ end_patch
+begin_patch: "*** Begin Patch" LF
+end_patch: "*** End Patch" LF?
+
+hunk: add_hunk | delete_hunk | update_hunk
+add_hunk: "*** Add File: " filename LF add_line+
+delete_hunk: "*** Delete File: " filename LF
+update_hunk: "*** Update File: " filename LF change_move? change?
+
+filename: /(.+)/
+add_line: "+" /(.*)/ LF -&gt; line
+
+change_move: "*** Move to: " filename LF
+change: (change_context | change_line)+ eof_line?
+change_context: ("@@" | "@@ " /(.+)/) LF
+change_line: ("+" | "-" | " ") /(.*)/ LF
+eof_line: "*** End of File" LF
+
+%import common.LF</code></pre>
+          <p>
+            The scripted model, on <code>gpt-5.5</code> so that the tool exists, sent this as its tool input
+            <span class="recon">measured against a mock</span> (scenario <code>scen-patch.json</code>):
+          </p>
+<pre><code>*** Begin Patch
+*** Update File: hello.py
+@@
+ def greet(name):
+-    return "Hello, " + name
++    return f"Hello, {name}"
+*** End Patch</code></pre>
+          <p>
+            Codex finds each hunk in four passes of falling strictness: exact lines, then ignoring trailing whitespace, then
+            trimming both sides, then mapping Unicode dashes, curly quotes and odd spaces to ASCII
+            (<code>apply-patch/src/seek_sequence.rs:1-112</code>). Under full access the model got <code>Exit code: 0 … Success.
+            Updated the following files:\nM hello.py</code>, and <code>--json</code> emitted a <code>file_change</code> item
+            (<code>kind: update</code>), started and then completed. The doc comment on <code>FileChange</code> says it "is emitted only as a completed event"
+            (<code>exec/src/exec_events.rs:117-118</code>; <a href="../register/#D95">D95</a>, class C). Under the defaults, as §04 showed, the same patch got
+            <code>approval request failed</code>.
+          </p>
+          <p>
+            A fallback model has no <code>apply_patch</code> tool, yet it can still patch. Every <code>exec_command</code> passes
+            through <code>intercept_apply_patch</code> first, which recognises an <code>apply_patch</code> invocation, a shell
+            heredoc included, and runs it through the same engine
+            (<code>core/src/tools/handlers/unified_exec/exec_command.rs:229-248</code>). On <code>mock-model</code> a heredoc
+            changed <code>hello.py</code>; <code>--json</code> called it a <code>file_change</code>, not a
+            <code>command_execution</code>, and the model got two headers stacked (run <code>codex-cli-shellpatch-fallback</code>):
+          </p>
+<pre><code>"Wall time: 0.0000 seconds\nOutput:\nExit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM hello.py\n"</code></pre>
+          <p>
+            A tool that counts commands from <code>--json</code> undercounts (<a href="../register/#D114">D114</a>, class D). The
+            interception also rescues the generic prompt. It tells fallback models to "Use the `apply_patch` tool to edit files",
+            in the argument shape of a <code>shell</code> tool that no longer exists, <code>{"command":["apply_patch", …]}</code>
+            (<code>models-manager/prompt.md:132</code>). The fallback's only shell tool is <code>exec_command</code>, with a
+            <code>cmd</code> string (<a href="../register/#D98">D98</a>, class C, unchanged on <code>main</code>).
+          </p>
+
+          <h3>Gemini CLI: search and replace, with a cascade</h3>
+          <p>
+            <code>replace</code> takes <code>file_path</code>, <code>instruction</code>, <code>old_string</code> and
+            <code>new_string</code>, plus <code>allow_multiple</code>; by default exactly one occurrence must match. At 4,222 B it
+            is the largest core declaration. Matching cascades: exact, then "flexible" (each line compared whitespace-trimmed),
+            then regex, then fuzzy recovery, which is on (<code>ENABLE_FUZZY_MATCH_RECOVERY = true</code>,
+            <code>packages/core/src/tools/edit.ts:71</code>, <code>:306-357</code>) <span class="src">from the code</span>. Each
+            strategy that succeeds is logged as a telemetry event. With
+            <code>--approval-mode auto_edit</code>, which adds <code>replace</code>, <code>write_file</code> and
+            <code>web_fetch</code> to the default 8 tools but still no shell, the task took three requests: read
+            <code>hello.py</code>, replace, answer. The
+            call and its result <span class="recon">measured against a mock</span> (run <code>gemini-cli-edit</code>, path
+            shortened):
+          </p>
+<pre><code>{"functionCall": {"name": "replace", "args": {"file_path": "hello.py", "instruction": "Make greet return an f-string instead of string concatenation.", "old_string": "    return \"Hello, \" + name", "new_string": "    return f\"Hello, {name}\""}}}
+{"functionResponse": {"name": "replace", "response": {"output": "Successfully modified file: …/work/hello.py (1 replacements). Here is the updated code:\ndef greet(name):\n    return f\"Hello, {name}\"\n\n\nif __name__ == \"__main__\":\n    print(greet(\"world\"))\n"}}}</code></pre>
+          <p>
+            The snippet is five lines of context either side, sent "so that the agent can avoid the need to spend a turn doing a
+            verification read" (<code>edit.ts:1084-1085</code>); for a six-line file it is the whole file. A miss comes back under
+            an <code>error</code> key instead of <code>output</code>, with a hint to re-read the file, and headless mode prints <code>Error executing tool replace: …</code> on
+            stderr. A wrong-quote
+            <code>old_string</code> cost two requests and left the file unchanged.
+          </p>
+          <p>
+            The <code>instruction</code> argument exists for an LLM fixer that retries failed edits, and
+            <code>tools.disableLLMCorrection</code> defaults to true, so out of the box a miss simply fails; JSON and <code>.ipynb</code> files never get
+            the correction. Switched on, the same miss made four JSON-mode calls, temperature 0, each asking for a
+            <code>search</code>, <code>replace</code>, <code>explanation</code> and <code>noChangesRequired</code> object, to <code>gemini-3-flash-preview</code> rather than the session model,
+            and the run took 43.4 s instead of about 3 s, because the mock's replies were not JSON and were retried
+            (Figure {{fig-p4-edit-paths}}).
+          </p>
+
+          <h3>No undo headless</h3>
+          <p>
+            Neither harness keeps a safety copy of a headless edit. Codex removed its ghost snapshots, and undo with them, on
+            2026-04-27 (<a href="../register/#D130">D130</a>, class E). Gemini CLI has checkpointing, a shadow git repository
+            under <code>~/.gemini/history/&lt;project&gt;</code> that commits the whole tree as "Snapshot for &lt;tool&gt;", but it is off by default, and snapshots are taken only for edits
+            that reach <code>AwaitingApproval</code> in the interactive UI or the A2A server. A <code>-p</code> run, or any
+            auto-approved edit, never checkpoints (<a href="../register/#D127">D127</a>, class D). In both, the undo is your own
+            <code>git</code>.
+          </p>
+
+          <figure class="figure" id="fig-p4-edit-paths">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Two pipelines for "make greet return an f-string"</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 680 320" style="min-width: 680px" role="img" aria-label="Codex: a custom tool call carries raw patch text, constrained by a 19-line Lark grammar; the engine seeks each hunk in four passes, exact, trailing whitespace, trimmed, Unicode-folded, and returns Success, M hello.py. Fallback models send an exec_command with an apply_patch heredoc; intercept_apply_patch feeds it to the same engine, and --json reports a file_change with a doubled header. Gemini: replace with file_path, instruction, old_string and new_string goes through exact, flexible, regex and fuzzy matching; a match returns a success message with a context snippet, a miss returns an error key. A dotted box: the LLM fixer is off by default; when on it made four calls to gemini-3-flash-preview, 43.4 seconds here.">
+                <defs>
+                  <marker id="fig-p4-edit-paths-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                </defs>
+                <text class="svg-lane" x="20" y="22">CODEX · apply_patch (custom tool)</text>
+                <g fill="#ffffff" stroke="#252525" stroke-width="1">
+                  <rect x="20" y="34" width="145" height="52" rx="4"/>
+                  <rect x="185" y="34" width="145" height="52" rx="4"/>
+                  <rect x="350" y="34" width="165" height="52" rx="4"/>
+                  <rect x="20" y="104" width="145" height="40" rx="4"/>
+                  <rect x="185" y="104" width="155" height="40" rx="4"/>
+                </g>
+                <rect x="535" y="34" width="125" height="52" rx="4" fill="#dfede5" stroke="#367f59" stroke-width="1"/>
+                <g class="svg-step">
+                  <text x="30" y="54">custom tool call</text>
+                  <text x="195" y="54">Lark grammar</text>
+                  <text x="360" y="54">4 seek passes</text>
+                  <text x="545" y="54">Success. Updated</text>
+                  <text x="30" y="121">exec_command</text>
+                  <text x="195" y="121">interception</text>
+                </g>
+                <g class="svg-sub">
+                  <text x="30" y="72">raw patch text</text>
+                  <text x="195" y="72">19 lines</text>
+                  <text x="360" y="70">exact, trailing ws,</text>
+                  <text x="360" y="83">trimmed, Unicode</text>
+                  <text x="545" y="72">M hello.py</text>
+                  <text x="30" y="137">apply_patch heredoc</text>
+                  <text x="195" y="137">intercept_apply_patch</text>
+                </g>
+                <g class="svg-note">
+                  <text x="358" y="122">fallback models: no apply_patch tool;</text>
+                  <text x="358" y="137">--json says file_change, header doubled</text>
+                </g>
+                <g stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p4-edit-paths-k)">
+                  <line x1="165" y1="60" x2="183" y2="60"/>
+                  <line x1="330" y1="60" x2="348" y2="60"/>
+                  <line x1="515" y1="60" x2="533" y2="60"/>
+                  <line x1="165" y1="124" x2="183" y2="124"/>
+                  <polyline points="340,112 350,112 350,96 380,96 380,88"/>
+                </g>
+                <line x1="20" y1="162" x2="660" y2="162" stroke="#deded9"/>
+                <text class="svg-lane" x="20" y="184">GEMINI CLI · replace (function tool)</text>
+                <g fill="#ffffff" stroke="#252525" stroke-width="1">
+                  <rect x="20" y="196" width="165" height="56" rx="4"/>
+                  <rect x="205" y="196" width="165" height="56" rx="4"/>
+                </g>
+                <rect x="390" y="196" width="270" height="56" rx="4" fill="#dfede5" stroke="#367f59" stroke-width="1"/>
+                <rect x="390" y="266" width="270" height="44" rx="4" fill="#f3dfdc" stroke="#ad4b43" stroke-width="1"/>
+                <rect x="20" y="266" width="350" height="44" rx="4" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1.2" stroke-dasharray="3 3"/>
+                <g class="svg-step">
+                  <text x="30" y="215">replace(file_path,</text>
+                  <text x="215" y="215">match cascade</text>
+                  <text x="400" y="215">output: Successfully modified</text>
+                  <text x="400" y="285">error key, file unchanged</text>
+                  <text x="30" y="285">LLM fixer: off by default</text>
+                </g>
+                <g class="svg-sub">
+                  <text x="30" y="230">instruction, old_string,</text>
+                  <text x="30" y="244">new_string)</text>
+                  <text x="215" y="233">exact, flexible,</text>
+                  <text x="215" y="246">regex, fuzzy</text>
+                  <text x="400" y="232">file … Here is the updated code:</text>
+                  <text x="400" y="246">+ 5 lines of context each side</text>
+                  <text x="400" y="301">hint: re-read the file</text>
+                  <text x="30" y="301">when on: 4 calls to gemini-3-flash-preview, 43.4 s</text>
+                </g>
+                <g stroke="#252525" stroke-width="2" fill="none" marker-end="url(#fig-p4-edit-paths-k)">
+                  <line x1="185" y1="224" x2="203" y2="224"/>
+                  <line x1="370" y1="216" x2="388" y2="216"/>
+                  <polyline points="360,252 360,258 380,258 380,280 388,280"/>
+                </g>
+                <line x1="390" y1="296" x2="372" y2="296" stroke="#252525" stroke-width="1.4" stroke-dasharray="4 3"/>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Codex validates the shape of an edit before it runs and is lenient about where it lands; Gemini is lenient about the
+              match and leaves recovery to a second model that is switched off. Mechanism <span class="src">from the code</span>
+              (<code>apply-patch/src/seek_sequence.rs</code>, <code>apply-patch/src/invocation.rs</code>,
+              <code>packages/core/src/tools/edit.ts</code>); results <span class="recon">measured against a mock</span> (runs
+              <code>codex-cli-edit-gpt55-dfa</code>, <code>codex-cli-shellpatch-fallback</code>, <code>gemini-cli-edit</code>,
+              <code>gemini-cli-edit-miss</code>, <code>gemini-cli-edit-fixer</code>).
+            </p>
+          </figure>

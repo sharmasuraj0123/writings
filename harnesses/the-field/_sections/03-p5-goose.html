@@ -1,0 +1,238 @@
+          <h2 id="p5-goose"><span class="secnum">{{S}}</span>Goose: a state machine that rebuilds every request</h2>
+          <p>
+            Goose began at Block in August 2024 and now lives at <code>aaif-goose/goose</code>, given to the Linux Foundation's
+            Agentic AI Foundation (<a href="../landscape/#p1-lineage">Part 1</a> has the dates). Its own system prompt now says
+            goose was "created by AAIF (Agentic AI Foundation)" (<code>crates/goose/src/prompts/system.md:1</code>). v1.63.0 is a
+            Rust workspace of 15 crates, 253,925 non-blank lines outside test files, with an Electron desktop app of 64,606
+            lines of TypeScript beside it <span class="recon">measured here</span>
+            (<code>lab/results/crush-goose/goose-loc.tsv</code>). Goose sends about a third of Crush's bytes. The difference is
+            in how it gets there: it rebuilds every request from saved state.
+          </p>
+
+          <h3>Four requests, no file reader</h3>
+          <p>
+            <code>goose run --no-session -t "Read README.md and summarize it."</code> made four requests to the mock
+            <span class="recon">measured against a mock</span>. The first is a session-naming call ("Generate a short title
+            (four words or less)…", 1,937 B, no tools). The second is <code>GET /v1/models</code>: Goose probes the endpoint for
+            a llama.cpp or Ollama-style context size before falling back to the models.dev catalog and then to 128,000 tokens
+            (<code>crates/oi-kit-provider-types/src/context_limit.rs:54-86</code>). Setting <code>GOOSE_CONTEXT_LIMIT</code>
+            skips the probe (<a href="../register/#D170">D170</a>, class D). Then come two agent turns of 17,915 B and
+            18,224 B. Goose sends no <code>User-Agent</code> header to the model endpoint.
+          </p>
+          <p>
+            None of the 17 tools reads a file. The developer extension's instructions say so directly: "Then use cat or sed to
+            gather the context you need, always reading before editing"
+            (<code>crates/goose/src/agents/platform_extensions/developer/mod.rs:69</code>). The lab forced the realistic path
+            with <code>--pick '^shell$'</code>. Run <code>crush-goose-goose-shell</code>, request #4, the three messages after the
+            system prompt:
+          </p>
+<pre><code>user: "Read README.md and summarize it.\n&lt;turn-context&gt;\n&lt;current-time&gt;2026-12-14 23:28:00 +00:00&lt;/current-time&gt;\n&lt;working-directory&gt;…/crush-goose-goose-shell/work&lt;/working-directory&gt;\n&lt;/turn-context&gt;"
+{"role":"assistant","content":null,"tool_calls":[{"id":"call_mock1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"cat README.md\"}"}}]}
+{"role":"tool","content":"# fixture\n\nA tiny repository used to probe coding-agent harnesses against a mock model.","tool_call_id":"call_mock1"}</code></pre>
+          <p>
+            Time and working directory ride in a <code>&lt;turn-context&gt;</code> block appended to the user's message, not in
+            the system prompt, and the block is skipped for models with less than 32,000 tokens of context. The tool result is
+            the bare file text. The <code>shell</code> description promises it "Returns an object with stdout and stderr as
+            separate" fields (<code>developer/mod.rs:147</code>); the split object exists only as MCP
+            <code>structured_content</code>, which the model never sees (<a href="../register/#D143">D143</a>, class C, not
+            re-checked on <code>main</code>).
+          </p>
+          <p>
+            The tools are no longer MCP servers either. Since February 2026 the developer tools are in-process "platform
+            extensions"; two commits that month simplified the editor "to be more like pi" and moved the developer extension
+            out of the <code>goose-mcp</code> crate (<a href="../register/#D180">D180</a>, class E). The system prompt is rebuilt
+            for every request: a short <code>system.md</code>, then one section per active extension, sorted by name because "Stable tool ordering is
+            important for multi session prompt caching" (<code>crates/goose/src/agents/prompt_manager.rs:113-114</code>), then <code>AGENTS.md</code> under <code>### Project Hints</code>. Goose reads
+            <code>.goosehints</code> and <code>AGENTS.md</code> by default, not <code>CLAUDE.md</code> or <code>GEMINI.md</code>.
+            Since v1.63.0, hint files from subdirectories that the model's tool calls touch arrive inside tool results instead
+            of the system prompt, so the system prompt and its cache stay the same (<a href="../register/#D184">D184</a>, class E).
+          </p>
+
+          <h3>The loop is a pipeline of operations</h3>
+          <p>
+            Since 7 August 2026 the loop is a re-entrant state machine (<a href="../register/#D182">D182</a>, class E).
+            <code>crates/oi-kit-agent/src/machine.rs:257-271</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>    pub async fn run&lt;R&gt;(&amp;self, runtime: &amp;R, session_id: &amp;str, emit: &amp;Emitter) -&gt; Result&lt;S&gt;
+    where
+        R: SessionLoader&lt;S&gt; + EffectHandler&lt;S, E&gt;,
+    {
+        loop {
+            let session = runtime.load(session_id).await?;
+            let mut result = self.step(&amp;session, emit).await?;
+            self.apply(runtime, &amp;session, &amp;mut result.effects, emit)
+                .await?;
+            match result.status {
+                RunStatus::Continuing =&gt; {}
+                RunStatus::Yielded | RunStatus::Cancelled =&gt; break,
+            }
+        }
+        self.finalize(runtime, session_id, emit).await</code></pre>
+          <p>
+            Every pass reloads the persisted session. A <code>step</code> walks an ordered list and applies the first operation
+            that reports <code>Applied</code>, persisting its effects. Only when none applies does the last step call the model.
+            Figure {{fig-p5-goose-pipeline}} lays out the default list: a slash-command step, then 25 operations, then inference
+            (<code>crates/goose/src/agents/state_machine_builder.rs:104-257</code>). Compaction sits early on purpose, "so it
+            harvests the in-band summary before tool execution".
+          </p>
+
+          <figure class="figure" id="fig-p5-goose-pipeline">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Goose's state machine: 25 operations ahead of the model, and the read task in four passes</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 700 436" style="min-width: 700px" role="img" aria-label="Twenty-eight boxes in four rows of seven, in order: slash command; 1 bang-shell; context relevance, opt-in, dashed; 2 compaction; 3 final output; 4 tool approval; 5 skills; 6 recipe; 7 platform extensions; 8 subdirectory hints; 9 MCP prompts; 10 expired tools; 11 extension, which runs tools; 12 tool deferral; 13 unhandled tool calls; 14 subagents; 15 steer queue; 16 tool-pair compaction; 17 doctor; 18 project; 19 retry; 20 empty response; 21 thinking recovery; 22 stop hook; 23 exit-on-error; 24 max turns; 25 status; and Inference, the model call. Below, the read task in four passes: pass 1, nothing applies, inference returns a shell call; pass 2, tool approval allows it in auto mode; pass 3, extension runs cat README.md; pass 4, nothing applies, inference returns text and the step yields.">
+                <text class="svg-lane" x="10" y="22">EVERY PASS</text>
+                <text class="svg-note" x="10" y="40">load the persisted session · apply the first operation that reports Applied and persist its effects ·</text>
+                <text class="svg-note" x="10" y="55">if none applies, call the model · stop when a step yields</text>
+                <g fill="none" stroke="#252525" stroke-width="2.2">
+                  <line x1="10" y1="90" x2="690" y2="90"/>
+                  <path d="M690,90 h5 V125 H5 V156 h5"/>
+                  <line x1="10" y1="156" x2="690" y2="156"/>
+                  <path d="M690,156 h5 V191 H5 V222 h5"/>
+                  <line x1="10" y1="222" x2="690" y2="222"/>
+                  <path d="M690,222 h5 V257 H5 V288 h5"/>
+                  <line x1="10" y1="288" x2="690" y2="288"/>
+                </g>
+                <g fill="#ffffff" stroke="#b8b8b1" stroke-width="0.9">
+                  <rect x="10" y="70" width="92" height="40"/>
+                  <rect x="108" y="70" width="92" height="40"/>
+                  <rect x="206" y="70" width="92" height="40" stroke-dasharray="4 3"/>
+                  <rect x="304" y="70" width="92" height="40"/>
+                  <rect x="402" y="70" width="92" height="40"/>
+                  <rect x="500" y="70" width="92" height="40" fill="#f7e3c8" stroke="#d98226"/>
+                  <rect x="598" y="70" width="92" height="40"/>
+                  <rect x="10" y="136" width="92" height="40"/>
+                  <rect x="108" y="136" width="92" height="40"/>
+                  <rect x="206" y="136" width="92" height="40"/>
+                  <rect x="304" y="136" width="92" height="40"/>
+                  <rect x="402" y="136" width="92" height="40"/>
+                  <rect x="500" y="136" width="92" height="40" fill="#f7e3c8" stroke="#d98226"/>
+                  <rect x="598" y="136" width="92" height="40"/>
+                  <rect x="10" y="202" width="92" height="40"/>
+                  <rect x="108" y="202" width="92" height="40"/>
+                  <rect x="206" y="202" width="92" height="40"/>
+                  <rect x="304" y="202" width="92" height="40"/>
+                  <rect x="402" y="202" width="92" height="40"/>
+                  <rect x="500" y="202" width="92" height="40"/>
+                  <rect x="598" y="202" width="92" height="40"/>
+                  <rect x="10" y="268" width="92" height="40"/>
+                  <rect x="108" y="268" width="92" height="40"/>
+                  <rect x="206" y="268" width="92" height="40"/>
+                  <rect x="304" y="268" width="92" height="40"/>
+                  <rect x="402" y="268" width="92" height="40"/>
+                  <rect x="500" y="268" width="92" height="40"/>
+                  <rect x="598" y="268" width="92" height="40" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.6"/>
+                </g>
+                <g class="svg-sub">
+                  <text x="16" y="87">slash</text><text x="16" y="101">command</text>
+                  <text x="114" y="87">1 bang-shell</text>
+                  <text x="212" y="87">ctx relevance</text><text x="212" y="101">opt-in</text>
+                  <text x="310" y="87">2 compaction</text>
+                  <text x="408" y="87">3 final</text><text x="408" y="101">output</text>
+                  <text x="506" y="87">4 tool</text><text x="506" y="101">approval</text>
+                  <text x="604" y="87">5 skills</text>
+                  <text x="16" y="153">6 recipe</text>
+                  <text x="114" y="153">7 platform</text><text x="114" y="167">extensions</text>
+                  <text x="212" y="153">8 subdir</text><text x="212" y="167">hints</text>
+                  <text x="310" y="153">9 MCP</text><text x="310" y="167">prompts</text>
+                  <text x="408" y="153">10 expired</text><text x="408" y="167">tools</text>
+                  <text x="506" y="153">11 extension</text><text x="506" y="167">runs tools</text>
+                  <text x="604" y="153">12 tool</text><text x="604" y="167">deferral</text>
+                  <text x="16" y="219">13 unhandled</text><text x="16" y="233">tool calls</text>
+                  <text x="114" y="219">14 subagents</text><text x="114" y="233">max 5</text>
+                  <text x="212" y="219">15 steer</text><text x="212" y="233">queue</text>
+                  <text x="310" y="219">16 tool-pair</text><text x="310" y="233">compaction</text>
+                  <text x="408" y="219">17 doctor</text>
+                  <text x="506" y="219">18 project</text>
+                  <text x="604" y="219">19 retry</text>
+                  <text x="16" y="285">20 empty</text><text x="16" y="299">response</text>
+                  <text x="114" y="285">21 thinking</text><text x="114" y="299">recovery</text>
+                  <text x="212" y="285">22 stop hook</text>
+                  <text x="310" y="285">23 exit-on-</text><text x="310" y="299">error</text>
+                  <text x="408" y="285">24 max turns</text><text x="408" y="299">1,000</text>
+                  <text x="506" y="285">25 status</text>
+                </g>
+                <text class="svg-step" x="604" y="286">Inference</text>
+                <text class="svg-sub" x="604" y="300">model call</text>
+                <g fill="#ffffff" stroke="#d98226" stroke-width="1">
+                  <circle cx="582" cy="99" r="7.5"/>
+                  <circle cx="582" cy="165" r="7.5"/>
+                </g>
+                <g class="svg-sub" text-anchor="middle">
+                  <text x="582" y="103">2</text>
+                  <text x="582" y="169">3</text>
+                </g>
+                <g fill="#ffffff" stroke="#3c6f97" stroke-width="1">
+                  <circle cx="632" cy="322" r="7.5"/>
+                  <circle cx="652" cy="322" r="7.5"/>
+                </g>
+                <g class="svg-sub" text-anchor="middle">
+                  <text x="632" y="326">1</text>
+                  <text x="652" y="326">4</text>
+                </g>
+                <text class="svg-lane" x="10" y="342">THE READ TASK, PASS BY PASS</text>
+                <g class="svg-sub">
+                  <text x="10" y="362">pass 1  nothing applies → Inference: the model asks for shell {"command":"cat README.md"}</text>
+                  <text x="10" y="380">pass 2  4 tool approval applies: auto mode allows the call</text>
+                  <text x="10" y="398">pass 3  11 extension applies: runs cat README.md, stores the tool result</text>
+                  <text x="10" y="416">pass 4  nothing applies → Inference: a text reply; the step yields and run() ends</text>
+                </g>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              A turn is a series of passes over one list, and the model is called only when no operation has work to do. Each
+              pass starts from what is on disk, so a crash or a resumed session re-enters the same loop. Order and names
+              <span class="src">from the code</span> (<code>state_machine_builder.rs:71-86</code>, <code>:104-257</code>); the
+              dashed operation is added only with <code>GOOSE_CONTEXT_RELEVANCE_SHADOW=true</code>. The four passes are
+              <span class="recon">reconstruction</span> from the code, consistent with the two agent requests the mock saw.
+            </p>
+          </figure>
+
+          <h3>Approval, compaction and what stays on disk</h3>
+          <p>
+            <code>edit</code> takes <code>path</code>, <code>before</code> and <code>after</code>, and the text must match exactly
+            once, or the model gets "Found N matches. Please provide more context…". It has no read-before-edit check, the
+            opposite of Crush (<a href="../register/#D172">D172</a>). On the hello.py task it applied on the first call and
+            answered "Edited hello.py (1 lines -&gt; 1 lines)", four requests in all.
+          </p>
+          <p>
+            It ran unasked because the default mode is <code>auto</code>, "Automatically approve tool calls". The other modes are
+            <code>approve</code> and <code>smart_approve</code>, and a headless run in either one stops at the first call that
+            needs approval. <code>crates/goose-cli/src/session/mod.rs:1435-1437</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>                                            "Tool approval required in non-interactive mode with GooseMode::{goose_mode}. \
+                                             This is an invalid configuration — Approve/SmartApprove modes require an \
+                                             interactive terminal. Use GooseMode::Auto for headless sessions."</code></pre>
+          <p>
+            With <code>GOOSE_MODE=approve</code> the lab run exited 1 after three requests and <code>hello.py</code> stayed
+            unchanged <span class="recon">measured against a mock</span>. Goose has no headless mode that asks: it approves
+            everything or refuses to run (<a href="../register/#D154">D154</a>, class D, not re-checked on <code>main</code>).
+            Where Crush fails open, Goose fails closed. The old <code>chat</code> mode was removed on 16 November 2026, and the
+            string <code>chat</code> now loads as <code>approve</code>, which makes a headless run fail
+            (<a href="../register/#D181">D181</a>, class E). Prompt-injection detection is one of five inspectors on every tool
+            batch, and it is off unless <code>SECURITY_PROMPT_ENABLED</code> is set.
+          </p>
+          <p>
+            Goose compacts at 80 % of the context limit, never later than 225,000 tokens. By default the compaction request
+            rides the normal inference step with the tools still attached. With <code>GOOSE_CONTEXT_LIMIT=5000</code> the lab saw
+            a 21,562 B in-band request asking for a JSON summary, then history rebuilt as the summary, an assistant note "Your
+            context was compacted…", and the original prompt (<span class="recon">measured against a mock</span>, run <code>crush-goose-goose-compact</code>).
+          </p>
+          <p>
+            <code>--no-session</code> is documented as "Run without storing a session file", yet it stores a <code>Hidden</code>
+            session holding the whole conversation in <code>sessions.db</code> (<a href="../register/#D142">D142</a>, class C).
+            The last ten full requests and responses stay in <code>~/.local/state/goose/logs/llm_request.*.jsonl</code>, mode
+            0600 (<a href="../register/#D167">D167</a>, class D). Every start makes a conditional request for the 7 MB
+            models.dev catalog, a full download in a fresh HOME (<a href="../register/#D18">D18</a>, class D). Parsing the cached
+            copy is why <code>goose --version</code> took a median 0.327 s with the catalog cached and 0.019 s in a fresh HOME
+            (n = 5 each) <span class="recon">measured here</span>. A full mock turn took a median 0.635 s (0.628–0.688 s, n = 5) at
+            166 MiB peak memory <span class="recon">measured against a mock</span>.
+          </p>
+          <p>
+            Goose also drives other agents. It registers 34 providers in code and 57 declarative ones, and several are coding
+            agents run as subprocesses or over ACP: Claude Code, Codex, Gemini CLI, Cursor Agent, Amp, Copilot and Pi. The Pi
+            provider's documentation constant points at <code>github.com/anthropics/pi</code>, which returns 404
+            <span class="src">from the web</span> (GitHub API, 14 December 2026; <a href="../register/#D144">D144</a>, class C). The desktop app itself talks to the agent over ACP.
+          </p>

@@ -1,0 +1,235 @@
+          <h2 id="p4-same-task"><span class="secnum">{{S}}</span>One task, two first requests</h2>
+          <p>
+            The running example is "Read README.md and summarize it." in a small fixture repository with
+            <code>README.md</code>, <code>hello.py</code> and four marker files: <code>AGENTS.md</code>, <code>CLAUDE.md</code>,
+            <code>GEMINI.md</code> and <code>CONVENTIONS.md</code>. Codex ran it as <code>codex exec</code> with a custom provider
+            pointing at the mock; Gemini CLI as <code>gemini -p … -m mock-model</code> with the base URL pointing at the mock.
+            Both cost two model requests and nothing else: no title call, no token count, no model-list fetch
+            <span class="recon">measured against a mock</span>. Request #1 is about 41 kB in each, 41,666 B for Codex and
+            40,879 B for Gemini; Part 6's side-by-side runs, from other run directories, measured 41,721 B and 40,957 B. The totals match; where the bytes sit does not (Figure {{fig-p4-first-request}}).
+          </p>
+
+          <h3>Codex: developer messages, and AGENTS.md as the user</h3>
+          <p>
+            Codex speaks one wire protocol, the OpenAI Responses API. Its <code>WireApi</code> enum has a single variant, and
+            <code>wire_api = "chat"</code> in a provider block is a config error (<code>model-provider-info/src/lib.rs:114</code>,
+            <code>:119-148</code>) <span class="src">from the code</span>. Chat Completions support was deleted on 2026-02-03
+            (<a href="../register/#D128">D128</a>, class E). The body has no <code>instructions</code> key at all. Everything
+            travels in <code>input</code>. The mock's request log, summarised by <code>lab/mock/summarize.py</code>, then the first
+            request's input parts in bytes <span class="recon">measured against a mock</span> (run <code>codex-cli-read</code>):
+          </p>
+<pre><code>#1   POST responses    model=mock-model stream=True bytes=41666 msgs=4 tools=8 sys=21631B/4506t toolsjson=16738B/3457t markers=AGENTS.md
+      tools: exec_command, write_stdin, message_user, view_image, list_agent_models, multi_agent_v1, goals, web_search
+#2   POST responses    model=mock-model stream=True bytes=41984 msgs=6 tools=8 sys=21631B/4506t toolsjson=16738B/3457t markers=AGENTS.md
+
+0 developer 0 17119  base instructions (prompt.md minus the planning blocks)
+1 developer 0   627  &lt;skills_instructions&gt;: 4 system skills, name + path only
+1 developer 1  3882  &lt;permissions instructions&gt;: read-only sandbox + on-request escalation text
+2 user      0   228  # AGENTS.md instructions for .../work  (AGENTS-MARKER-7f3a)
+2 user      1   503  &lt;environment_context&gt;: cwd, shell, date, tz, permission profile
+3 user      0    32  Read README.md and summarize it.</code></pre>
+          <p>
+            The three developer parts add up to 21,628 B, 4,506 stand-in tokens (o200k counts, not OpenAI's tokenizer). The base
+            prompt is the generic <code>models-manager/prompt.md</code> (20,903 B) with its planning sections cut out, because the
+            <code>update_plan</code> checklist is off by default (<a href="../register/#D133">D133</a>, class E). It opens "You
+            are a coding agent running in the Codex CLI". The permissions text tells the model it is in a read-only sandbox and
+            how to ask for escalation.
+          </p>
+          <p>
+            Of the four marker files, only <code>AGENTS.md</code> arrives, wrapped as <code># AGENTS.md instructions for
+            &lt;dir&gt;</code> plus <code>&lt;INSTRUCTIONS&gt;…&lt;/INSTRUCTIONS&gt;</code>. It travels in a <em>user</em>-role
+            message. The base prompt says otherwise, <code>models-manager/prompt.md:27</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>- The contents of the AGENTS.md file at the root of the repo and any directories from the CWD up to the root are included with the developer message and don't need to be re-read.</code></pre>
+          <p>
+            That is doc drift inside the prompt itself (<a href="../register/#D97">D97</a>, class C). The
+            <code>&lt;environment_context&gt;</code> block beside it gives cwd, shell, date, timezone and the effective file-system
+            profile as XML: in this run <code>restricted</code>, read access to <code>:root</code>. Body keys include
+            <code>store: false</code>, <code>parallel_tool_calls: true</code> and a <code>prompt_cache_key</code> equal to the
+            thread id; headers include <code>originator: codex_exec</code> and an <code>x-codex-turn-metadata</code> blob that
+            identifies the installation (§08).
+          </p>
+          <p>
+            The eight tool entries hide thirteen callable functions. Codex uses the Responses API's <code>namespace</code> tool
+            type: <code>message_user</code> wraps <code>request_user_input</code>, <code>multi_agent_v1</code> wraps five
+            sub-agent functions, and <code>goals</code> three. <code>multi_agent_v1</code> alone is 53 % of the tool JSON, 9,166
+            of 17,263 B re-serialised (<a href="../register/#D115">D115</a>, class D). There is no file-read tool. The mock's
+            default probe calls the first tool whose name matches <code>read</code> or <code>view</code>, so it called
+            <code>view_image</code> on <code>README.md</code>; Codex logged "unable to process image" and ended the turn normally.
+            A Codex fallback model reads with the shell. Scripted to call <code>exec_command</code> under full access (§04), the
+            tool result is plain text under a five-line header (run <code>codex-cli-exec-dfa</code>, request #2):
+          </p>
+<pre><code>{"type": "function_call", "name": "exec_command", "arguments": "{\"cmd\": \"cat README.md\"}", "call_id": "call_mock1", …}
+{"type": "function_call_output", "call_id": "call_mock1", "output": "Chunk ID: 304cbe\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 22\nOutput:\n# fixture\n\nA tiny repository used to probe coding-agent harnesses against a mock model.\n"}</code></pre>
+
+          <h3>Gemini: a 32 kB system instruction and a session context</h3>
+          <p>
+            Gemini CLI posts to <code>/v1beta/models/mock-model:streamGenerateContent?alt=sse</code> with a
+            <code>systemInstruction</code>, one <code>functionDeclarations</code> array and a <code>generationConfig</code> of
+            temperature 1, topP 0.95, topK 64 and <code>includeThoughts: true</code> <span class="recon">measured against a
+            mock</span> (run <code>gemini-cli-read</code>):
+          </p>
+<pre><code>#1   POST gemini       bytes=40879 msgs=1 tools=8 sys=32101B toolsjson=6939B markers=GEMINI.md
+      tools: update_topic, list_directory, read_file, grep_search, glob, google_web_search, enter_plan_mode, invoke_agent
+#2   POST gemini       bytes=41281 msgs=3 tools=8 sys=32101B toolsjson=6939B markers=GEMINI.md</code></pre>
+          <p>
+            The system instruction is 32,101 B, 6,526 stand-in tokens, and it is assembled in code for each run, not loaded from a
+            file. <code>getCoreSystemPrompt</code> concatenates a preamble, core mandates, sub-agents, skills, workflows,
+            operational guidelines, sandbox and git sections (<code>packages/core/src/prompts/snippets.ts:136-181</code>)
+            <span class="src">from the code</span>. With <code>--yolo</code> it is 32,098 B; only the mode word in the first
+            sentence and the run's paths differ. The seven extra tools do not change the text.
+          </p>
+          <p>
+            That text describes a run the model is not given. The headless default offers 8 tools (§05 explains which and why),
+            yet the workflow text tells the model to act with <code>replace</code>, <code>write_file</code> and
+            <code>run_shell_command</code>, and the skills section lists two skills shipped inside the npm bundle, one of
+            them for users "migrating to Antigravity CLI", to be loaded with <code>activate_skill</code>. All
+            four tools are denied by policy in the same request, and no skill was installed
+            (<a href="../register/#D118">D118</a>, class D). The prompt can be replaced: <code>GEMINI_SYSTEM_MD</code> swaps in a
+            file, <code>GEMINI_WRITE_SYSTEM_MD</code> writes the final prompt to disk, and
+            <code>GEMINI_PROMPT_&lt;SECTION&gt;=0</code> drops a section (<code>packages/core/src/prompts/promptProvider.ts:110-133</code>).
+          </p>
+          <p>
+            The instruction file rides in the first user turn. Its first part is a 1,224-byte <code>&lt;session_context&gt;</code>
+            with the date, the OS, a temp directory, a directory tree and <code>GEMINI.md</code>; the prompt is the second part of
+            the same turn. <code>AGENTS.md</code>, <code>CLAUDE.md</code> and <code>CONVENTIONS.md</code> are absent. The tail of
+            that part, paths shortened:
+          </p>
+<pre><code>&lt;loaded_context&gt;
+&lt;project_context&gt;
+--- Context from: …/gemini-cli-read/work/GEMINI.md ---
+# Gemini notes
+
+GEMINI-MARKER-5d1e: this line exists so the probe can tell whether GEMINI.md was loaded.
+--- End of Context from: …/gemini-cli-read/work/GEMINI.md ---
+&lt;/project_context&gt;
+&lt;/loaded_context&gt;
+&lt;/session_context&gt;</code></pre>
+          <p>
+            Gemini reads with <code>read_file</code>. Request #2 replays the model's call with a harness-made id and a synthetic
+            <code>thoughtSignature</code>, because Gemini APIs reject replayed function calls without one
+            (<code>packages/core/src/core/geminiChat.ts:1527-1560</code>). The result is the raw file, with no line numbers and no
+            header unless the file is cut at 2,000 lines:
+          </p>
+<pre><code>{"parts": [{"functionCall": {"id": "read_file_1797290473228_0", "args": {"file_path": "README.md"}, "name": "read_file"}, "thoughtSignature": "skip_thought_signature_validator"}], "role": "model"}
+{"parts": [{"functionResponse": {"id": "read_file_1797290473228_0", "name": "read_file", "response": {"output": "# fixture\n\nA tiny repository used to probe coding-agent harnesses against a mock model.\n"}}}], "role": "user"}</code></pre>
+          <p>
+            The headless loop around those two requests is short. <code>runNonInteractive</code> is a plain
+            <code>while (true)</code>: stream one model turn, collect the tool calls, run them all through the scheduler, send the
+            function responses back as the next user message, and return as soon as a model turn has no tool calls
+            (<code>packages/cli/src/nonInteractiveCli.ts:358-411</code>) <span class="src">from the code</span>. Nothing else
+            bounds it: <code>model.maxSessionTurns</code> defaults to -1, unlimited. A second headless runner built on Google's
+            ADK sits behind an experimental flag that is off by default.
+          </p>
+          <p>
+            Both harnesses identify the installation on every request. Codex sends a persistent installation id in
+            <code>x-codex-turn-metadata</code> (<a href="../register/#D113">D113</a>, §08). Gemini sends
+            <code>User-Agent: GeminiCLI-tui/0.73.0/mock-model (linux; x64; terminal)</code> and, while usage statistics are on,
+            an <code>x-gemini-api-privileged-user-id</code> header holding a per-installation UUID, an identifier rather than a
+            session id.
+          </p>
+
+          <h3>Getting <code>-p</code> to reach a mock at all</h3>
+          <p>
+            The first Gemini attempt made no request. Six auth types exist, and when no setting names one,
+            <code>getAuthTypeFromEnv</code> picks it from the environment in a fixed order,
+            <code>packages/core/src/core/contentGenerator.ts:80-92</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>export function getAuthTypeFromEnv(): AuthType | undefined {
+  if (process.env['GOOGLE_GENAI_USE_GCA'] === 'true') {
+    return AuthType.LOGIN_WITH_GOOGLE;
+  }
+  if (process.env['GOOGLE_GENAI_USE_VERTEXAI'] === 'true') {
+    return AuthType.USE_VERTEX_AI;
+  }
+  if (process.env['GOOGLE_GEMINI_BASE_URL']) {
+    return AuthType.GATEWAY;
+  }
+  if (process.env['GEMINI_API_KEY']) {
+    return AuthType.USE_GEMINI;
+  }</code></pre>
+          <p>
+            A base URL beats an API key and yields <code>gateway</code>, a type added for ACP clients. Headless mode then runs
+            <code>validateAuthMethod</code>, which does not accept it: exit 41, "Invalid auth method selected.", with a key
+            present (<a href="../register/#D117">D117</a>, class D). The lab pins <code>security.auth.selectedType:
+            "gemini-api-key"</code> in <code>settings.json</code>. Anyone pointing Gemini CLI at a proxy or gateway needs the
+            same line. How these two requests compare with eight other harnesses is
+            <a href="../side-by-side/#p6-what-they-send">Part 6, §02</a>.
+          </p>
+
+          <figure class="figure" id="fig-p4-first-request">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Request #1 of the read task in each harness, byte by byte</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 680 330" style="min-width: 680px" role="img" aria-label="Two stacked bars on one byte scale. Codex, 41,666 bytes: no instructions key; developer messages of 17,119, 627 and 3,882 bytes; a user message with AGENTS.md 228 bytes and environment context 503 bytes; the prompt 32 bytes; tools 16,738 bytes; the rest is JSON framing. Gemini, 40,879 bytes: systemInstruction 32,101 bytes; first user turn with session context 1,224 bytes holding GEMINI.md, then the prompt; tools 6,939 bytes. In both, the instruction file travels in the user role.">
+                <text class="svg-lane" x="20" y="22">CODEX CLI 0.177.4 · POST /v1/responses · 41,666 B</text>
+                <rect x="20" y="32" width="150" height="18" fill="#ffffff" stroke="#b8b8b1" stroke-width="0.9" stroke-dasharray="4 3"/>
+                <text class="svg-sub" x="28" y="45">no instructions key</text>
+                <rect x="20" y="58" width="261" height="28" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.8"/>
+                <rect x="281" y="58" width="10" height="28" fill="#c9dbe8" stroke="#3c6f97" stroke-width="0.8"/>
+                <rect x="291" y="58" width="59" height="28" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.8"/>
+                <rect x="350" y="58" width="4" height="28" fill="#d98226"/>
+                <rect x="354" y="58" width="8" height="28" fill="#dfede5" stroke="#367f59" stroke-width="0.8"/>
+                <rect x="362" y="58" width="2" height="28" fill="#367f59"/>
+                <rect x="364" y="58" width="255" height="28" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="619" y="58" width="39" height="28" fill="#deded9"/>
+                <text class="svg-sub" x="28" y="76">developer: base prompt 17,119</text>
+                <text class="svg-sub" x="372" y="76">tools 16,738 B</text>
+                <g stroke="#b8b8b1" stroke-width="0.8">
+                  <line x1="286" y1="86" x2="286" y2="104"/>
+                  <line x1="320" y1="86" x2="320" y2="124"/>
+                  <line x1="352" y1="86" x2="352" y2="144"/>
+                  <line x1="358" y1="86" x2="400" y2="104"/>
+                  <line x1="363" y1="86" x2="420" y2="124"/>
+                  <line x1="638" y1="86" x2="638" y2="104"/>
+                </g>
+                <text class="svg-sub" x="120" y="108">skills list 627 · developer</text>
+                <text class="svg-sub" x="148" y="128">permissions 3,882 · developer</text>
+                <text class="svg-sub" x="404" y="108">env context 503 · user</text>
+                <text class="svg-sub" x="424" y="128">prompt 32 · user</text>
+                <text class="svg-sub" x="612" y="117">framing</text>
+                <text class="svg-step" x="358" y="158">◆ AGENTS.md 228 B · user role</text>
+                <text class="svg-note" x="20" y="158">8 entries = 13 functions</text>
+                <line x1="20" y1="178" x2="660" y2="178" stroke="#deded9"/>
+                <text class="svg-lane" x="20" y="202">GEMINI CLI 0.73.0 · POST :streamGenerateContent · 40,879 B</text>
+                <rect x="20" y="214" width="489" height="28" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.8"/>
+                <rect x="509" y="214" width="19" height="28" fill="#dfede5" stroke="#367f59" stroke-width="0.8"/>
+                <rect x="519" y="214" width="4" height="28" fill="#d98226"/>
+                <rect x="528" y="214" width="2" height="28" fill="#367f59"/>
+                <rect x="530" y="214" width="106" height="28" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                <rect x="636" y="214" width="9" height="28" fill="#deded9"/>
+                <text class="svg-sub" x="28" y="232">systemInstruction 32,101 B, assembled per run</text>
+                <text class="svg-sub" x="538" y="232">tools 6,939</text>
+                <g stroke="#b8b8b1" stroke-width="0.8">
+                  <line x1="514" y1="242" x2="470" y2="262"/>
+                  <line x1="521" y1="242" x2="521" y2="282"/>
+                  <line x1="529" y1="242" x2="570" y2="262"/>
+                </g>
+                <text class="svg-sub" x="466" y="266" text-anchor="end">&lt;session_context&gt; 1,224 · user</text>
+                <text class="svg-sub" x="574" y="266">prompt · user</text>
+                <text class="svg-step" x="388" y="296">◆ GEMINI.md, inside it · user role</text>
+                <text class="svg-note" x="20" y="296">8 of 16 declarations</text>
+                <g class="svg-sub">
+                  <rect x="20" y="310" width="12" height="10" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.8"/>
+                  <text x="38" y="319">system / developer</text>
+                  <rect x="170" y="310" width="12" height="10" fill="#dfede5" stroke="#367f59" stroke-width="0.8"/>
+                  <text x="188" y="319">user role</text>
+                  <rect x="270" y="310" width="12" height="10" fill="#f7e3c8" stroke="#d98226" stroke-width="0.8"/>
+                  <text x="288" y="319">tool declarations</text>
+                  <rect x="420" y="310" width="12" height="10" fill="#deded9"/>
+                  <text x="438" y="319">JSON framing, ids</text>
+                </g>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The same task costs the same 41 kB, but Codex spends 40 % of it on tool schemas and Gemini 79 % on its system
+              instruction. Both put the instruction file in the user role, although Codex's prompt says the developer message.
+              One byte scale for both bars; slivers under 1 kB are drawn wider than scale. Values
+              <span class="recon">measured against a mock</span>: runs <code>codex-cli-read</code> and
+              <code>gemini-cli-read</code>, with <code>lab/results/codex-cli/req1-input*-part*.txt</code>; re-runs by the verifier
+              differed only by path length (+35 B and +50 B).
+            </p>
+          </figure>

@@ -1,0 +1,193 @@
+          <h2 id="p2-server"><span class="secnum">{{S}}</span>Every client is a client of a server</h2>
+          <p>
+            <code>opencode run "Read README.md and summarize it."</code> looks like a command that runs an agent. It does not. The
+            CLI finds a server and asks it for a turn. It has three ways to find one (<code>cli/src/commands/commands.ts:15-26</code>,
+            <code>cli/src/services/server-connection.ts:27-66</code>) <span class="src">from the code</span>. It can take an
+            explicit <code>--server URL</code>. With <code>--standalone</code>, or with the service disabled, it spawns a private
+            child. Otherwise it uses the managed background service. The interactive TUI autostarts that service and prints
+            "Starting background server...". <code>opencode run</code> only reuses a service that is already up; the comment at
+            <code>cli/src/commands/handlers/run.ts:9</code> says it "never leaves a new one running".
+          </p>
+          <p>
+            The private server is the same executable, started again. <code>cli/src/services/standalone.ts:17-33</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>function command(password: string, options: Options) {
+  const [executable, ...args] = options.command ?? [...selfCommand(), "serve"]
+  if (!executable) throw new Error("Failed to resolve standalone server command")
+  return ChildProcess.make(executable, [...args, "--stdio", "--port", "0"], {
+    cwd: startupDirectory,
+    // Explicit entry wins over anything inherited, so a user-exported
+    // OPENCODE_PASSWORD cannot shadow the child's lease credential.
+    env: { OPENCODE_PASSWORD: password },
+    extendEnv: true,
+    // The server treats EOF on this pipe as the end of its ownership lease.
+    // The OS closes it even when the TUI is killed before Effect finalizers run.
+    stdin: "pipe",
+    stderr: process.env.OPENCODE_PRINT_LOGS === "1" ? "inherit" : "ignore",
+    killSignal: "SIGTERM",
+    forceKillAfter: "3 seconds",
+  })
+}</code></pre>
+          <p>
+            The child binds <code>127.0.0.1</code> and always runs with a password. In <code>--stdio</code> mode it prints one
+            line, <code>{"url": …}</code>, and deletes the password variables from its own environment, so the tools it spawns
+            cannot inherit them (<code>cli/src/server-process.ts:72</code>, <code>:85-97</code>, <code>:226-233</code>). The CLI
+            then uses HTTP basic auth as user <code>opencode</code>, and the server compares SHA-256 digests in constant time
+            (<code>server/src/auth.ts:16-37</code>) <span class="src">from the code</span>. The lab's log shows the split
+            <span class="recon">measured against a mock</span>: two <code>cli starting</code> records, the second with the
+            arguments <code>serve --stdio --port 0</code>, then the database bootstrapping 75 migrations.
+          </p>
+
+          <h3>What a private server costs</h3>
+          <p>
+            Almost the whole cost of <code>opencode run</code> is that boot (<a href="../register/#D46">D46</a>, class D: current
+            design). With the fixture in <code>/tmp</code>, the catalog fetch off, no OpenRouter key and a warm shared HOME, the
+            read task took a median 2.17 s (1.91 to 4.78 s, n = 5; the cold first run 2.40 s), and the largest process peaked
+            near 300 MB <span class="recon">measured against a mock</span>
+            (<code>lab/results/opencode-runtime/timing.txt</code>). With the fixture under <code>/home/coder</code>, a fresh
+            database per run and the catalog fetched, the median was 3.75 s (3.30 to 4.80 s, n = 5;
+            <code>lab/results/opencode-agent/read-turn-timing.txt</code>). The mock answers in milliseconds. In one clean run the
+            first model request left at 2.02 s and shutdown began at 2.33 s (Figure {{fig-p2-turn-timeline}} in
+            <a href="#p2-first-request">§04</a>). <code>opencode --version</code>, which boots no server, takes a median 0.147 s
+            and 84 MB (n = 7) <span class="recon">measured here</span>. An idle <code>opencode serve</code> was ready in about 0.5 s and
+            held 171 to 199 MB. These are numbers from a 2-vCPU container under the conditions named, not typical figures.
+          </p>
+
+          <h3>The API is the interface</h3>
+          <p>
+            The server is one Effect <code>HttpApi</code> of 33 groups, with a generated OpenAPI document at
+            <code>/openapi.json</code>. The repository's rule is that the client SDK is regenerated from it, never hand-edited
+            (<code>server/src/routes.ts:258</code>; <code>AGENTS.md:1</code>) <span class="src">from the code</span>. Against the
+            mock, the live document is OpenAPI 3.1.0 and 571,048 bytes long. It lists 171 paths and 212 operations (93 GET, 76
+            POST, 24 DELETE, 10 PUT, 9 PATCH), 96 of them under <code>/api/experimental</code>, and 626 schemas
+            <span class="recon">measured against a mock</span> (<code>lab/results/opencode-runtime/openapi_summary.txt</code>).
+            Requests without the password get 401, <code>/openapi.json</code> included. Every non-API path serves the embedded web
+            app before authentication, so a browser gets the sign-in screen.
+          </p>
+          <p>
+            Driving the running example over HTTP takes three calls: <code>POST /api/session</code>, <code>POST
+            /api/session/{id}/prompt</code> with <code>{"text": …}</code>, and <code>GET /api/event</code>, a stream of server-sent
+            events (SSE). The prompt call returns at once with the queued user item; the model work happens after it returns.
+            The turn produced 39 events <span class="recon">measured against a mock</span>
+            (<code>lab/results/opencode-runtime/api-run-event-types.txt</code>):
+          </p>
+<pre><code>prompt_http={"id":"msg_276941faf001rZloS5HI3YMGoX","type":"user"}
+server.connected worktree.resolved session.created project.updated integration.updated
+provider.updated model.updated vcs.branch.updated agent.updated command.updated
+skill.updated artifact.updated websearch.updated reference.updated plugin.updated
+session.inbox.enqueued session.execution.started session.instructions.updated
+session.inbox.delivered session.usage.updated session.renamed
+session.step.started session.step.first-token session.tool.input.started
+session.tool.input.ended session.tool.called session.step.streamed session.tool.success
+session.step.ended session.usage.updated
+session.step.started session.step.first-token session.text.started session.text.delta
+session.text.ended session.step.streamed session.step.ended session.usage.updated
+session.execution.succeeded</code></pre>
+          <p>
+            The feed is one server-wide stream. Each event is encoded once and offered to a separate bounded queue per
+            connection of 4,096 frames. A client that falls behind is disconnected alone, and a <code>: heartbeat</code> comment
+            arrives every 15 seconds (<code>server/src/event-feed.ts:8</code>, <code>server/src/handlers/event.ts:28-30</code>)
+            <span class="src">from the code</span>.
+          </p>
+
+          <h3>Every client, one server</h3>
+          <figure class="figure" id="fig-p2-who-talks">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Who talks to whom: five clients, two kinds of server, one HTTP API</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 680 470" style="min-width: 680px" role="img" aria-label="Clients on the left: opencode run, opencode acp, the TUI, the cli-rs preview and the web app. opencode run and opencode acp each start a private server child, serve --stdio --port 0, which gets a password in its environment, prints its url on stdout, ends when stdin closes, and checks basic auth for user opencode. The TUI, cli-rs and the web app talk to a background service on 127.0.0.1 port 49374; opencode run reuses it if it is already up. Both kinds of server send the model requests to the provider, here the mock. Below: the SDK runs the same router in process.">
+                <defs>
+                  <marker id="fig-p2-who-talks-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker>
+                  <marker id="fig-p2-who-talks-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                  <marker id="fig-p2-who-talks-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#765b98"/></marker>
+                </defs>
+                <text class="svg-lane" x="16" y="22">CLIENTS</text>
+                <text class="svg-lane" x="252" y="22">SERVERS</text>
+                <text class="svg-lane" x="530" y="22">MODEL</text>
+                <g fill="#ffffff" stroke="#b8b8b1" stroke-width="1">
+                  <rect x="16" y="36" width="176" height="46" rx="3"/>
+                  <rect x="16" y="96" width="176" height="46" rx="3"/>
+                  <rect x="16" y="176" width="176" height="46" rx="3"/>
+                  <rect x="16" y="236" width="176" height="46" rx="3"/>
+                  <rect x="16" y="296" width="176" height="46" rx="3"/>
+                </g>
+                <rect x="252" y="36" width="220" height="106" rx="3" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1"/>
+                <rect x="252" y="176" width="220" height="106" rx="3" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1"/>
+                <rect x="530" y="126" width="134" height="60" rx="3" fill="#f7e3c8" stroke="#d98226" stroke-width="1"/>
+                <g class="svg-step">
+                  <text x="28" y="56">opencode run</text>
+                  <text x="28" y="116">opencode acp</text>
+                  <text x="28" y="196">TUI</text>
+                  <text x="28" y="256">cli-rs (preview)</text>
+                  <text x="28" y="316">web app</text>
+                  <text x="264" y="56">serve --stdio --port 0</text>
+                  <text x="264" y="196">background service</text>
+                  <text x="542" y="150">model provider</text>
+                </g>
+                <g class="svg-sub">
+                  <text x="28" y="73">one-shot, from a shell</text>
+                  <text x="28" y="133">ACP NDJSON on stdio</text>
+                  <text x="28" y="213">autostarts the service</text>
+                  <text x="28" y="273">Rust client, HTTP</text>
+                  <text x="28" y="333">sign-in screen first</text>
+                  <text x="264" y="76">password in env (32 B)</text>
+                  <text x="264" y="94">prints {url} on stdout</text>
+                  <text x="264" y="112">stdin EOF ends the lease</text>
+                  <text x="264" y="130">basic auth, user opencode</text>
+                  <text x="264" y="216">127.0.0.1:49374 (0xC0DE)</text>
+                  <text x="264" y="234">kept running, service.json</text>
+                  <text x="264" y="252">run reuses it if it is up</text>
+                  <text x="264" y="270">one process, many projects</text>
+                  <text x="542" y="168">here: the mock</text>
+                </g>
+                <g stroke="#252525" stroke-width="2" fill="none">
+                  <line x1="192" y1="59" x2="248" y2="59" marker-end="url(#fig-p2-who-talks-k)"/>
+                  <line x1="192" y1="119" x2="248" y2="119" marker-end="url(#fig-p2-who-talks-k)"/>
+                  <line x1="192" y1="199" x2="248" y2="199" marker-end="url(#fig-p2-who-talks-k)"/>
+                  <line x1="192" y1="259" x2="248" y2="244" marker-end="url(#fig-p2-who-talks-k)"/>
+                  <line x1="192" y1="319" x2="248" y2="268" marker-end="url(#fig-p2-who-talks-k)"/>
+                </g>
+                <path d="M192,70 C222,90 222,160 248,186" fill="none" stroke="#765b98" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#fig-p2-who-talks-p)"/>
+                <g stroke="#3c6f97" stroke-width="1.2" fill="none">
+                  <line x1="472" y1="89" x2="526" y2="144" marker-end="url(#fig-p2-who-talks-b)"/>
+                  <line x1="472" y1="229" x2="526" y2="170" marker-end="url(#fig-p2-who-talks-b)"/>
+                </g>
+                <rect x="16" y="362" width="648" height="40" rx="3" fill="#f7f7f5" stroke="#b8b8b1" stroke-width="1"/>
+                <text class="svg-sub" x="28" y="386">@opencode/sdk: the same router in-process, no listener, no network hop</text>
+                <text class="svg-note" x="16" y="428">One Effect HttpApi: 171 paths, 212 operations, SSE on /api/event (39 events for the read task).</text>
+                <text class="svg-note" x="16" y="452">Thick black: client calls. Thin blue: model requests. Dashed purple: reuse of a running service.</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The agent lives only in the server column; everything on the left is a client of the same HTTP API. A one-shot run
+              pays for a private server unless a background service is already up. Read from
+              <code>cli/src/services/standalone.ts:17-57</code>, <code>server-connection.ts:27-66</code>,
+              <code>service-config.ts:41</code>, <code>commands/handlers/acp.ts:24-35</code> and the package READMEs
+              <span class="src">from the code</span>; the 212 operations and 39 events <span class="recon">measured against a mock</span>.
+            </p>
+          </figure>
+          <p>
+            The other clients are adapters too (Figure {{fig-p2-who-talks}}). <code>opencode acp</code> sets
+            <code>OPENCODE_CLIENT=acp</code>, starts a private server, and bridges Agent Client Protocol NDJSON on stdin and stdout
+            to the same HTTP client. <code>@opencode/client</code> is generated from the <code>HttpApi</code>, and
+            <code>@opencode/sdk</code> runs the server's router in memory with no listener at all
+            (<code>sdk/README.md:1-3</code>) <span class="src">from the docs</span>. Inside the server, services come in two
+            scopes: global ones such as the database, the catalog and credentials, and a "location" bundle per directory, built
+            on demand (<code>core/src/location-service-map.ts:13-38</code>). One server process serves many projects.
+          </p>
+          <p>
+            Provider support is plugin code as well. <code>core/src/plugin/provider.ts:37-70</code> registers 32 provider
+            plugins, among them OpenRouter, Bedrock, Vertex, GitHub Copilot, Ollama, LM Studio, vLLM and LiteLLM, plus a dynamic
+            one. Each can rewrite the provider and model lists at runtime. One of them, <code>claude-agent</code>, runs the user's
+            installed <code>claude</code> program through Anthropic's Claude Agent SDK, so a Claude Code login becomes an opencode
+            provider. opencode records only that this login method was chosen and never reads Claude Code's saved login
+            (<code>specs/v2/claude-agent-provider.md:5</code>, <code>:17-19</code>) <span class="src">from the docs</span>. No real
+            login was available here, so it was not exercised.
+          </p>
+          <p>
+            The practical consequence is simple. A script that loops <code>opencode run</code> pays the boot on every call.
+            Start <code>opencode serve</code> once and drive it over HTTP, and the boot is paid once.
+          </p>

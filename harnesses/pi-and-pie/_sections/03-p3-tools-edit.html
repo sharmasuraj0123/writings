@@ -1,0 +1,137 @@
+          <h2 id="p3-tools-edit"><span class="secnum">{{S}}</span>Tools and the edit path</h2>
+          <p>
+            Pi has eight built-in tools: <code>read</code>, <code>bash</code>, <code>powershell</code>, <code>edit</code>,
+            <code>write</code>, <code>grep</code>, <code>find</code> and <code>ls</code>. The default "coding" set is four of
+            them, read, bash, edit and write; a read-only set swaps bash, edit and write for grep, find and ls
+            (<code>coding-agent/src/core/tools/index.ts:95-105</code>) <span class="src">from the code</span>. Each tool adds a
+            one-line snippet and some guideline bullets to the prompt. <code>read</code>'s guideline steers the model away from
+            <code>cat</code> and <code>sed</code>. Built-in tools ask the provider for constrained sampling, and the file tools
+            take pluggable file operations, so the same tool can be pointed at a remote machine over SSH.
+          </p>
+          <p>
+            <code>read</code> takes a path plus an optional 1-indexed <code>offset</code> and <code>limit</code>. It stops at
+            2,000 lines or 50 KiB, whichever comes first, and appends a notice with the next offset. It also returns images as
+            attachments. A single line over 50 KiB comes back as no content, with a <code>sed … | head -c</code> command to use
+            instead. <code>bash</code> takes a command and an optional <code>timeout</code> in seconds, with no default. Its
+            output keeps the last 2,000 lines or 50 KiB, and the full output goes to a temporary file whose path the model is
+            given. A non-zero exit makes the result an error. Commands run in a detached process group, with
+            <code>PI_SESSION_ID</code>, <code>PI_MODEL</code> and three more variables in their environment. <code>write</code>
+            overwrites without any read-first check. Edits and writes to the same real path queue behind each other, while
+            different files run in parallel.
+          </p>
+
+          <h3>Pi's edit: an array, matched twice</h3>
+          <p>
+            Pi's <code>edit</code> takes a <code>path</code> and an <code>edits[]</code> array of
+            <code>{oldText, newText}</code>. Every <code>oldText</code> is matched against the original file, not the result of
+            the previous edit, and must be unique, non-empty and not overlap another
+            (<code>coding-agent/src/core/tools/edit-diff.ts:343-406</code>). Before validation the tool repairs three malformed
+            shapes models send: <code>edits</code> as a JSON string (a comment names Opus 4.6 and GLM-5.1), a single object
+            instead of an array, and the legacy top-level <code>oldText</code>/<code>newText</code> form
+            (<code>coding-agent/src/core/tools/edit.ts:98-129</code>).
+          </p>
+          <p>
+            Matching is exact first, then "fuzzy": NFKC normalisation, trailing whitespace stripped per line, and smart quotes,
+            Unicode dashes and special spaces folded to ASCII. If any edit needed the fuzzy pass, only the changed lines are
+            overlaid on the original, so untouched lines keep their bytes. Uniqueness, though, is always counted in the fuzzy
+            space, even when the exact match succeeded. <code>coding-agent/src/core/tools/edit-diff.ts:290-294</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>function countOccurrences(content: string, oldText: string): number {
+    const fuzzyContent = normalizeForFuzzyMatch(content);
+    const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+    return fuzzyContent.split(fuzzyOldText).length - 1;
+}</code></pre>
+          <p>
+            A probe shows what that means <span class="recon">measured against a mock</span> (run <code>pi-edit-gotcha</code>, Chat Completions, model id
+            <code>mock-model</code>).
+            The scenario writes <code>f.txt</code> as <code>a = 1␣␣</code>, <code>b = 2</code>, <code>a = 1</code>, then asks to
+            replace the first line, trailing spaces included. That text occurs once verbatim and twice after folding:
+          </p>
+<pre><code>CALL: write {"path":"f.txt","content":"a = 1  \nb = 2\na = 1\n"}
+TOOL RESULT: Successfully wrote to f.txt
+CALL: edit {"path":"f.txt","edits":[{"oldText":"a = 1  ","newText":"a = 9"}]}
+TOOL RESULT: Found 2 occurrences of the text in f.txt. The text must be unique. Please provide more context to make it unique.</code></pre>
+          <p>
+            Short <code>oldText</code> with a whitespace-only twin elsewhere in the file fails until the model adds context
+            (<a href="../register/#D56">D56</a>, class D; <code>countOccurrences</code> is unchanged on Pi's <code>main</code>).
+            The same probe confirmed that the legacy top-level shape is accepted, and that <code>edit</code> works on a file the
+            model never read. Failures are written as instructions: not found says the text "must match exactly including all
+            whitespace and newlines", and an edit that changes nothing is an error too. A success returns one line. The diff
+            goes only to the UI, and the file's BOM and CRLF line endings survive
+            (<code>coding-agent/src/core/tools/edit.ts:185-212</code>).
+          </p>
+
+          <h3>pie's edit: Claude Code's shape</h3>
+          <p>
+            pie's eleven default tools are Pi's four plus <code>ls</code>, <code>grep</code> and <code>find</code>, and four
+            Pi does not have: <code>web_fetch</code> (a plain GET, 15 s, 5 MiB), <code>web_search</code> (needs a Brave key),
+            <code>git</code> (only <code>status</code>, <code>diff</code> and <code>log</code>) and <code>memory</code>. A module
+            comment says the tools keep Pi's "same names, same parameter shapes" (<code>crates/coding-agent/src/tools/mod.rs:1-3</code>).
+            For <code>edit</code> they do not. <code>crates/coding-agent/src/tools/edit.rs:129-137</code>
+            <span class="src">from the code</span>:
+          </p>
+<pre><code>    parameters: json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string", "description": "Path to the file (relative or absolute)" },
+            "old_string": { "type": "string", "description": "Exact substring to replace. Include enough surrounding context to make it unique within the file." },
+            "new_string": { "type": "string", "description": "Replacement string. Use the empty string to delete." },
+            "replace_all": { "type": "boolean", "description": "Replace every occurrence rather than requiring uniqueness." },
+        },
+        "required": ["path", "old_string", "new_string"],</code></pre>
+          <p>
+            Those are Claude Code's parameter names, although Pi already used <code>edits[]</code> on the port date. A Pi-shaped
+            call fails with <code>missing `old_string`</code> and leaves the file unchanged <span class="recon">measured against
+            a mock</span> (run <code>pie-edit-pishape</code>; <a href="../register/#D70">D70</a>, class C). The scripted edit
+            task took three requests in both harnesses and produced the same one-line diff (Figure {{fig-p3-edit-shapes}}).
+            pie's prompt tells the model to read a file before changing it, but nothing in the tool checks that it did.
+          </p>
+          <p>
+            The results differ in shape too. Neither harness numbers lines in a read result. Pi returns the raw text; pie puts
+            a bracketed header such as <code>[hello.py] lines 1-6</code> in front of it. On success pie answers
+            <code>Edited hello.py (1 replacement).</code> and then echoes the old and new lines under <code>--- before</code>
+            and <code>+++ after</code>: a labelled pseudo-diff, not a unified diff
+            (<code>crates/coding-agent/src/tools/edit.rs:103-120</code>). Pi answers with one sentence and keeps its diff for
+            the screen. A model sees a few dozen bytes of difference per edit. A script that parses tool results, or a prompt
+            that shows the model an example result, has to handle each format separately.
+          </p>
+          <p>
+            Output caps differ by a factor of five. pie keeps 2,000 lines or 256 KiB per stream, and <code>bash</code> truncates
+            stdout and stderr separately, so one call can return about 512 KiB
+            (<code>crates/coding-agent/src/tools/truncate.rs:4-5</code>; <a href="../register/#D81">D81</a>, class D). Its
+            <code>bash</code> runs <code>sh -c</code> in its own process group, killed as a group on cancel, again with no
+            default timeout. When an <code>lsp.toml</code> is configured, a hook attaches language-server diagnostics to
+            <code>write</code> and <code>edit</code> results. How the other harnesses edit is Part 6's comparison
+            (<a href="../side-by-side/#p6-how-they-edit">Part 6, §03</a>).
+          </p>
+
+          <figure class="figure" id="fig-p3-edit-shapes">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The hello.py edit in Pi, in pie, and Pi's shape sent to pie</p>
+            </div>
+            <div class="figure-body">
+              <table style="min-width: 640px">
+                <thead>
+                  <tr><th></th><th>Pi <code>edit</code></th><th>pie <code>edit</code></th><th>Pi-shaped call sent to pie</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>arguments</td><td><code>path</code>, <code>edits[]</code> of <code>{oldText, newText}</code></td><td><code>path</code>, <code>old_string</code>, <code>new_string</code>, <code>replace_all</code></td><td><code>path</code>, <code>edits[]</code></td></tr>
+                  <tr><td>matching</td><td>exact, then fuzzy (NFKC, trailing whitespace, quotes, dashes); uniqueness counted fuzzy</td><td>exact substring, unique unless <code>replace_all</code></td><td>never reached</td></tr>
+                  <tr><td>what the model gets back</td><td style="background: var(--green-soft)">Successfully replaced 1 block(s) in hello.py.</td><td style="background: var(--green-soft)">Edited hello.py (1 replacement). plus <code>--- before</code> / <code>+++ after</code> lines</td><td style="background: var(--red-soft)"><code>missing `old_string`</code>; file unchanged</td></tr>
+                  <tr><td>read result before it</td><td>the raw file, no header</td><td><code>[hello.py] lines 1-6</code>, then the raw lines</td><td>same</td></tr>
+                  <tr><td>must read first?</td><td>no</td><td>no (the prompt asks)</td><td>no</td></tr>
+                  <tr><td>output cap (read, bash)</td><td>2,000 lines or 50 KiB</td><td>2,000 lines or 256 KiB per stream</td><td>same</td></tr>
+                  <tr><td>requests for the task</td><td><strong>3</strong></td><td><strong>3</strong></td><td>2; file unchanged</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Same one-line diff, two contracts. Prompts or examples written for one harness's <code>edit</code> do not carry to
+              the other. Results and request counts are <span class="recon">measured against a mock</span> (run
+              <code>pi-edit</code> on Chat Completions; <code>pie-edit</code> and <code>pie-edit-pishape</code> on Responses); matching rules and caps are
+              <span class="src">from the code</span> (<code>coding-agent/src/core/tools/edit-diff.ts</code>,
+              <code>crates/coding-agent/src/tools/edit.rs</code>, <code>truncate.ts</code>, <code>truncate.rs</code>).
+            </p>
+          </figure>

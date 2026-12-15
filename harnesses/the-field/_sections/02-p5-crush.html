@@ -1,0 +1,230 @@
+          <h2 id="p5-crush"><span class="secnum">{{S}}</span>Crush: one large request around a borrowed loop</h2>
+          <p>
+            Crush is Charm's terminal agent, written in Go. Its history is Kujtim Hoxha's <code>opencode-ai/opencode</code> line,
+            which shares a root commit with anomalyco/opencode; <a href="../landscape/#p1-lineage">Part 1</a> tells that split.
+            It was renamed Crush in June 2025 and has been under the Functional Source License with an MIT future licence since
+            28 July 2025, so it is source-available rather than open source (<a href="../register/#D2">D2</a>, class C).
+            v1.0.0 shipped on 10 December 2026. It is 139,209 non-blank lines of Go outside tests, and more than a third of
+            that (51,335 lines) is the Bubble Tea terminal UI <span class="recon">measured here</span> (<code>lab/results/crush-goose/crush-loc.tsv</code>).
+          </p>
+          <p>
+            The loop is not Crush's own. Crush builds an agent with Charm's <code>fantasy</code> library (v0.48.4) and drives it
+            with <code>agent.Stream</code>. It plugs in three callbacks: <code>PrepareStep</code> refreshes tools and sets cache
+            markers, <code>OnStepFinish</code> records usage and persists the step, and <code>StopWhen</code> decides on
+            compaction and loop detection (<code>internal/agent/agent.go:1024-1029</code>, <code>:1099-1111</code>,
+            <code>:1354</code>) <span class="src">from the code</span>. Loop detection stops a turn when one tool-call signature
+            (tool name, input and output, hashed) occurs more than five times in the last ten steps. One Go template,
+            <code>internal/agent/templates/coder.md.tpl</code> (22,719 B), serves every model; it switches sections on and off
+            by which tools the agent has.
+          </p>
+
+          <h3>The request</h3>
+          <p>
+            A headless <code>crush run</code> keeps 27 tools. It drops the interactive-only ones (<code>question</code>,
+            <code>terminal</code>, the asynchronous <code>agent_dispatch</code> family) and keeps the blocking
+            <code>agent</code> sub-agent. Eight of the 27 are <code>lsp_*</code> tools, attached whenever
+            <code>options.auto_lsp</code> is unset, whether or not any language server exists
+            (<code>internal/agent/coordinator.go:1146-1170</code>; <a href="../register/#D171">D171</a>, class D). The fixture
+            has none. <code>bash</code> alone is 10,238 of the 29,919 compact schema bytes, because its description carries
+            sections on background jobs, git commits and pull requests. And it does not run bash: commands go to the in-process
+            POSIX interpreter <code>mvdan.cc/sh</code>, with core utilities reimplemented in Go by default
+            (<code>internal/shell/shell.go:6-28</code>).
+          </p>
+          <p>
+            The read itself is one <code>view</code> call. The tool call and the result the model got back, request #3 of
+            <code>crush-goose-crush-read</code> <span class="recon">measured against a mock</span>:
+          </p>
+<pre><code>{"role":"assistant","tool_calls":[{"id":"call_mock1","function":{"arguments":"{\"file_path\": \"README.md\"}","name":"view"},"type":"function"}]}
+{"role":"tool","tool_call_id":"call_mock1","content":"&lt;file&gt;\n     1|# fixture\n     2|\n     3|A tiny repository used to probe coding-agent harnesses against a mock model.\n     4|\n&lt;/file&gt;\n"}</code></pre>
+          <p>
+            Every request identifies itself with <code>User-Agent: Charm-Crush/v1.0.0</code> and carries
+            <code>X-Session-Id</code> and <code>X-Session-Affinity</code> headers. Sessions live in a per-project SQLite file,
+            <code>.crush/crush.db</code>, with a <code>.gitignore</code> of <code>*</code> beside it. Its table
+            <code>goose_db_version</code> comes from the <code>pressly/goose</code> migration library, not from Block's Goose
+            (<a href="../register/#D173">D173</a>, class D). Outside the project the run left one 274-byte file,
+            <code>~/.local/share/crush/projects.json</code>. A full mock turn took a median 0.154 s (0.138–0.180 s, n = 5) at
+            81 MiB peak memory on this 2-vCPU box <span class="recon">measured against a mock</span>.
+          </p>
+
+          <h3>Five latent bugs on one path</h3>
+          <p>
+            Five class-A bugs sit on the path that builds and sends that request. All five are still on upstream
+            <code>main</code> (<code>a839577079</code>, 15 December 2026). The first two are in how instruction files are found.
+            Crush looks for sixteen names by default, lower-cases each path as a key, and keeps the first spelling that claims
+            it. <code>internal/agent/prompt/prompt.go:218-229</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>func loadContextFiles(paths []string, store *config.ConfigStore) map[string][]ContextFile {
+	files := map[string][]ContextFile{}
+	for _, pth := range paths {
+		expanded := ExpandPath(pth, store)
+		pathKey := strings.ToLower(expanded)
+		if _, ok := files[pathKey]; ok {
+			continue
+		}
+		files[pathKey] = processContextPath(expanded, store)
+	}
+	return files
+}</code></pre>
+          <p>
+            The list is sorted by byte order first, so the upper-case spelling always comes first. <code>AGENTS.md</code> claims
+            the key <code>agents.md</code>, finds no file, and the lower-case file that does exist is skipped. The sixteen
+            defaults collapse to nine effective keys. On a case-sensitive filesystem a lower-case <code>agents.md</code>,
+            <code>gemini.md</code> or <code>crush.md</code> is never read; with the fixture's files renamed, only
+            <code>CLAUDE.md</code> reached the model (<a href="../register/#D136">D136</a>). Second, the function returns a Go
+            map, and Go randomises map iteration. Five consecutive runs put the three files in three different orders, so the
+            tail of the system prompt differs between sessions of the same repository and cannot be cached across them
+            (<a href="../register/#D137">D137</a>).
+          </p>
+          <p>
+            Third, every main-agent request begins its history with a synthetic user message: "This is a reminder that your todo
+            list is currently empty" (<code>internal/agent/agent.go:2254-2265</code>). Nothing checks the session's todos. After
+            the model stored one in-progress item, the next two requests still said "empty" (<a href="../register/#D135">D135</a>).
+            On the edit path, <code>edit</code> refuses a file the session has not read: "you must read the file before editing
+            it. Use the View tool first". On the hello.py task that cost one round trip, five requests in all: a refused
+            <code>edit</code>, <code>view</code>, then the same <code>edit</code> applied (<a href="../register/#D172">D172</a>,
+            class D, by design). Fourth, the first edit of a file stores the original twice in the <code>files</code> history
+            table, versions 0 and 1 identical (<a href="../register/#D138">D138</a>). That one is cosmetic.
+          </p>
+          <p>
+            The fifth is the costly one. Compaction was replaced on release day by commit <code>f5715f81</code>, "compaction that
+            keeps the working set": it keeps a verbatim tail of 15 % of the window (at least 4,096 tokens), writes the displaced
+            transcript to <code>.crush/compaction/&lt;session&gt;/</code>, and hands the summariser its path
+            (<a href="../register/#D183">D183</a>, class E). It triggers when the room left in the window falls to a reserve:
+            20 % of the window, a flat 20,000 tokens above 200k, raised toward a pending <code>max_tokens</code> up to 25 %
+            (<code>internal/compaction/compaction.go:183-212</code>). After a summary, a turn that still has tool calls pending is
+            queued again as "resumed". <code>internal/agent/agent.go:1484-1501</code> <span class="src">from the code</span>:
+          </p>
+<pre><code>	if shouldSummarize {
+		a.activeRequests.Del(call.SessionID)
+		_, summarizeErr := a.runSummarize(genCtx, largeModel, call.SessionID, compactTriggerAuto, "", call.ProviderOptions, call.OnAuthRefresh, true)
+		switch {
+		case errors.Is(summarizeErr, ErrCompactionBlocked):
+			// Uncompacted, the next step would only hit the limit
+			// again, so the turn ends here.
+			slog.Info("PreCompact hook blocked compaction", "session_id", call.SessionID)
+		case summarizeErr != nil:
+			return nil, summarizeErr
+		case len(currentAssistant.ToolCalls()) > 0:
+			existing, _ := a.messageQueue.Get(call.SessionID)
+			call.resumed = true
+			// The continuation is a new message, not the report.
+			call.Report = nil
+			a.messageQueue.Set(call.SessionID, append(existing, call))
+			continued = true
+		}</code></pre>
+          <p>
+            Nothing checks that the summary freed enough room. If the fixed cost of the prompt and the 27 schemas already
+            exceeds the window minus the reserve, the resumed turn trips the threshold on its first step and is summarised
+            again. Figure {{fig-p5-crush-compaction-trap}} draws where that happens. With <code>context_window</code> set to
+            16,000 the lab run looped until the 120-second timeout killed it: 3,990 summary requests and 3,989 agent requests,
+            282 MB of logs (<a href="../register/#D134">D134</a>, class A) <span class="recon">measured against a mock</span>. The
+            endless form needs one more condition: a model that answers every resumed turn with another tool call, as the
+            mock always does. A real model may end a resumed turn with text. Only a <code>PreCompact</code> hook that blocks
+            ends the turn.
+          </p>
+
+          <figure class="figure" id="fig-p5-crush-compaction-trap">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Crush's compaction trap: below a ≈16.9k-token window the fixed cost alone exceeds the room</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 700 330" style="min-width: 700px" role="img" aria-label="Log-log chart. Horizontal axis: context_window from 8k to 256k tokens. Vertical axis: tokens from 4k to 256k. A solid line shows usable room, window minus a 20 percent reserve, with a step up at 200k where the reserve becomes a flat 20,000. A dashed line shows the room with a 25 percent reserve. A flat orange line at about 13.5k tokens is the fixed cost of Crush's prompt plus 27 tool schemas as the mock estimates it. The two cross at about 16.9k (18k with the 25 percent reserve); left of that a shaded band is labelled loops. A marker at 16k: 7,979 requests in 120 seconds against the mock.">
+                <g stroke="#deded9" stroke-width="0.8">
+                  <line x1="192" y1="40" x2="192" y2="280"/>
+                  <line x1="304" y1="40" x2="304" y2="280"/>
+                  <line x1="416" y1="40" x2="416" y2="280"/>
+                  <line x1="528" y1="40" x2="528" y2="280"/>
+                  <line x1="640" y1="40" x2="640" y2="280"/>
+                  <line x1="80" y1="240" x2="640" y2="240"/>
+                  <line x1="80" y1="200" x2="640" y2="200"/>
+                  <line x1="80" y1="160" x2="640" y2="160"/>
+                  <line x1="80" y1="120" x2="640" y2="120"/>
+                  <line x1="80" y1="80" x2="640" y2="80"/>
+                  <line x1="80" y1="40" x2="640" y2="40"/>
+                </g>
+                <rect x="80" y="40" width="120.7" height="240" fill="#f3dfdc"/>
+                <rect x="200.7" y="40" width="10.3" height="240" fill="#f3dfdc" fill-opacity="0.45"/>
+                <line x1="80" y1="280" x2="640" y2="280" stroke="#4f4f4b" stroke-width="1"/>
+                <line x1="80" y1="40" x2="80" y2="280" stroke="#4f4f4b" stroke-width="1"/>
+                <polyline points="80,256.6 640,56.6" fill="none" stroke="#777772" stroke-width="1.1" stroke-dasharray="5 4"/>
+                <polyline points="80,252.9 600.1,67.1 600.1,60.3 621.3,52.0 640,44.7" fill="none" stroke="#252525" stroke-width="1.8"/>
+                <line x1="80" y1="209.8" x2="640" y2="209.8" stroke="#d98226" stroke-width="2.2"/>
+                <circle cx="192" cy="211" r="4" fill="#ad4b43"/>
+                <line x1="196" y1="214" x2="236" y2="231" stroke="#ad4b43" stroke-width="0.9"/>
+                <g class="svg-sub">
+                  <text x="80" y="28">tokens (log scale)</text>
+                  <text x="74" y="284" text-anchor="end">4k</text>
+                  <text x="74" y="244" text-anchor="end">8k</text>
+                  <text x="74" y="204" text-anchor="end">16k</text>
+                  <text x="74" y="164" text-anchor="end">32k</text>
+                  <text x="74" y="124" text-anchor="end">64k</text>
+                  <text x="74" y="84" text-anchor="end">128k</text>
+                  <text x="74" y="44" text-anchor="end">256k</text>
+                  <text x="80" y="297" text-anchor="middle">8k</text>
+                  <text x="192" y="297" text-anchor="middle">16k</text>
+                  <text x="304" y="297" text-anchor="middle">32k</text>
+                  <text x="416" y="297" text-anchor="middle">64k</text>
+                  <text x="528" y="297" text-anchor="middle">128k</text>
+                  <text x="640" y="297" text-anchor="middle">256k</text>
+                  <text x="360" y="318" text-anchor="middle">context_window (tokens, log scale)</text>
+                  <text x="86" y="60">loops: the fixed</text>
+                  <text x="86" y="74">cost exceeds the</text>
+                  <text x="86" y="88">room below ≈16.9k</text>
+                  <text x="86" y="102">(≈18k at 25 %)</text>
+                  <text x="216" y="118">room = window − reserve</text>
+                  <text x="216" y="132">reserve 20 %; 20,000</text>
+                  <text x="216" y="146">above 200k</text>
+                  <text x="480" y="142">dashed: reserve up to 25 %</text>
+                  <text x="440" y="180">fixed cost ≈ 13.5k tokens</text>
+                  <text x="440" y="194">prompt + 27 tool schemas</text>
+                </g>
+                <rect x="236" y="224" width="300" height="38" fill="#ffffff" fill-opacity="0.92"/>
+                <text class="svg-step" x="240" y="240">16k window: 7,979 requests in 120 s</text>
+                <text class="svg-note" x="240" y="256">against the mock, until the lab's timeout killed it</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Under that window every summary leaves the next step over the threshold, and a model that keeps calling tools never
+              gets out. The two lines are Crush's reserve formula
+              (<code>internal/compaction/compaction.go:183-212</code>) <span class="src">from the code</span>; the fixed cost is
+              the mock's estimate of bytes ÷ 4, which may overstate a real tokenizer's count. The crossing points are
+              <span class="recon">reconstruction</span> from the formula; the 16k point is
+              <span class="recon">measured against a mock</span> (run <code>crush-goose-crush-compact</code>,
+              <code>lab/results/crush-goose/crush-compact-loop-stats.txt</code>).
+            </p>
+          </figure>
+
+          <h3>Headless runs fail open</h3>
+          <p>
+            Plain <code>crush run</code> starts the workspace in normal mode and then auto-approves every permission request of
+            its session, because "nothing here answers a prompt" (<code>internal/cmd/run.go:303-314</code>). An approved command
+            is waived from the dangerous-command block list. <code>crush run -y</code> is yolo mode, and yolo refuses
+            block-listed commands outright. So the flag that sounds more permissive is the stricter one. The lab scripted one
+            <code>bash</code> call, <code>curl --version</code>, which touches no network <span class="recon">measured against a mock</span>.
+            Under plain <code>crush run</code> it ran and printed <code>curl 8.18.0 (x86_64-pc-linux-gnu)…</code>; under
+            <code>-y</code> the model got back:
+          </p>
+<pre><code>blocked: curl is a dangerous command, and yolo mode blocks dangerous commands without asking. …</code></pre>
+          <p>
+            (<a href="../register/#D152">D152</a>, class D, flagged for security.) The doc comment on <code>requestedPermissionMode</code> says the
+            opposite: a headless run "skips prompts and the dangerous command block list only when -y says so"
+            (<code>internal/cmd/root.go:482-486</code>; <a href="../register/#D145">D145</a>, class C, flagged for security, reworded on
+            <code>main</code> with the same claim). Separately, the <code>sourcegraph</code> tool POSTs the model-written query
+            to <code>https://sourcegraph.com/.api/graphql</code> with no permission request in any mode. That is by design:
+            Crush lists it among its read-only and plan-mode tools (<code>internal/config/config.go:1452</code>,
+            <code>:1475</code>). Only <code>options.disabled_tools</code> or a <code>PreToolUse</code> hook closes it
+            (<a href="../register/#D153">D153</a>, class D, flagged for security). One fix landed after the pin: <code>cc5c3f5baa</code>
+            (14 December 2026, untagged), "keep plan mode subagents from running shell commands"
+            (<a href="../register/#D193">D193</a>, class B, flagged for security; Part 6 tells it).
+          </p>
+          <p>
+            Around the loop, Crush borrows other people's vocabulary. Its hooks are shell commands keyed by 13 event names that
+            mirror Claude Code's vocabulary (<code>PreToolUse</code>, <code>PostToolUse</code>, <code>PreCompact</code> and ten more;
+            <code>internal/hooks/events.go:6-37</code>). Skills use the Agent Skills layout and are found in
+            <code>.agents/skills</code>, <code>.crush/skills</code>, <code>.claude/skills</code> and <code>.cursor/skills</code>;
+            three are built in. MCP tools go to the main agent unfiltered unless <code>allowed_mcp</code> narrows them.
+            <code>crush server</code> exposes 99 HTTP routes on a per-user Unix socket. Models come from Charm's Catwalk
+            catalog and its Hyper gateway, both kept up to date over the network unless <code>disable_provider_auto_update</code> is set
+            (<a href="../register/#D170">D170</a>, class D); the lab turned the refresh off.
+          </p>
