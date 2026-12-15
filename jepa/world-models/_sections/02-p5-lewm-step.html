@@ -1,0 +1,193 @@
+          <h2 id="p5-lewm-step"><span class="secnum">{{S}}</span>One LeWM planning step, on a CPU</h2>
+          <p>
+            LeWM ships the smallest released checkpoint here, 72 MB, and plans in under a minute on this machine, so it carries the
+            running example. The collection's 224×224 image becomes two frames here: where the pusher and the T-shaped block are now, and
+            where they should end up. The task is Push-T, a 2-D simulation in which an agent pushes a T-shaped block into a target pose.
+          </p>
+
+          <h3>The checkpoint</h3>
+          <p>
+            The Push-T model is on Hugging Face as <code>quentinll/lewm-pusht</code>, MIT-licensed: a <code>weights.pt</code> state dict
+            of 72,290,721 bytes and a <code>config.json</code> whose <code>_target_</code> entries name
+            <code>stable_worldmodel.wm.lewm.*</code> classes rather than the repo's own <code>jepa.JEPA</code>
+            <span class="src">from the web</span>. Built from that config, the model has 18,034,478 parameters: a 5,501,376-parameter
+            ViT-Tiny encoder, a 10,791,360-parameter predictor (1,334,016 of them in its action modulation), a 156,206-parameter action
+            encoder and two BatchNorm-MLP projectors of 792,768 each <span class="recon">measured here</span>
+            (<code>lewm/lewm_ckpt_plan.json</code>). The paper's abstract says "~15M"; encoder plus predictor alone come to 16.29M, and
+            which modules the paper counts is not stated (2603.19312 v3 Abstract, §3.1).
+          </p>
+          <p>
+            It does not load as the README says. The README recipe builds the encoder through stable-pretraining's <code>vit_hf</code>
+            and calls <code>model.load_state_dict(sd, strict=True)</code> (<code>le-wm/README.md:174-175</code>). Under transformers
+            5.27.1 that fails with 192 missing and 192 unexpected keys, because transformers 5 renamed the ViT submodules:
+            <code>encoder.encoder.layer.N.attention.attention.query</code> is now <code>encoder.layers.N.attention.q_proj</code>, and so
+            on. A regex remap of the old names makes the strict load succeed with nothing missing and nothing extra
+            <span class="recon">measured here</span>. The repo pins no transformers version; its install line is
+            <code>uv pip install stable-worldmodel[train,env]</code> (<code>le-wm/README.md:36</code>), so a fresh install today meets
+            the rename (<a href="../register/#D147">D147</a>, class D; measured on 5.27.1 only). The same recipe loads with
+            <code>torch.load(..., weights_only=False)</code>, which unpickles arbitrary objects: load only files you trust
+            (<a href="../register/#D148">D148</a>, class D).
+          </p>
+
+          <h3>Encode: one vector per frame</h3>
+          <p>
+            The encoder is a ViT-Tiny built from scratch: patch 14 at 224 px, 12 layers, 3 heads, width 192
+            (<code>le-wm/config/train/model/lewm.yaml:3-45</code>; <code>stable-pretraining/stable_pretraining/backbone/utils.py:108-152</code>)
+            <span class="src">from the code</span>. A frame becomes 16 × 16 = 256 patch tokens plus a CLS token, but only the CLS
+            token survives. It passes through a BatchNorm MLP with a 2,048-wide hidden layer, and the frame is now one 192-d vector
+            (<code>le-wm/jepa.py:37-43</code>). The paper explains the projector: the ViT's final LayerNorm "prevents our anti-collapse objective from
+            being optimized effectively" (§3.1). On one CPU thread, encoding a frame takes 0.069 s and the embedding has shape
+            <code>[1, 1, 192]</code>; two frames take 0.107 s <span class="recon">measured here</span>.
+          </p>
+          <p>
+            No Push-T data is on this machine. The two frames in the measured step are random noise of the right shape
+            (<code>scripts/lewm_ckpt_plan.py</code>: "Synthetic frames only"). The timing does not depend on what the pixels show; the
+            plan itself means nothing.
+          </p>
+
+          <h3>Imagine: 300 futures, three latents at a time</h3>
+          <p>
+            An action is a block. The Push-T agent acts at every simulator step with a 2-D push, and LeWM groups 5 steps into one
+            10-d action vector (frameskip 5; <code>le-wm/train.py:68</code>). A plan is 5 such blocks, 25 simulator steps. CEM draws
+            300 candidate plans, a tensor of shape <code>[300, 5, 10]</code>, from a Gaussian with unit variance
+            (<code>le-wm/config/eval/solver/cem.yaml:1-7</code>).
+          </p>
+          <p>
+            Each candidate is rolled through the predictor: 6 transformer blocks of width 192, 16 heads, MLP 2,048, causal over time,
+            with the action entering every block through adaptive layer norm (<a href="#p5-actions-context">§04</a>). The rollout keeps
+            a sliding window of at most <code>history_size</code> = 3 latents, re-runs the predictor on the whole window at every step
+            with no key-value cache, and keeps only the newest prediction <span class="src">from the code</span>.
+            <code>le-wm/jepa.py:89-94</code>:
+          </p>
+<pre><code>        for t in range(n_steps):
+            act_emb = self.action_encoder(act)
+            emb_trunc = emb[:, -HS:]  # (BS, HS, D)
+            act_trunc = act_emb[:, -HS:]  # (BS, HS, A_emb)
+            pred_emb = self.predict(emb_trunc, act_trunc)[:, -1:]  # (BS, 1, D)
+            emb = torch.cat([emb, pred_emb], dim=1)  # (BS, T+1, D)</code></pre>
+          <p>
+            The measured step starts from one encoded frame and predicts five more. The cost is the squared error between the last
+            predicted vector and the goal vector, summed over the 192 dimensions, with the goal detached; <code>get_cost</code>
+            re-encodes the goal image on every call (<code>le-wm/jepa.py:120-124</code>, <code>:146</code>). One cost per candidate
+            gives a tensor of shape <code>[1, 300]</code>.
+          </p>
+
+          <h3>Refit, thirty times</h3>
+          <p>
+            CEM keeps the 30 cheapest candidates, refits the Gaussian's mean and variance to them, and samples again. The repo runs 30
+            such iterations. On one thread the whole plan took 46.7 s, a median of 1.55 s per iteration
+            <span class="recon">measured here</span> (one plan, one start and goal pair; <code>lewm/lewm_ckpt_plan.json</code>; guard: 55 s wall, 614 MB peak). The paper's
+            Figure 3 gives 0.98 s for the same planning on a GPU, read off the plot's bar label, so this CPU is about 48 times slower
+            <span class="recon">reconstruction</span>. Figure {{fig-p5-lewm-plan-step}} puts the measured shape, size or time on each stage.
+          </p>
+
+          <figure class="figure wide" id="fig-p5-lewm-plan-step">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">One LeWM CEM plan on one CPU thread, with the measured shape, size or time on each stage</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 380" style="min-width: 700px" role="img" aria-label="Top lane, encode: a start frame and a goal frame, each 224 by 224, go through the ViT-Tiny encoder of 5,501,376 parameters; only the CLS token is kept and passed through a BatchNorm MLP projector of 792,768 parameters, giving one 192-dimensional vector per frame, shape 1 by 1 by 192, in 0.069 seconds per frame. Bottom lane, plan: CEM samples 300 candidate action sequences of shape 300 by 5 by 10; an action encoder of 156,206 parameters embeds them; the AdaLN-zero predictor of 10,791,360 parameters rolls each forward on a window of at most 3 latents for 5 steps; the cost is the summed squared distance between the last predicted latent and the goal latent, shape 1 by 300; the top 30 are kept and the Gaussian is refitted; the loop runs 30 times. Total 46.7 seconds on one CPU thread, median 1.55 seconds per iteration, against the paper's GPU bar of 0.98 seconds.">
+                <defs><marker id="fig-p5-lewm-plan-step-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker>
+                <marker id="fig-p5-lewm-plan-step-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <text x="20" y="22" class="svg-lane">ENCODE · TWICE PER PLAN</text>
+                <rect x="20" y="40" width="96" height="30" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="68" y="59" text-anchor="middle" class="svg-sub">start 224²</text>
+                <rect x="20" y="78" width="96" height="30" rx="3" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="68" y="97" text-anchor="middle" class="svg-sub">goal 224²</text>
+                <line x1="116" y1="74" x2="168" y2="74" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-lewm-plan-step-arr)"/>
+                <rect x="172" y="44" width="184" height="60" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="264" y="66" text-anchor="middle" class="svg-step">ViT-Tiny encoder</text>
+                <text x="264" y="82" text-anchor="middle" class="svg-sub">patch 14 · 12 layers · 192</text>
+                <text x="264" y="97" text-anchor="middle" class="svg-sub">5,501,376 params</text>
+                <line x1="356" y1="74" x2="426" y2="74" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-lewm-plan-step-arr)"/>
+                <text x="391" y="66" text-anchor="middle" class="svg-sub">CLS only</text>
+                <rect x="430" y="44" width="170" height="60" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="515" y="66" text-anchor="middle" class="svg-step">projector</text>
+                <text x="515" y="82" text-anchor="middle" class="svg-sub">BatchNorm MLP, 2,048</text>
+                <text x="515" y="97" text-anchor="middle" class="svg-sub">792,768 params</text>
+                <line x1="600" y1="74" x2="670" y2="74" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-lewm-plan-step-arr)"/>
+                <rect x="674" y="44" width="150" height="60" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="749" y="66" text-anchor="middle" class="svg-step">z_start, z_goal</text>
+                <text x="749" y="82" text-anchor="middle" class="svg-sub">[1, 1, 192] each</text>
+                <text x="749" y="97" text-anchor="middle" class="svg-sub">0.069 s per frame</text>
+                <text x="842" y="70" class="svg-note">one token per frame,</text>
+                <text x="842" y="86" class="svg-note">not 256</text>
+                <line x1="20" y1="132" x2="980" y2="132" stroke="#deded9"/>
+                <text x="20" y="156" class="svg-lane">PLAN · ONE CEM ITERATION, REPEATED 30 TIMES</text>
+                <rect x="20" y="178" width="150" height="64" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="95" y="200" text-anchor="middle" class="svg-step">sample N(μ, σ²)</text>
+                <text x="95" y="216" text-anchor="middle" class="svg-sub">[300, 5, 10]</text>
+                <text x="95" y="231" text-anchor="middle" class="svg-sub">5 blocks × (5 × 2-D)</text>
+                <line x1="170" y1="210" x2="206" y2="210" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-lewm-plan-step-arr)"/>
+                <rect x="210" y="178" width="130" height="64" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="275" y="200" text-anchor="middle" class="svg-step">action encoder</text>
+                <text x="275" y="216" text-anchor="middle" class="svg-sub">10 → 192</text>
+                <text x="275" y="231" text-anchor="middle" class="svg-sub">156,206 params</text>
+                <line x1="340" y1="210" x2="376" y2="210" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-lewm-plan-step-arr)"/>
+                <rect x="380" y="178" width="200" height="64" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="480" y="200" text-anchor="middle" class="svg-step">AdaLN-zero predictor × 5</text>
+                <text x="480" y="216" text-anchor="middle" class="svg-sub">window ≤ 3 latents, no cache</text>
+                <text x="480" y="231" text-anchor="middle" class="svg-sub">10,791,360 params</text>
+                <line x1="580" y1="210" x2="616" y2="210" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-lewm-plan-step-arr)"/>
+                <rect x="620" y="178" width="170" height="64" rx="4" fill="#dfede5" stroke="#367f59"/>
+                <text x="705" y="200" text-anchor="middle" class="svg-step">squared distance</text>
+                <text x="705" y="216" text-anchor="middle" class="svg-sub">ẑ_5 to z_goal, 192-d</text>
+                <text x="705" y="231" text-anchor="middle" class="svg-sub">cost [1, 300]</text>
+                <line x1="790" y1="210" x2="826" y2="210" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-lewm-plan-step-arr)"/>
+                <rect x="830" y="178" width="150" height="64" rx="4" fill="#f7e3c8" stroke="#d98226"/>
+                <text x="905" y="200" text-anchor="middle" class="svg-step">keep top 30</text>
+                <text x="905" y="216" text-anchor="middle" class="svg-sub">refit μ, σ</text>
+                <text x="905" y="231" text-anchor="middle" class="svg-sub">to the elites</text>
+                <path d="M905,242 L905,276 L95,276 L95,246" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p5-lewm-plan-step-ctl)"/>
+                <text x="500" y="270" text-anchor="middle" class="svg-sub">× 30 iterations · median 1.55 s each</text>
+                <line x1="749" y1="104" x2="705" y2="174" stroke="#3c6f97" stroke-width="1.2" stroke-dasharray="0" marker-end="url(#fig-p5-lewm-plan-step-arr)"/>
+                <text x="738" y="150" class="svg-sub">z_goal</text>
+                <text x="20" y="294" class="svg-lane">WALL TIME PER PLAN</text>
+                <rect x="190" y="300" width="700" height="18" fill="#3c6f97"/>
+                <text x="896" y="313" class="svg-sub" style="fill:#252525">46.7 s</text>
+                <text x="184" y="313" text-anchor="end" class="svg-sub">this CPU, 1 thread</text>
+                <rect x="190" y="330" width="14.7" height="18" fill="#b8b8b1"/>
+                <text x="210" y="343" class="svg-sub" style="fill:#252525">0.98 s</text>
+                <text x="184" y="343" text-anchor="end" class="svg-sub">paper, GPU</text>
+                <text x="262" y="343" class="svg-note">read off Fig. 3 of 2603.19312 v3; not measured here</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              The plan is cheap because a frame is one 192-d token: the predictor attends over at most
+              three tokens at every predicted step. Measured on this machine, CPU, one thread, torch 2.15.0+cpu, one plan from one pair of synthetic noise frames;
+              encode time is the median of 5 calls (<code>lewm/lewm_ckpt_plan.json</code>). The bars share one linear scale; the grey bar
+              is the paper's, read off a plot.
+            </p>
+          </figure>
+
+          <h3>What the repo runs that the paper does not say</h3>
+          <p>
+            The paper's planner and the repo's agree on samples, elites and horizon, and part on the rest
+            (<a href="../register/#D140">D140</a>, class C). The paper's CEM runs "a maximum of 30 iterations in PushT and 10 iterations in the other environments";
+            the repo has one solver config with <code>n_steps: 30</code>, and every environment uses it
+            (<code>le-wm/config/eval/solver/cem.yaml</code>, <code>le-wm/config/eval/tworoom.yaml:3</code>)
+            <span class="src">from the code</span>. §3.2 says MPC executes only the first K planned actions; Appendix D says the whole
+            5-block plan runs before replanning, and the configs agree with Appendix D (<code>le-wm/config/eval/pusht.yaml:21-24</code>).
+            An evaluation episode gets 50 simulator steps toward a goal 25 steps away, so it makes at most two plans
+            <span class="recon">reconstruction</span>. The paper's Appendix D calls the predictor "a ViT-S backbone"; the config builds
+            6 blocks of width 192. The regulariser's settings differ too; <a href="#p5-collapse">§03</a> reads them.
+          </p>
+          <p>
+            Training is two terms. <code>le-wm/train.py:32-41</code>:
+          </p>
+<pre><code>    ctx_emb = emb[:, :ctx_len]
+    ctx_act = act_emb[:, : ctx_len]
+
+    tgt_emb = emb[:, n_preds:] # label
+    pred_emb = self.model.predict(ctx_emb, ctx_act) # pred
+
+    # LeWM loss
+    output["pred_loss"] = (pred_emb - tgt_emb).pow(2).mean()
+    output["sigreg_loss"]= self.sigreg(emb.transpose(0, 1))
+    output["loss"] = output["pred_loss"] + lambd * output["sigreg_loss"]  </code></pre>
+          <p>
+            The target <code>tgt_emb</code> is the encoder's own output with no stop-gradient and no EMA copy. The prediction pulls
+            encoder and predictor together; the SIGReg term is the only thing that stops them meeting at a constant. That is the next
+            section.
+          </p>

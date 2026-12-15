@@ -1,0 +1,235 @@
+          <h2 id="p5-success"><span class="secnum">{{S}}</span>What "success" means</h2>
+          <p>
+            A success rate looks like a property of a model. In these papers it is a property of a model, a planner and a protocol
+            together: where the goal comes from, how many steps the agent gets, whether it may replan, and when an episode counts as
+            solved. The five systems make different choices on every one of these, and one of them lets the simulator into the
+            optimiser.
+          </p>
+
+          <h3>DINO-WM's planner asks the simulator</h3>
+          <p>
+            DINO-WM's paper describes its CEM loop as running "until success is achieved or after a fixed number of iterations"
+            (2411.04983 v2 App. A.5.1, step f) <span class="src">from the paper</span>. The code does exactly that. After each CEM
+            iteration refits the mean plan μ, the planner hands μ to the evaluator, which executes it in the real simulator and
+            reports whether each episode reached its goal; once every episode in the batch has, optimisation stops.
+            <code>dino_wm/planning/cem.py:113-132</code>:
+          </p>
+<pre><code>                loss = self.objective_fn(i_z_obses, cur_z_obs_g)
+                topk_idx = torch.argsort(loss)[: self.topk]
+                topk_action = action[topk_idx]
+                losses.append(loss[topk_idx[0]].item())
+                mu[traj] = topk_action.mean(dim=0)
+                sigma[traj] = topk_action.std(dim=0)
+
+            self.wandb_run.log(
+                {f"{self.logging_prefix}/loss": np.mean(losses), "step": i + 1}
+            )
+            if self.evaluator is not None and i % self.eval_every == 0:
+                logs, successes, _, _ = self.evaluator.eval_actions(
+                    mu, filename=f"{self.logging_prefix}_output_{i+1}"
+                )
+                logs = {f"{self.logging_prefix}/{k}": v for k, v in logs.items()}
+                logs.update({"step": i + 1})
+                self.wandb_run.log(logs)
+                self.dump_logs(logs)
+                if np.all(successes):
+                    break  # terminate planning if all success</code></pre>
+          <p>
+            The Push-T plan config sets <code>eval_every: 1</code> (<code>dino_wm/conf/plan_pusht.yaml:54</code>), so the check runs
+            every iteration. <code>eval_actions</code> is not a
+            world-model call: it denormalises the action blocks, calls <code>env.rollout</code> from the stored start state and scores
+            the final simulator state with the environment's <code>eval_state</code>
+            (<code>dino_wm/planning/evaluator.py:116</code>, <code>:158-159</code>) <span class="src">from the code</span>. For Push-T
+            that is a tolerance test: agent and block positions, taken as one four-number vector, within 20 of the goal, and the block's angle within π/9
+            (<code>dino_wm/env/pusht/pusht_wrapper.py:60-66</code>).
+          </p>
+          <p>
+            The MPC loop around it shares that evaluator. <code>dino_wm/planning/mpc.py:85-94</code>:
+          </p>
+<pre><code>        while not np.all(self.is_success) and self.iter &lt; self.max_iter:
+            self.sub_planner.logging_prefix = f"plan_{self.iter}"
+            actions, _ = self.sub_planner.plan(
+                obs_0=cur_obs_0,
+                obs_g=obs_g,
+                actions=memo_actions,
+            )  # (b, t, act_dim)
+            taken_actions = actions.detach()[:, : self.n_taken_actions]
+            self._apply_success_mask(taken_actions)
+            memo_actions = actions.detach()[:, self.n_taken_actions :]</code></pre>
+          <p>
+            Success is OR-accumulated, <code>self.is_success | successes</code> (<code>:110-112</code>), so an episode that once reached
+            its goal stays counted and its later actions are masked. The shipped planner config reads <code>max_iter: null # unlimited
+            if null</code>, which <code>:41</code> turns into <code>np.inf</code>: an episode that never succeeds keeps the loop going.
+            That is documented, so it is a gotcha rather than a bug (<a href="../register/#D145">D145</a>, class D). The oracle in the
+            loop is intended and stated (<a href="../register/#D144">D144</a>, class D), but jepa-wms, EB-JEPA and LeWM do not. jepa-wms's
+            CEM never touches the environment: each iteration calls only the world-model cost and unroll
+            (<code>jepa-wms/evals/simu_env_planning/planning/planning/planner.py:303</code>, <code>:311</code>, <code>:323</code>)
+            (Figure {{fig-p5-cem-loops}}).
+          </p>
+
+          <figure class="figure wide" id="fig-p5-cem-loops">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Two CEM loops: DINO-WM's checks the real simulator every iteration, jepa-wms's never does</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 364" style="min-width: 700px" role="img" aria-label="Left, DINO-WM: each CEM iteration samples 300 plans, rolls them through the world model, keeps the top 30 and refits the mean and spread, then executes the mean plan in the real simulator and checks success; if every episode in the batch has succeeded it stops optimising, otherwise it runs the next iteration. Around it, the MPC loop executes 5 actions, marks success as sticky, and replans while not every episode has succeeded, with no iteration cap when max_iter is null. Right, jepa-wms: each CEM iteration samples 300 plans, rolls them out, keeps the top 10 and refits, 30 times, with no call to the environment; on Push-T the resulting plan is executed once.">
+                <defs><marker id="fig-p5-cem-loops-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker><marker id="fig-p5-cem-loops-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#252525"/></marker></defs>
+                <text x="20" y="22" class="svg-lane">DINO-WM · cem.py:113-132 INSIDE mpc.py:85-94</text>
+                <rect x="28" y="40" width="530" height="286" rx="6" fill="none" stroke="#765b98" stroke-width="1.4" stroke-dasharray="6 4"/>
+                <rect x="44" y="62" width="112" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="100" y="82" text-anchor="middle" class="svg-step">sample 300</text>
+                <text x="100" y="98" text-anchor="middle" class="svg-sub">plans ~ N(μ, σ²)</text>
+                <line x1="156" y1="86" x2="172" y2="86" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-cem-loops-arr)"/>
+                <rect x="176" y="62" width="112" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="232" y="82" text-anchor="middle" class="svg-step">roll out</text>
+                <text x="232" y="98" text-anchor="middle" class="svg-sub">world model</text>
+                <line x1="288" y1="86" x2="304" y2="86" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-cem-loops-arr)"/>
+                <rect x="308" y="62" width="112" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="364" y="82" text-anchor="middle" class="svg-step">top 30</text>
+                <text x="364" y="98" text-anchor="middle" class="svg-sub">refit μ, σ</text>
+                <line x1="420" y1="86" x2="436" y2="86" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p5-cem-loops-ctl)"/>
+                <rect x="440" y="62" width="112" height="48" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="496" y="82" text-anchor="middle" class="svg-step">execute μ in the</text>
+                <text x="496" y="98" text-anchor="middle" class="svg-sub">real simulator</text>
+                <line x1="496" y1="110" x2="496" y2="154" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p5-cem-loops-ctl)"/>
+                <rect x="440" y="158" width="112" height="48" rx="4" fill="#f3dfdc" stroke="#ad4b43"/>
+                <text x="496" y="178" text-anchor="middle" class="svg-step">all succeeded?</text>
+                <text x="496" y="194" text-anchor="middle" class="svg-sub">eval_state(…)</text>
+                <path d="M440,182 L100,182 L100,114" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p5-cem-loops-ctl)"/>
+                <text x="270" y="200" text-anchor="middle" class="svg-sub">no: next iteration (eval_every: 1, up to 30)</text>
+                <line x1="496" y1="206" x2="496" y2="236" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p5-cem-loops-ctl)"/>
+                <text x="488" y="230" text-anchor="end" class="svg-sub">yes: stop</text>
+                <text x="44" y="232" class="svg-note">success, an environment quantity, inside the optimiser</text>
+                <text x="44" y="264" class="svg-sub" style="fill:#765b98">MPC: execute 5 actions · success sticky (is_success | successes)</text>
+                <text x="44" y="284" class="svg-sub" style="fill:#765b98">replan while not np.all(is_success)</text>
+                <text x="44" y="304" class="svg-sub" style="fill:#765b98">max_iter: null → np.inf, no cap</text>
+                <text x="600" y="22" class="svg-lane">JEPA-WMS · planner.py:276-332</text>
+                <rect x="610" y="62" width="108" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="664" y="82" text-anchor="middle" class="svg-step">sample 300</text>
+                <text x="664" y="98" text-anchor="middle" class="svg-sub">from N(0, var)</text>
+                <line x1="718" y1="86" x2="734" y2="86" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-cem-loops-arr)"/>
+                <rect x="738" y="62" width="108" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="792" y="82" text-anchor="middle" class="svg-step">roll out</text>
+                <text x="792" y="98" text-anchor="middle" class="svg-sub">world model</text>
+                <line x1="846" y1="86" x2="862" y2="86" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p5-cem-loops-arr)"/>
+                <rect x="866" y="62" width="108" height="48" rx="4" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="920" y="82" text-anchor="middle" class="svg-step">top 10</text>
+                <text x="920" y="98" text-anchor="middle" class="svg-sub">refit μ, σ</text>
+                <path d="M920,110 L920,140 L664,140 L664,114" fill="none" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p5-cem-loops-ctl)"/>
+                <text x="792" y="134" text-anchor="middle" class="svg-sub">× 30 iterations</text>
+                <line x1="920" y1="140" x2="920" y2="176" stroke="#252525" stroke-width="2.2" marker-end="url(#fig-p5-cem-loops-ctl)"/>
+                <rect x="852" y="180" width="122" height="48" rx="4" fill="#f7f7f5" stroke="#b8b8b1"/>
+                <text x="913" y="200" text-anchor="middle" class="svg-step">execute plan</text>
+                <text x="913" y="216" text-anchor="middle" class="svg-sub">6 actions × f 5</text>
+                <text x="610" y="198" class="svg-note">no environment call</text>
+                <text x="610" y="214" class="svg-note">inside the loop</text>
+                <text x="610" y="258" class="svg-sub">Push-T: M = 30 steps, f·m = 30</text>
+                <text x="610" y="276" class="svg-sub">→ one open-loop plan per episode</text>
+                <text x="610" y="296" class="svg-sub">no warm start: _prev_mean unread</text>
+                <line x1="20" y1="346" x2="50" y2="346" stroke="#3c6f97" stroke-width="1.2"/><text x="56" y="350" class="svg-sub">data</text>
+                <line x1="110" y1="346" x2="140" y2="346" stroke="#252525" stroke-width="2.2"/><text x="146" y="350" class="svg-sub">control</text>
+                <line x1="220" y1="346" x2="250" y2="346" stroke="#765b98" stroke-width="1.4" stroke-dasharray="6 4"/><text x="256" y="350" class="svg-sub">MPC state around the inner loop</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              In DINO-WM, an episode that the world model plans badly can still be rescued by the check: optimisation stops at the
+              first iteration whose mean plan the simulator accepts, and MPC never forgets a success. In jepa-wms the world model is
+              the only judge until the plan is executed. Read in the code at the pins; neither planner was run here, since both need a
+              GPU and the simulator.
+            </p>
+          </figure>
+
+          <h3>Four other protocols</h3>
+          <p>
+            <strong>jepa-wms</strong> plans Push-T with 300 samples, horizon 6, 6 actions executed per plan, 30 iterations, 10 elites
+            and frameskip 5, over 30 simulator steps. 30 / (5 · 6) = 1, so an episode is one open-loop plan with no replanning; MPC is
+            used only on Metaworld <span class="recon">reconstruction</span> (arithmetic on 2512.24497 v4 App. F, Table 10). The paper
+            says success is "very sensitive" to these settings.
+          </p>
+          <p>
+            <strong>EB-JEPA</strong> runs every Two-Rooms episode for all 200 steps; the early-stop line is commented out. Success is
+            judged on the final position only, within 4.5 of the target. A trajectory that passes the goal and drifts away fails
+            (<code>eb_jepa/eb_jepa/planning.py:249-250</code>, <code>:286-289</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <strong>LeWM</strong> samples start and goal from the same recorded trajectory, the goal 25 steps ahead, with a 50-step
+            budget, in every environment (2603.19312 v3 App. F.1). A goal that an expert reached in 25 steps is a near goal. On
+            OGBench-Cube a random policy already scores 48% under this protocol, so LeWM's 74 there is 26 points above chance, while its
+            Push-T 96 sits 94 points above a 2% random floor (§4.2, Figure 6, read off the plot)
+            <span class="recon">reconstruction</span>.
+          </p>
+          <p>
+            <strong>PLDM</strong> replans every step over 200-step episodes and reports normalised success; its success rule was not
+            traced here.
+          </p>
+
+          <h3>One model, four numbers</h3>
+          <p>
+            Hold the model family fixed and vary only who ran it. DINO-WM's own Push-T number is 0.90, the MPC row of its Table 1, with
+            the simulator check inside CEM; its open-loop CEM gives 0.86 (Tables 1 and 8). LeWM's Table 5 lists "DINO-WM 92.0 ± 1.63"
+            over 3 seeds × 50 episodes; that matches the bar labelled DINO-WM with proprioception in its Figure 6, and the bar without
+            proprioception reads 74. JEPA-WMs' Table 2 gives DINO-WM 66.0 on Push-T, as one open-loop plan with 10 elites
+            <span class="src">from the paper</span> (Figure {{fig-p5-protocol-ladder}}).
+          </p>
+          <p>
+            Even the open-loop rung may not be free of the simulator. DINO-WM's open-loop planner config,
+            <code>dino_wm/conf/planner/cem.yaml:7</code>, also sets <code>eval_every: 1</code> <span class="src">from the code</span>.
+            If Table 8 ran with it, CEM stopped as soon as the simulator accepted the mean plan, and the plan it returned was one the
+            simulator had already scored. The paper does not say which config made the row, so this stays a question
+            <span class="recon">reconstruction</span>. The gradient planners check every 10 iterations instead
+            (<code>conf/planner/gd.yaml:7</code>).
+          </p>
+
+          <figure class="figure wide" id="fig-p5-protocol-ladder">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">DINO-WM on Push-T, as reported by three papers under five protocols</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 330" style="min-width: 700px" role="img" aria-label="DINO-WM on Push-T under five protocols, on a 0 to 100 scale. LeWM's run with proprioception: 92. DINO-WM's own model-predictive control with the simulator checked inside CEM: 0.90. DINO-WM's own open-loop CEM: 0.86. LeWM's run without proprioception: 74. JEPA-WMs' single open-loop plan with 10 elites: 66.0.">
+                <text x="20" y="22" class="svg-lane">THE SAME MODEL FAMILY, FIVE PROTOCOLS · PUSH-T</text>
+                <line x1="500.0" y1="38" x2="500.0" y2="298" stroke="#deded9"/>
+                <text x="500.0" y="316" text-anchor="middle" class="svg-sub">0</text>
+                <line x1="700.0" y1="38" x2="700.0" y2="298" stroke="#deded9"/>
+                <text x="700.0" y="316" text-anchor="middle" class="svg-sub">50</text>
+                <line x1="900.0" y1="38" x2="900.0" y2="298" stroke="#deded9"/>
+                <text x="900.0" y="316" text-anchor="middle" class="svg-sub">100</text>
+                <text x="20" y="60" class="svg-step">LeWM's run, with proprio</text>
+                <text x="20" y="77" class="svg-sub">Table 5 · goal 25 steps along the recorded trajectory, 50-step budget</text>
+                <rect x="500" y="46" width="368" height="22" fill="#3c6f97"/>
+                <text x="876" y="62" class="svg-step">92</text>
+                <text x="20" y="112" class="svg-step">DINO-WM's own MPC</text>
+                <text x="20" y="129" class="svg-sub">Table 1 · simulator checked each CEM iteration, success sticky</text>
+                <rect x="500" y="98" width="360" height="22" fill="#ad4b43"/>
+                <text x="868" y="114" class="svg-step">0.90</text>
+                <text x="20" y="164" class="svg-step">DINO-WM's own open-loop CEM</text>
+                <text x="20" y="181" class="svg-sub">Table 8 · one plan, no replanning</text>
+                <rect x="500" y="150" width="344" height="22" fill="#3c6f97"/>
+                <text x="852" y="166" class="svg-step">0.86</text>
+                <text x="20" y="216" class="svg-step">LeWM's run, no proprio</text>
+                <text x="20" y="233" class="svg-sub">Fig. 6, read off the plot · same protocol as the 92</text>
+                <rect x="500" y="202" width="296" height="22" fill="#3c6f97"/>
+                <text x="804" y="218" class="svg-step">74</text>
+                <text x="20" y="268" class="svg-step">JEPA-WMs' run</text>
+                <text x="20" y="285" class="svg-sub">Table 2 · one open-loop plan, 10 elites, horizon 6, 3 seeds</text>
+                <rect x="500" y="254" width="264" height="22" fill="#3c6f97"/>
+                <text x="772" y="270" class="svg-step">66.0</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              A 26-point spread for one model family on one task, before any new method enters. Each value is in its paper's own unit
+              (DINO-WM reports 0 to 1, the others percent) and is the paper's own GPU number: 2411.04983 v2 Tables 1 and 8;
+              2603.19312 v3 Table 5 and Figure 6 (the 74 read off the plot); 2512.24497 v4 Table 2. The red bar is the protocol with
+              the simulator inside the optimiser. The runs also differ in checkpoint, seeds and episode count.
+            </p>
+          </figure>
+
+          <p>
+            None of these numbers is wrong. They answer different questions, and the papers say which. But a reader who lines up
+            "LeWM 96, DINO-WM 92, PLDM 78" (LeWM Table 5) next to "JEPA-WM 70.2, DINO-WM 66.0" (JEPA-WMs Table 2) is comparing
+            protocols as much as models (<a href="../register/#D146">D146</a>, class D). Within one paper the comparisons are fair;
+            across papers they are not. JEPA-WMs also looked for a cheap stand-in for success and found none: the planning objective
+            correlates best, but success tracks world-model accuracy poorly, because the planner can stall in cost minima or sample
+            actions the model never saw (2512.24497 v4 App. G.3).
+          </p>

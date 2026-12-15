@@ -1,0 +1,362 @@
+          <h2 id="p4-objective"><span class="secnum">{{S}}</span>One objective, three generations</h2>
+          <p class="lede">
+            <a href="../the-idea/">Part 1</a> defined a JEPA as an energy measured in a learned representation space, and
+            <a href="../i-jepa/">Part 2</a> followed the first image-scale instance through its archived code. This part moves to
+            video. Meta's three generations of video JEPA, V-JEPA, V-JEPA 2 with its action-conditioned 2-AC, and V-JEPA 2.1, keep
+            one objective and change everything around it. Read next to the papers, the shipped code trims each clip's context to
+            the batch minimum, ships configs that differ from the papers, and loads through a localhost hub URL
+            (<a href="../register/#D120">D120</a>, <a href="../register/#D109">D109</a>, <a href="../register/#D121">D121</a>,
+            <a href="../register/#D98">D98</a>). The intuitive-physics study built on V-JEPA gets its 98% from settings chosen per
+            property on the evaluation videos (<a href="../register/#D128">D128</a>). Every benchmark number below is the papers' own,
+            from GPU runs. This machine ran collators, parameter counts, one forward pass and arithmetic over released CSVs.
+          </p>
+          <p>
+            Four papers make the line. V-JEPA is arXiv 2404.08471, a single v1 whose submission timestamp is 15 February 2024;
+            OpenReview records it in TMLR 2024 with a Featured Certification. V-JEPA 2 and 2-AC are arXiv 2506.09985 v1
+            (11 June 2025). V-JEPA 2.1 is arXiv 2603.14482, read here at v3 (11 June 2026), and the intuitive-physics study is
+            arXiv 2502.11831 v1. The last three are arXiv preprints <span class="src">from the web</span>. The code is
+            <code>facebookresearch/jepa</code> for V-JEPA, <code>facebookresearch/vjepa2</code> for V-JEPA 2, 2-AC and 2.1, and
+            <code>facebookresearch/jepa-intuitive-physics</code>. The first and last are CC BY-NC 4.0; <code>vjepa2</code> is MIT.
+          </p>
+
+          <h3>The objective</h3>
+          <p>
+            V-JEPA's thesis is that predicting features is enough to learn video representations: no pretrained image encoder, no
+            text, no negatives, no pixel reconstruction (v1 Abstract). A clip is cut into <em>tubelets</em>, blocks of 2 frames
+            × 16 × 16 pixels, one token each. A context encoder sees only the visible tubelets. A narrow predictor, 12 blocks and
+            384 wide, fills learnable mask tokens in at the hidden positions. Its outputs are regressed onto what a target encoder,
+            an exponential moving average (EMA) of the context encoder, makes of the whole clip, under a stop-gradient. The paper
+            started from I-JEPA's loss, "but we modify it to use an ℓ<sub>1</sub> regression, which we found to be more stable"
+            (v1 §3.1, Eq. 1) <span class="src">from the paper</span>. I-JEPA's code uses smooth-L1
+            (<a href="../i-jepa/#p2-step">Part 2</a>).
+          </p>
+          <p>
+            Masking happens at the <em>input</em> of the context encoder, where tokens are dropped, but at the <em>output</em> of
+            the target encoder, so every target has seen the whole clip. The target pass runs once per clip and serves both of
+            its masks (§3.3, App. B). In <code>vjepa2</code> the step reads, at <code>vjepa2/app/vjepa/train.py:429-450</code>:
+          </p>
+<pre><code>                def forward_target(c):
+                    with torch.no_grad():
+                        h = target_encoder(c)
+                        h = [F.layer_norm(hi, (hi.size(-1),)) for hi in h]
+                        return h
+
+                def forward_context(c):
+                    z = encoder(c, masks_enc)
+                    z = predictor(z, masks_enc, masks_pred)
+                    return z
+
+                def loss_fn(z, h):
+                    # Assumption: predictor will have returned only masked tokens for z
+                    h = [apply_masks(hi, mi, concat=False) for hi, mi in zip(h, masks_pred)]
+
+                    loss, n = 0, 0
+                    for zi, hi in zip(z, h):
+                        for zij, hij in zip(zi, hi):
+                            loss += torch.mean(torch.abs(zij - hij) ** loss_exp) / loss_exp
+                            n += 1
+                    loss /= n
+                    return loss</code></pre>
+          <p>
+            Targets are layer-normed with no affine parameters. The loss is mean |z − h|<sup>p</sup>/p over the masked tokens with
+            <code>loss_exp: 1.0</code>, so plain L1, averaged over the masks. V-JEPA's <code>jepa/app/vjepa/train.py:419-446</code>
+            is the same function. Neither has an anti-collapse term. V-JEPA's loop carries a dormant VICReg-style hinge,
+            <code>relu(1 - std)</code> on the predictor outputs, but every shipped config sets its weight <code>reg_coeff</code> to
+            0.0 (<code>jepa/configs/pretrain/vitl16.yaml:35-37</code>) <span class="src">from the code</span>. The paper's
+            "theoretical motivation" adapts BYOL's argument to L1: with an optimal predictor, the conditional median, the encoder's
+            gradient is that of the conditional median absolute deviation. That EMA keeps the predictor near optimal is stated as a
+            hypothesis, not shown. <a href="../collapse/#p3-dynamics">Part 3</a> covers why EMA plus stop-gradient survives without a term.
+          </p>
+
+          <h3>The running example</h3>
+          <p>
+            V-JEPA pretrains on VideoMix2M, about 2 million videos from HowTo100M, Kinetics-400/600/700 and SSv2, sampled as 16
+            frames at stride 4. The paper calls that "roughly 3 second clips" in §3.4 and "roughly 2 seconds" at 30 fps in App. B
+            (<a href="../register/#D107">D107</a>). At V-JEPA's 224 px a 16-frame clip is an 8×14×14 grid, 1,568 tokens, with fixed
+            3D sin-cos positions and no [cls] token. V-JEPA 2 keeps the tubelets and masks, swaps in 3D-RoPE and trains at 256 px,
+            where the same clip is 8×16×16 = 2,048 tokens. That clip is this part's running example
+            (Figure {{fig-p4-clip-shapes}}).
+          </p>
+          <p>
+            No native checkpoint fits the lab's 1.5 GB download cap, so the lab ran the Hugging Face port
+            <code>facebook/vjepa2-vitl-fpc64-256</code>. Its encoder (303,885,312 parameters) and predictor (22,086,016) have exactly
+            the native counts, and its video processor resizes the short side to 292 and centre-crops 256. A clip enters as
+            <code>[1, 16, 3, 256, 256]</code> and leaves the encoder as <code>[1, 2048, 1024]</code>
+            <span class="recon">measured here</span> (<code>hf_vitl_forward.json</code>). The input was synthetic, a white 48-px square moving left to right on grey,
+            so the features say nothing about quality. The shapes and the times are the point.
+          </p>
+
+          <figure class="figure wide" id="fig-p4-clip-shapes">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">The running example: one 16-frame clip, and a 64-frame one, through the V-JEPA 2 ViT-L encoder on a CPU</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1080 340" style="min-width: 700px" role="img" aria-label="Running example. Top row: a 16-frame clip at 256 by 256 pixels, tensor 1 by 16 by 3 by 256 by 256, is cut into tubelets of 2 frames by 16 by 16 pixels, an 8 by 16 by 16 grid of 2,048 tokens. Bottom row: 64 frames become a 32 by 16 by 16 grid of 8,192 tokens. Both go through the V-JEPA 2 ViT-L encoder, 24 blocks, 1024 wide, and leave as 1 by 2048 by 1024 and 1 by 8192 by 1024. On the right, measured times on one CPU thread: encoder at 16 frames 23.2 seconds, encoder plus predictor at 16 frames 31.7 seconds, encoder at 64 frames 176.6 seconds.">
+              <defs><marker id="fig-p4-clip-shapes-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3c6f97"/></marker></defs>
+              <text x="20" y="26" class="svg-lane">ONE CLIP THROUGH V-JEPA 2 ViT-L (HUGGING FACE PORT)</text>
+              <text x="20" y="60" class="svg-step">16 frames</text>
+              <text x="20" y="76" class="svg-sub">[1, 16, 3, 256, 256]</text>
+              <rect x="69.0" y="117.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="66.0" y="115.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="63.0" y="113.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="60.0" y="111.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="57.0" y="109.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="54.0" y="108.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="51.0" y="106.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="48.0" y="104.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="45.0" y="102.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="42.0" y="100.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="39.0" y="99.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="36.0" y="97.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="33.0" y="95.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="30.0" y="93.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="27.0" y="91.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="24.0" y="90.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="30" y="108" width="10" height="10" fill="#ffffff"/>
+              <line x1="134" y1="116" x2="194" y2="116" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-clip-shapes-arr)"/>
+              <text x="164" y="104" text-anchor="middle" class="svg-sub">2×16×16</text>
+              <rect x="269.0" y="110.5" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="262.0" y="107.0" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="255.0" y="103.5" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="248.0" y="100.0" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="241.0" y="96.5" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="234.0" y="93.0" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="227.0" y="89.5" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="220" y="86" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1"/>
+              <line x1="224" y1="86" x2="224" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="90" x2="284" y2="90" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="228" y1="86" x2="228" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="94" x2="284" y2="94" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="232" y1="86" x2="232" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="98" x2="284" y2="98" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="236" y1="86" x2="236" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="102" x2="284" y2="102" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="240" y1="86" x2="240" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="106" x2="284" y2="106" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="244" y1="86" x2="244" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="110" x2="284" y2="110" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="248" y1="86" x2="248" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="114" x2="284" y2="114" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="252" y1="86" x2="252" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="118" x2="284" y2="118" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="256" y1="86" x2="256" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="122" x2="284" y2="122" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="260" y1="86" x2="260" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="126" x2="284" y2="126" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="264" y1="86" x2="264" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="130" x2="284" y2="130" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="268" y1="86" x2="268" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="134" x2="284" y2="134" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="272" y1="86" x2="272" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="138" x2="284" y2="138" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="276" y1="86" x2="276" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="142" x2="284" y2="142" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="280" y1="86" x2="280" y2="150" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="146" x2="284" y2="146" stroke="#3c6f97" stroke-width="0.3"/>
+              <text x="220" y="190" class="svg-sub">8 × 16 × 16 = 2,048 tokens</text>
+              <line x1="360" y1="120" x2="470" y2="120" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-clip-shapes-arr)"/>
+              <line x1="630" y1="120" x2="672" y2="120" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-clip-shapes-arr)"/>
+              <text x="680" y="124" class="svg-step">[1, 2048, 1024]</text>
+              <text x="20" y="200" class="svg-step">64 frames</text>
+              <text x="20" y="216" class="svg-sub">[1, 64, 3, 256, 256]</text>
+              <rect x="80.7" y="264.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="79.8" y="263.5" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="78.9" y="262.9" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="78.0" y="262.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="77.1" y="261.9" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="76.2" y="261.3" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="75.3" y="260.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="74.4" y="260.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="73.5" y="259.7" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="72.6" y="259.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="71.7" y="258.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="70.8" y="258.1" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="69.9" y="257.5" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="69.0" y="257.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="68.1" y="256.5" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="67.2" y="255.9" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="66.3" y="255.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="65.4" y="254.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="64.5" y="254.3" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="63.6" y="253.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="62.7" y="253.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="61.8" y="252.7" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="60.9" y="252.1" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="60.0" y="251.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="59.1" y="251.1" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="58.2" y="250.5" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="57.3" y="250.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="56.4" y="249.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="55.5" y="248.9" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="54.6" y="248.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="53.7" y="247.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="52.8" y="247.3" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="51.9" y="246.7" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="51.0" y="246.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="50.1" y="245.7" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="49.2" y="245.1" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="48.3" y="244.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="47.4" y="244.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="46.5" y="243.5" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="45.6" y="243.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="44.7" y="242.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="43.8" y="241.9" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="42.9" y="241.3" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="42.0" y="240.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="41.1" y="240.3" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="40.2" y="239.7" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="39.3" y="239.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="38.4" y="238.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="37.5" y="238.1" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="36.6" y="237.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="35.7" y="237.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="34.8" y="236.5" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="33.9" y="235.9" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="33.0" y="235.4" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="32.1" y="234.9" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="31.2" y="234.3" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="30.3" y="233.8" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="29.4" y="233.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="28.5" y="232.7" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="27.6" y="232.2" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="26.7" y="231.6" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="25.8" y="231.1" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="24.9" y="230.5" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="24.0" y="230.0" width="52" height="52" fill="#d9d9d4" stroke="#9a9a94" stroke-width="0.6"/>
+              <rect x="30" y="248" width="10" height="10" fill="#ffffff"/>
+              <line x1="134" y1="256" x2="194" y2="256" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-clip-shapes-arr)"/>
+              <text x="164" y="244" text-anchor="middle" class="svg-sub">2×16×16</text>
+              <rect x="275.8" y="253.9" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="274.0" y="253.0" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="272.2" y="252.1" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="270.4" y="251.2" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="268.6" y="250.3" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="266.8" y="249.4" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="265.0" y="248.5" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="263.2" y="247.6" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="261.4" y="246.7" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="259.6" y="245.8" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="257.8" y="244.9" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="256.0" y="244.0" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="254.2" y="243.1" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="252.4" y="242.2" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="250.6" y="241.3" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="248.8" y="240.4" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="247.0" y="239.5" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="245.2" y="238.6" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="243.4" y="237.7" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="241.6" y="236.8" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="239.8" y="235.9" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="238.0" y="235.0" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="236.2" y="234.1" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="234.4" y="233.2" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="232.6" y="232.3" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="230.8" y="231.4" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="229.0" y="230.5" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="227.2" y="229.6" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="225.4" y="228.7" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="223.6" y="227.8" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="221.8" y="226.9" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="0.7"/>
+              <rect x="220" y="226" width="64" height="64" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1"/>
+              <line x1="224" y1="226" x2="224" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="230" x2="284" y2="230" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="228" y1="226" x2="228" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="234" x2="284" y2="234" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="232" y1="226" x2="232" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="238" x2="284" y2="238" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="236" y1="226" x2="236" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="242" x2="284" y2="242" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="240" y1="226" x2="240" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="246" x2="284" y2="246" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="244" y1="226" x2="244" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="250" x2="284" y2="250" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="248" y1="226" x2="248" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="254" x2="284" y2="254" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="252" y1="226" x2="252" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="258" x2="284" y2="258" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="256" y1="226" x2="256" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="262" x2="284" y2="262" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="260" y1="226" x2="260" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="266" x2="284" y2="266" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="264" y1="226" x2="264" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="270" x2="284" y2="270" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="268" y1="226" x2="268" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="274" x2="284" y2="274" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="272" y1="226" x2="272" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="278" x2="284" y2="278" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="276" y1="226" x2="276" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="282" x2="284" y2="282" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="280" y1="226" x2="280" y2="290" stroke="#3c6f97" stroke-width="0.3"/>
+              <line x1="220" y1="286" x2="284" y2="286" stroke="#3c6f97" stroke-width="0.3"/>
+              <text x="220" y="332" class="svg-sub">32 × 16 × 16 = 8,192 tokens</text>
+              <line x1="360" y1="260" x2="470" y2="260" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-clip-shapes-arr)"/>
+              <line x1="630" y1="260" x2="672" y2="260" stroke="#3c6f97" stroke-width="1.2" marker-end="url(#fig-p4-clip-shapes-arr)"/>
+              <text x="680" y="264" class="svg-step">[1, 8192, 1024]</text>
+              <rect x="474" y="96" width="152" height="186" rx="4" fill="#ffffff" stroke="#252525" stroke-width="1.4"/>
+              <text x="550" y="170" text-anchor="middle" class="svg-step">ViT-L/16 encoder</text>
+              <text x="550" y="188" text-anchor="middle" class="svg-sub">24 blocks, 1024 wide</text>
+              <text x="550" y="204" text-anchor="middle" class="svg-sub">303,885,312 params</text>
+              <line x1="796" y1="44" x2="796" y2="318" stroke="#deded9"/>
+              <text x="812" y="26" class="svg-lane">ONE CPU THREAD, SECONDS</text>
+              <text x="812" y="74" class="svg-sub">encoder, 16 frames</text>
+              <rect x="812" y="82" width="29.7" height="20" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.2"/>
+              <text x="847.7" y="96" class="svg-step">23.2 s</text>
+              <text x="812" y="136" class="svg-sub">encoder + predictor, 16 frames</text>
+              <rect x="812" y="144" width="40.6" height="20" fill="#e0ebf2" stroke="#3c6f97" stroke-width="1.2"/>
+              <text x="858.6" y="158" class="svg-step">31.7 s</text>
+              <text x="812" y="198" class="svg-sub">encoder, 64 frames</text>
+              <rect x="812" y="206" width="225.7" height="20" fill="#f7e3c8" stroke="#d98226" stroke-width="1.2"/>
+              <text x="1031.7" y="220" text-anchor="end" class="svg-step">176.6 s</text>
+              <line x1="812.0" y1="252" x2="812.0" y2="257" stroke="#b8b8b1"/>
+              <text x="812.0" y="270" text-anchor="middle" class="svg-sub">0</text>
+              <line x1="888.7" y1="252" x2="888.7" y2="257" stroke="#b8b8b1"/>
+              <text x="888.7" y="270" text-anchor="middle" class="svg-sub">60</text>
+              <line x1="965.3" y1="252" x2="965.3" y2="257" stroke="#b8b8b1"/>
+              <text x="965.3" y="270" text-anchor="middle" class="svg-sub">120</text>
+              <line x1="1042.0" y1="252" x2="1042.0" y2="257" stroke="#b8b8b1"/>
+              <text x="1042.0" y="270" text-anchor="middle" class="svg-sub">180</text>
+              <line x1="812" y1="252" x2="1042" y2="252" stroke="#b8b8b1"/>
+              <text x="812" y="300" class="svg-note">4× the tokens, 7.6× the time</text>
+              <text x="812" y="318" class="svg-note">peak memory of the job 2,159 MB</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Measured here: CPU, one thread, synthetic clip, Hugging Face port (torch 2.15.0+cpu, transformers 5.27.1), one run per
+              setting; a second 16-frame encoder run took 23.4 s. Encoder plus predictor also returns <code>[1, 2048, 1024]</code>.
+              Source: <code>lab/results/video/hf_vitl_forward.json</code>; peak memory from the job's guard log.
+            </p>
+          </figure>
+
+          <h3>Wins, with conditions</h3>
+          <p>
+            The paper's evidence is real, and each piece carries a condition. Predicting features beats predicting pixels for the
+            same ViT-L/16, data and schedule, most on K400 with a frozen backbone, 73.7 against 68.6, while SSv2 frozen and K400
+            fine-tuning move by 0.2 (Table 1). The probe carries a large share. Replacing average pooling with an attentive probe,
+            one cross-attention block with a learned query, adds 17.0 on K400 (73.7 against 56.7) and 16.1 on SSv2 (66.2 against
+            50.1) for the same frozen encoder (Table 3) <span class="src">from the paper</span>. The paper's reason is that the loss
+            is unnormalised, so nothing makes the features linearly separable. Against image models the split is motion against
+            appearance: SSv2 72.2 against DINOv2 g/14's 50.6, but K400 81.9 against 83.4, ImageNet 77.4 against 86.2 and iNat21
+            72.6 against 88.8 (Table 6). Masking matters as much: random tubes score 51.5 on K400 against multi-block's 72.9
+            (Table 4, ViT-B).
+          </p>
+          <p>
+            Protocols also move between headline and table. The abstract's 77.9% on ImageNet uses a two-layer attentive probe;
+            Table 6 and the README report the one-layer probe's 77.4 (<a href="../register/#D127">D127</a>, class D). V-JEPA 2 then
+            moves to a 4-block probe, so v1 and v2 numbers are not on one protocol. Table 6 lists ViT-L/16 at "200M" parameters;
+            built from the repo on a meta device it has 305.5M (<a href="../register/#D106">D106</a>)
+            <span class="recon">measured here</span> (<code>v1_param_counts.csv</code>).
+          </p>
+
+          <h3>V-JEPA's code against its own appendix</h3>
+          <p>
+            The drift Part 2 found in I-JEPA (<a href="../register/#D25">D25</a>–<a href="../register/#D27">D27</a>) is here too
+            (<a href="../register/#D187">D187</a>, class C). Appendix C stretches every schedule by 1.25 and stops training at 80%
+            of it, yet lists the EMA as 0.998 → 1.0. The code's ramp therefore ends at 0.998 + 0.002/1.25 ≈ 0.9996
+            (<code>jepa/app/vjepa/train.py:301-303</code>) <span class="recon">reconstruction</span>. Weight decay is "linearly
+            increased from 0.04 to 0.4"; the code ramps it on a cosine (<a href="../register/#D103">D103</a>). The probe is
+            "12 heads, each of dimension 12"; the eval builds it with the encoder's own heads and width, 16 heads of 64 for ViT-L
+            (<a href="../register/#D105">D105</a>). And the code clips gradients at norm 10 once <code>epoch &gt; warmup</code>,
+            after the 12K-iteration warmup; the paper's table lists no clipping (<a href="../register/#D104">D104</a>). V-JEPA 2
+            drops the clipping and fixes the EMA at 0.99925 (<a href="../register/#D131">D131</a>).
+          </p>

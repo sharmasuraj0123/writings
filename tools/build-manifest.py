@@ -17,8 +17,10 @@ Every document folder with an index.html becomes one manifest entry:
     "perplexity-space" when it starts with "perplexity-space/", section
     "html" when it starts with "html/" (the html/findings/ register page is
     not a post, so it is linked from the hub and the parts, not indexed),
-    or section "harnesses" when it starts with "harnesses/" (likewise, the
-    harnesses/register/ findings register is linked, not indexed)
+    section "harnesses" when it starts with "harnesses/" (likewise, the
+    harnesses/register/ findings register is linked, not indexed), or section
+    "jepa" when it starts with "jepa/" (likewise, the jepa/register/ findings
+    register is linked, not indexed)
 
 The loader at research/index.html fetches the manifest at runtime, so a new
 log starts loading as soon as this script has run once:
@@ -101,7 +103,7 @@ def main() -> int:
         entry["date"] = previous.get(entry["path"], entry["date"])
         entries.append(entry)
 
-    # Root-level posts (and the chromium/, git/, docker/, terraform/, kafka/, harbor/, llvm/, pubsub/, platonic-representations/, fabric/, coder/, pierre/, perplexity-space/, html/ and harnesses/ collections) are indexed by posts.json;
+    # Root-level posts (and the chromium/, git/, docker/, terraform/, kafka/, harbor/, llvm/, pubsub/, platonic-representations/, fabric/, coder/, pierre/, perplexity-space/, html/, harnesses/ and jepa/ collections) are indexed by posts.json;
     # mirror them here so the research log and the viewer never disagree.
     posts = json.loads((ROOT / "posts.json").read_text(encoding="utf-8")).get("posts", [])
     # posts.json carries the measured reading time (words ÷ 225, prose only); it wins.
@@ -131,14 +133,15 @@ def main() -> int:
                    else "pierre" if slug.startswith("pierre/")
                    else "perplexity-space" if slug.startswith("perplexity-space/")
                    else "html" if slug.startswith("html/")
-                   else "harnesses" if slug.startswith("harnesses/") else "research")
+                   else "harnesses" if slug.startswith("harnesses/")
+                   else "jepa" if slug.startswith("jepa/") else "research")
         entries.append({"slug": slug.split("/")[-1], "path": f"{slug}/", "section": section,
                         **meta_of(index), "date": post.get("published") or date_of(index),
                         "minutes": post.get("readingMinutes") or meta_of(index)["minutes"]})
         seen.add(f"{slug}/")
 
-    order = {"foundations": 0, "research": 1, "chromium": 2, "git": 3, "docker": 4, "terraform": 5, "kafka": 6, "harbor": 7, "llvm": 8, "pubsub": 9, "platonic-representations": 10, "pierre": 11, "coder": 12, "fabric": 13, "perplexity-space": 14, "html": 15, "harnesses": 16}
-    entries.sort(key=lambda e: (order.get(e["section"], 17), e["date"]))
+    order = {"foundations": 0, "research": 1, "chromium": 2, "git": 3, "docker": 4, "terraform": 5, "kafka": 6, "harbor": 7, "llvm": 8, "pubsub": 9, "platonic-representations": 10, "pierre": 11, "coder": 12, "fabric": 13, "perplexity-space": 14, "html": 15, "harnesses": 16, "jepa": 17}
+    entries.sort(key=lambda e: (order.get(e["section"], 18), e["date"]))
     entries.reverse()  # newest first within a section; sections keep their blocks
 
     MANIFEST.write_text(json.dumps({"entries": entries}, indent=2) + "\n", encoding="utf-8")

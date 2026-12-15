@@ -1,0 +1,211 @@
+          <h2 id="p5-actions-context"><span class="secnum">{{S}}</span>Actions, context and the causal mask</h2>
+          <p>
+            The predictor is where the action enters, and the systems use three ways in: concatenation, adaptive layer norm and a
+            recurrent cell. The papers' ablations say the choice matters little. Two other settings matter much more: whether the
+            predictor can see the future during training, and how many past frames it sees at all.
+          </p>
+
+          <h3>Three ways in</h3>
+          <p>
+            <strong>Concatenation.</strong> DINO-WM embeds the action and the robot's own state (proprioception) into 10 dimensions
+            each and tiles both onto every one of the 196 patch vectors, so the predictor runs at width 384 + 10 + 10 = 404
+            (<code>dino_wm/models/visual_world_model.py:102-109</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            <strong>Adaptive layer norm.</strong> LeWM's action embedding produces six vectors per predictor block, a shift, a scale and
+            a gate for the attention and for the MLP, and the layer that makes them starts at zero. Each block therefore starts as the
+            identity with respect to the action (AdaLN-zero). <code>le-wm/module.py:98-110</code>:
+          </p>
+<pre><code>        self.adaLN_modulation = nn.Sequential(
+            nn.SiLU(), nn.Linear(dim, 6 * dim, bias=True)
+        )
+
+        nn.init.constant_(self.adaLN_modulation[-1].weight, 0)
+        nn.init.constant_(self.adaLN_modulation[-1].bias, 0)
+
+    def forward(self, x, c):
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            self.adaLN_modulation(c).chunk(6, dim=-1)
+        )
+        x = x + gate_msa * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))
+        x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))</code></pre>
+          <p>
+            JEPA-WMs uses the same six vectors with a non-zero start: AdaLN-zero is the special case
+            <code>init_scale_factor_adaln == 0</code>, and the default is 10
+            (<code>jepa-wms/app/plan_common/models/AdaLN_vit.py:86</code>, <code>:270-273</code>). Its paper explains why: "AdaLN-zero
+            underperforms AdaLN on the environments that provide the most reliable signal (DROID, PushT, Maze)". It also finds the
+            whole question small: AdaLN with rotary position embeddings has the best average, "the advantage is slight", and on
+            Metaworld plain sine-cosine positions with feature concatenation do best (2512.24497 v4 §5.2)
+            <span class="src">from the paper</span>.
+          </p>
+          <p>
+            <strong>A recurrent cell.</strong> PLDM and EB-JEPA feed the raw 2-D action as the input of a GRU whose hidden state is
+            the 512-d latent, one step per call (<code>eb_jepa/eb_jepa/architectures.py:419-430</code>). PLDM's paper says "a 2-layer
+            Gated recurrent unit … with 512 hidden dimensions" and prints a predictor of 793,600 parameters (2502.14819 v4 App. D.1.3).
+            The shipped config sets <code>rnn_layers: 1</code>
+            (<code>PLDM/pldm/configs/wall/icml/seqlen90_3M.yaml:79-81</code>), and the printed count is one layer. Building EB-JEPA's
+            example, which turns out to be PLDM's model, gives an encoder of 1,426,096 and a predictor of 793,600 parameters, exactly the
+            paper's numbers: a one-layer GRU of 3·(512·(2 + 512) + 2·512) = 792,576 plus the 1,024-parameter LayerNorm it shares with
+            the encoder <span class="recon">measured here</span> (<code>ebjepa/ebjepa_ac_cpu_3steps_b16.json</code>). A second layer
+            would add another 1,575,936 (<a href="../register/#D138">D138</a>, class C). The same run shows EB-JEPA's state is 512-d,
+            where its Table 6 lists "Latent dimension d" 32; 32 is the IMPALA encoder's channel width
+            (<a href="../register/#D141">D141</a>, class C).
+          </p>
+
+          <h3>The mask that stops cheating</h3>
+          <p>
+            A transformer predictor trained on a clip sees every frame at once. Without a mask, a token in frame 2 can read frame 3,
+            and predicting frame 3 becomes copying. DINO-WM builds a block lower-triangular mask over frames.
+            <code>dino_wm/models/vit.py:13-21</code>:
+          </p>
+<pre><code>def generate_mask_matrix(npatch, nwindow):
+    zeros = torch.zeros(npatch, npatch)
+    ones = torch.ones(npatch, npatch)
+    rows = []
+    for i in range(nwindow):
+        row = torch.cat([ones] * (i+1) + [zeros] * (nwindow - i-1), dim=1)
+        rows.append(row)
+    mask = torch.cat(rows, dim=0).unsqueeze(0).unsqueeze(0)
+    return mask</code></pre>
+          <p>
+            Line 58 then calls <code>generate_mask_matrix(NUM_PATCHES, NUM_FRAMES).to('cuda')</code>, from module-level globals, so the
+            predictor cannot be built on a CPU-only machine without patching that call
+            (<a href="../register/#D136">D136</a>). Patched to stay on the CPU, it produces a <code>[1, 1, 588, 588]</code> mask for three
+            frames of 196 tokens <span class="recon">measured here</span> (<code>dinowm/dinowm_predictor_cpu_b10.json</code>).
+            DINO-WM's Table 6 shows what the mask is worth: "the model can cheat during training by attending to future frames"
+            (Figure {{fig-p5-block-causal-mask}}).
+          </p>
+
+          <figure class="figure wide" id="fig-p5-block-causal-mask">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Frame-causal attention over three frames of patches, and what removing it does to Push-T</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 1000 370" style="min-width: 700px" role="img" aria-label="Left: DINO-WM's frame-causal attention mask for three frames of 196 patch tokens each, a 588 by 588 matrix shown as a 3 by 3 grid of 196 by 196 blocks. Blocks on and below the diagonal are ones, so a token in frame k attends to frames 1 to k; blocks above the diagonal are zeros. The mask built on this machine from the repo code has shape 1 by 1 by 588 by 588. Right: Push-T success from DINO-WM Table 6 against history length h. With the mask, success is 0.76, 0.88 and 0.92 for h of 1, 2 and 3. Without it, 0.76, 0.36 and 0.08.">
+                <text x="20" y="22" class="svg-lane">DINO-WM FRAME-CAUSAL MASK · 3 FRAMES = 588 TOKENS</text>
+                <text x="174" y="50" text-anchor="middle" class="svg-sub">frame 1</text>
+                <text x="122" y="106" text-anchor="end" class="svg-sub">frame 1</text>
+                <rect x="130" y="58" width="88" height="88" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="174" y="100" text-anchor="middle" class="svg-sub" style="fill:#252525">196 × 196</text>
+                <text x="174" y="115" text-anchor="middle" class="svg-sub" style="fill:#252525">ones</text>
+                <rect x="218" y="58" width="88" height="88" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="262" y="106" text-anchor="middle" class="svg-sub">zeros</text>
+                <rect x="306" y="58" width="88" height="88" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="350" y="106" text-anchor="middle" class="svg-sub">zeros</text>
+                <text x="262" y="50" text-anchor="middle" class="svg-sub">frame 2</text>
+                <text x="122" y="194" text-anchor="end" class="svg-sub">frame 2</text>
+                <rect x="130" y="146" width="88" height="88" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="174" y="188" text-anchor="middle" class="svg-sub" style="fill:#252525">196 × 196</text>
+                <text x="174" y="203" text-anchor="middle" class="svg-sub" style="fill:#252525">ones</text>
+                <rect x="218" y="146" width="88" height="88" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="262" y="188" text-anchor="middle" class="svg-sub" style="fill:#252525">196 × 196</text>
+                <text x="262" y="203" text-anchor="middle" class="svg-sub" style="fill:#252525">ones</text>
+                <rect x="306" y="146" width="88" height="88" fill="#ffffff" stroke="#b8b8b1"/>
+                <text x="350" y="194" text-anchor="middle" class="svg-sub">zeros</text>
+                <text x="350" y="50" text-anchor="middle" class="svg-sub">frame 3</text>
+                <text x="122" y="282" text-anchor="end" class="svg-sub">frame 3</text>
+                <rect x="130" y="234" width="88" height="88" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="174" y="276" text-anchor="middle" class="svg-sub" style="fill:#252525">196 × 196</text>
+                <text x="174" y="291" text-anchor="middle" class="svg-sub" style="fill:#252525">ones</text>
+                <rect x="218" y="234" width="88" height="88" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="262" y="276" text-anchor="middle" class="svg-sub" style="fill:#252525">196 × 196</text>
+                <text x="262" y="291" text-anchor="middle" class="svg-sub" style="fill:#252525">ones</text>
+                <rect x="306" y="234" width="88" height="88" fill="#e0ebf2" stroke="#3c6f97"/>
+                <text x="350" y="276" text-anchor="middle" class="svg-sub" style="fill:#252525">196 × 196</text>
+                <text x="350" y="291" text-anchor="middle" class="svg-sub" style="fill:#252525">ones</text>
+                <text x="122" y="50" text-anchor="end" class="svg-sub">query ↓ key →</text>
+                <text x="130" y="344" class="svg-sub">mask [1, 1, 588, 588], built here from repo code</text>
+                <text x="130" y="362" class="svg-note">planning grows the context 1 → 2 → 3 → 3 → 3 frames</text>
+                <text x="540" y="22" class="svg-lane">PUSH-T SUCCESS VS HISTORY h · TABLE 6</text>
+                <line x1="590" y1="300.0" x2="930" y2="300.0" stroke="#deded9"/>
+                <text x="582" y="304.0" text-anchor="end" class="svg-sub">0</text>
+                <line x1="590" y1="185.0" x2="930" y2="185.0" stroke="#deded9"/>
+                <text x="582" y="189.0" text-anchor="end" class="svg-sub">0.5</text>
+                <line x1="590" y1="70.0" x2="930" y2="70.0" stroke="#deded9"/>
+                <text x="582" y="74.0" text-anchor="end" class="svg-sub">1</text>
+                <text x="620" y="320" text-anchor="middle" class="svg-sub">h = 1</text>
+                <text x="760" y="320" text-anchor="middle" class="svg-sub">h = 2</text>
+                <text x="900" y="320" text-anchor="middle" class="svg-sub">h = 3</text>
+                <polyline points="620,125.2 760,97.6 900,88.4" fill="none" stroke="#3c6f97" stroke-width="2.2"/>
+                <polyline points="620,125.2 760,217.2 900,281.6" fill="none" stroke="#ad4b43" stroke-width="2.2"/>
+                <circle cx="620" cy="125.2" r="3.5" fill="#3c6f97"/>
+                <text x="620" y="115.2" text-anchor="middle" class="svg-sub" style="fill:#252525">0.76</text>
+                <circle cx="760" cy="97.6" r="3.5" fill="#3c6f97"/>
+                <text x="760" y="87.6" text-anchor="middle" class="svg-sub" style="fill:#252525">0.88</text>
+                <circle cx="900" cy="88.4" r="3.5" fill="#3c6f97"/>
+                <text x="900" y="78.4" text-anchor="middle" class="svg-sub" style="fill:#252525">0.92</text>
+                <circle cx="760" cy="217.2" r="3.5" fill="#ad4b43"/>
+                <text x="770" y="221.2" text-anchor="start" class="svg-sub" style="fill:#252525">0.36</text>
+                <circle cx="900" cy="281.6" r="3.5" fill="#ad4b43"/>
+                <text x="910" y="285.6" text-anchor="start" class="svg-sub" style="fill:#252525">0.08</text>
+                <line x1="590" y1="346" x2="620" y2="346" stroke="#3c6f97" stroke-width="2.2"/><text x="628" y="350" class="svg-sub">with the mask</text>
+                <line x1="740" y1="346" x2="770" y2="346" stroke="#ad4b43" stroke-width="2.2"/><text x="778" y="350" class="svg-sub">without it</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              With one frame of history the mask changes nothing; with three, the unmasked model has learned to copy and plans at 0.08.
+              Left: the mask as <code>generate_mask_matrix</code> builds it, measured shape. Right: 2411.04983 v2 App. A.4.2, Table 6, the
+              paper's own GPU numbers.
+            </p>
+          </figure>
+
+          <h3>How much past, and how far ahead</h3>
+          <p>
+            Little past is needed. In JEPA-WMs, going from one context frame to two is a large jump, since two frames give velocity;
+            the optimum is 3 frames in simulation and 5 on DROID, and the training context W must be at least the planning context
+            (2512.24497 v4 §5.2). DINO-WM's planner starts each imagined rollout from one observed frame and grows the context one
+            prediction at a time, so a horizon-5 rollout calls the predictor with 1, 2, 3, 3 and 3 frames
+            (<code>dino_wm/plan.py:251-253</code>) <span class="src">from the code</span>.
+          </p>
+          <p>
+            DINO-WM and LeWM train teacher-forced: every prediction starts from true frames. JEPA-WMs adds k-step rollout losses with
+            truncated back-propagation, so each term back-propagates through one predictor call. With
+            <code>rollout_stop_gradient</code>, the model's own earlier outputs are detached before they are fed back.
+            <code>jepa-wms/app/vjepa_wm/video_wm.py:619-629</code>:
+          </p>
+<pre><code>            # Forward prediction with optional context window
+            next_vid_feats, next_act_feats, next_prop_feats = self.forward_pred(
+                vid_feats[:, -ctxt_window:].detach() if rollout_stop_gradient else vid_feats[:, -ctxt_window:],
+                act_feats[:, -ctxt_window:],
+                (
+                    prop_feats[:, -ctxt_window:].detach()
+                    if rollout_stop_gradient and prop_feats is not None
+                    else prop_feats[:, -ctxt_window:] if prop_feats is not None else prop_feats
+                ),
+                debug=debug,
+            )</code></pre>
+          <p>
+            Two rollout steps help in simulation and more hurt; on DROID the optimum moves to 6. The paper's bound has the error growing
+            like Λ<sup>H</sup> for a Λ-Lipschitz predictor (2512.24497 v4 §5.2, App. D Proposition 1).
+          </p>
+          <p>
+            EB-JEPA's paper writes the multistep loss as a sum of k-step losses, ℒ<sub>pred</sub> = Σ<sub>k=1..K</sub> ℒ<sub>k</sub>,
+            with truncated back-propagation as an option (2602.03604 v3 §4, Eqs. 9–11). The code does something else: one 8-step
+            open-loop rollout seeded by a single true latent (<code>effective_ctxt_window</code> is 1 for a recurrent predictor,
+            <code>:167</code>), each step regressed onto the next encoded frame, and no detach anywhere,
+            so gradients flow through the whole rollout and into the targets (<a href="../register/#D142">D142</a>, class C).
+            <code>eb_jepa/eb_jepa/jepa.py:169-190</code>:
+          </p>
+<pre><code>            predicted_states = state[:, :, :effective_ctxt_window]
+            for i in range(nsteps):
+                # Take last ctxt_window_time states
+                context_states = predicted_states[:, :, -effective_ctxt_window:]
+                # Take corresponding actions
+                if actions_encoded is not None:
+                    context_actions = actions_encoded[
+                        :, :, max(0, i + 1 - effective_ctxt_window) : i + 1
+                    ]
+                else:
+                    context_actions = None
+                # Predict and take only last timestep
+                pred_step = self.predictor(context_states, context_actions)[:, :, -1:]
+                # Append prediction to sequence
+                predicted_states = torch.cat([predicted_states, pred_step], dim=2)
+                # Collect step if requested
+                if return_all_steps:
+                    all_steps.append(predicted_states.clone())
+                if compute_loss:
+                    ploss += (
+                        self.predcost(pred_step, state[:, :, i + 1 : i + 2]) / nsteps
+                    )</code></pre>

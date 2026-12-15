@@ -1,0 +1,177 @@
+          <h2 id="p3-what-the-code-does"><span class="secnum">{{S}}</span>What I-JEPA and V-JEPA actually ship</h2>
+          <p>
+            The I-JEPA paper defines collapse in energy terms and says a JEPA is as exposed to it as any joint-embedding
+            architecture. Its remedy is an asymmetry between the two encoders, not a loss term <span class="src">from the
+            paper</span> (arXiv 2301.08243 v3, §2). The code bears that out. <a href="../i-jepa/#p2-step">Part 2</a> walks one
+            training step; here only its anti-collapse pieces are named <span class="src">from the code</span>:
+          </p>
+          <ul>
+            <li>the target encoder is a <code>deepcopy</code> of the context encoder with <code>requires_grad = False</code>,
+              so the EMA update is the only thing that moves it (<code>ijepa/src/train.py:169</code>, <code>:224-225</code>);</li>
+            <li>targets are computed under <code>torch.no_grad()</code> and layer-normed over the feature dimension before the
+              target blocks are cut out (<code>train.py:295-301</code>);</li>
+            <li>the predictor projects into a narrower width, appends learned mask tokens carrying the target positions, and
+              returns only the mask-token outputs (<code>src/models/vision_transformer.py:298-324</code>);</li>
+            <li>the loss is a plain smooth-L1, with no variance, covariance, contrastive or entropy term anywhere
+              (<code>train.py:310-313</code>);</li>
+            <li>the momentum ramps linearly from 0.996 to 1.0 over all iterations in every shipped config, so the target is
+              frozen by the last step (<code>configs/in1k_vith14_ep300.yaml:42-44</code>).</li>
+          </ul>
+          <p>
+            The paper calls the EMA target encoder essential, citing earlier ViT joint-embedding work, but shows no I-JEPA run
+            without it <span class="src">from the paper</span> (v3 §3; the ablations in §9 and Appendix C cover masking,
+            predictor depth and target representation, not EMA). It also writes the loss as a squared L2 on un-normalised targets.
+            The term that has to avoid collapse is the one where paper and code differ most
+            (<a href="../register/#D25">D25</a>, class C).
+          </p>
+
+          <h3>V-JEPA v1: a hinge that ships at zero</h3>
+          <p>
+            V-JEPA v1 keeps the same structure, with an L1 loss, layer-normed targets under <code>no_grad</code> and momentum
+            from 0.998 towards 1.0 (<code>jepa/configs/pretrain/vitl16.yaml:88-90</code>). The paper's appendix lists the same
+            0.998 → 1.0, but the code stretches the ramp by <code>ipe_scale: 1.25</code> and training stops at 80% of it, so the
+            momentum ends near 0.9996 (<a href="../register/#D187">D187</a>, class C; <a href="../video/#p4-objective">Part 4</a>).
+            Its training step also carries
+            something the paper never mentions, <code>jepa/app/vjepa/train.py:448-459</code>:
+          </p>
+<pre><code>                def reg_fn(z):
+                    return sum([torch.sqrt(zi.var(dim=1) + 0.0001) for zi in z]) / len(z)
+
+                # Step 1. Forward
+                loss_jepa, loss_reg = 0., 0.
+                with torch.cuda.amp.autocast(dtype=dtype, enabled=mixed_precision):
+                    h = forward_target(clips)
+                    z = forward_context(clips, h)
+                    loss_jepa = loss_fn(z, h)  # jepa prediction loss
+                    pstd_z = reg_fn(z)  # predictor variance across patches
+                    loss_reg += torch.mean(F.relu(1.-pstd_z))
+                loss = loss_jepa + reg_coeff * loss_reg</code></pre>
+          <p>
+            That is a VICReg-style hinge, <code>relu(1 − std)</code>, on the predictor's outputs. All three shipped pretraining
+            configs set its weight to zero, <code>jepa/configs/pretrain/vitl16.yaml:35-37</code>:
+          </p>
+<pre><code>loss:
+  loss_exp: 1.0
+  reg_coeff: 0.0</code></pre>
+          <p>
+            So the released V-JEPA models trained with no explicit anti-collapse term, and the paper's description of the
+            objective has none (<a href="../register/#D51">D51</a>, class C). Note the axis: <code>zi.var(dim=1)</code> is the
+            variance across patches within each clip, not across clips. <a href="#p3-regularisers-to-lejepa">The regulariser
+            section</a> switches it on in the toy and shows what that axis costs.
+          </p>
+
+          <h3>V-JEPA 2 deletes it; 2.1 and 2-AC change other things</h3>
+          <p>
+            V-JEPA 2's step has no <code>reg_fn</code> and no regulariser variable at all
+            (<code>vjepa2/app/vjepa/train.py:440-456</code>). Its momentum is a constant 0.99925, start equal to end, in all 15
+            V-JEPA 2 and 2.1 configs at the pin (<code>configs/train/vitl16/pretrain-256px-16f.yaml:87-89</code>), applied by the
+            same rule as I-JEPA's, vectorised with <code>torch._foreach_*</code> (<code>train.py:470-478</code>). V-JEPA 2.1 adds a
+            second loss on the visible tokens, weighted by a <code>lambda</code>, and a guard that skips the optimiser step when
+            the loss spikes above the mean plus k standard deviations of recent losses (<code>app/vjepa_2_1/train.py:689-720</code>).
+            Neither is an anti-collapse term. In V-JEPA 2-AC the frozen pretrained encoder makes both the predictor's inputs and its
+            targets, no EMA runs, and only the action-conditioned predictor learns, so representation collapse is impossible by
+            construction (<code>app/vjepa_droid/train.py:409-449</code>). The online encoder is still handed to
+            <code>init_opt</code> (<code>:257-259</code>) but never called in the step <span class="src">from the code</span>.
+            The change from v1 to 2 is recorded as <a href="../register/#D92">D92</a> (class E); why Meta made it is
+            <a href="../video/#p4-objective">Part 4's question</a>.
+          </p>
+
+          <figure class="figure" id="fig-p3-anatomy">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Where the anti-collapse lives, method by method: the explicit-term column is almost empty</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 700 342" style="min-width: 700px" role="img" aria-label="Table drawn as a figure: one row each for I-JEPA, V-JEPA v1, V-JEPA 2, V-JEPA 2.1, V-JEPA 2-AC and LeJEPA, with columns for the target branch, no_grad, target LayerNorm, predictor, explicit anti-collapse term and EMA momentum. The highlighted explicit-term column reads none for I-JEPA, a std hinge at weight 0 for V-JEPA v1, none with the hook deleted for V-JEPA 2, a context loss that is not anti-collapse for V-JEPA 2.1, not needed for the frozen-encoder V-JEPA 2-AC, and SIGReg at lambda 0.05 for LeJEPA. Momentum: 0.996 to 1.0, 0.998 towards 1.0 but stopping near 0.9996, 0.99925 constant, 0.99925 clamped, no EMA, no EMA.">
+                <rect x="462" y="22" width="128" height="306" fill="#f7e3c8"/>
+                <text x="16" y="40" class="svg-lane">METHOD</text>
+                <text x="102" y="40" class="svg-lane">TARGET BRANCH</text>
+                <text x="222" y="40" class="svg-lane">NO_GRAD</text>
+                <text x="282" y="40" class="svg-lane">LN</text>
+                <text x="346" y="40" class="svg-lane">PREDICTOR</text>
+                <text x="468" y="40" class="svg-lane">EXPLICIT TERM</text>
+                <text x="596" y="40" class="svg-lane">MOMENTUM</text>
+                <line x1="10" y1="52" x2="696" y2="52" stroke="#252525"/>
+                <text x="16" y="79" class="svg-step" style="font-weight: 600">I-JEPA</text>
+                <text x="102" y="72" class="svg-step">EMA copy</text>
+                <text x="102" y="88" class="svg-sub">requires_grad off</text>
+                <text x="222" y="79" class="svg-step">yes</text>
+                <text x="282" y="79" class="svg-step">yes</text>
+                <text x="346" y="72" class="svg-step">narrower ViT</text>
+                <text x="346" y="88" class="svg-sub">+ mask tokens</text>
+                <text x="468" y="79" class="svg-step">none</text>
+                <text x="596" y="72" class="svg-step">0.996 → 1.0</text>
+                <text x="596" y="88" class="svg-sub">linear ramp</text>
+                <line x1="10" y1="98" x2="696" y2="98" stroke="#deded9"/>
+                <text x="16" y="125" class="svg-step" style="font-weight: 600">V-JEPA v1</text>
+                <text x="102" y="118" class="svg-step">EMA copy</text>
+                <text x="102" y="134" class="svg-sub">requires_grad off</text>
+                <text x="222" y="125" class="svg-step">yes</text>
+                <text x="282" y="125" class="svg-step">yes</text>
+                <text x="346" y="125" class="svg-step">ViT predictor</text>
+                <text x="468" y="118" class="svg-step">std hinge</text>
+                <text x="468" y="134" class="svg-sub">reg_coeff: 0.0</text>
+                <text x="596" y="118" class="svg-step">0.998 → 1.0</text>
+                <text x="596" y="134" class="svg-sub">stops ≈ 0.9996</text>
+                <line x1="10" y1="144" x2="696" y2="144" stroke="#deded9"/>
+                <text x="16" y="171" class="svg-step" style="font-weight: 600">V-JEPA 2</text>
+                <text x="102" y="164" class="svg-step">EMA copy</text>
+                <text x="102" y="180" class="svg-sub">requires_grad off</text>
+                <text x="222" y="171" class="svg-step">yes</text>
+                <text x="282" y="171" class="svg-step">yes</text>
+                <text x="346" y="171" class="svg-step">ViT predictor</text>
+                <text x="468" y="164" class="svg-step">none</text>
+                <text x="468" y="180" class="svg-sub">reg_fn deleted</text>
+                <text x="596" y="164" class="svg-step">0.99925</text>
+                <text x="596" y="180" class="svg-sub">start = end</text>
+                <line x1="10" y1="190" x2="696" y2="190" stroke="#deded9"/>
+                <text x="16" y="217" class="svg-step" style="font-weight: 600">V-JEPA 2.1</text>
+                <text x="102" y="217" class="svg-step">EMA copy</text>
+                <text x="222" y="217" class="svg-step">yes</text>
+                <text x="282" y="210" class="svg-step">yes</text>
+                <text x="282" y="226" class="svg-sub">per level</text>
+                <text x="346" y="217" class="svg-step">ViT predictor</text>
+                <text x="468" y="210" class="svg-step">context loss</text>
+                <text x="468" y="226" class="svg-sub">not anti-collapse</text>
+                <text x="596" y="210" class="svg-step">0.99925</text>
+                <text x="596" y="226" class="svg-sub">clamped</text>
+                <line x1="10" y1="236" x2="696" y2="236" stroke="#deded9"/>
+                <text x="16" y="263" class="svg-step" style="font-weight: 600">V-JEPA 2-AC</text>
+                <text x="102" y="256" class="svg-step">frozen encoder</text>
+                <text x="102" y="272" class="svg-sub">not trained</text>
+                <text x="222" y="263" class="svg-step">yes</text>
+                <text x="282" y="263" class="svg-step">optional</text>
+                <text x="346" y="256" class="svg-step">action-cond.</text>
+                <text x="346" y="272" class="svg-sub">only part trained</text>
+                <text x="468" y="263" class="svg-step">not needed</text>
+                <text x="596" y="263" class="svg-step">no EMA</text>
+                <line x1="10" y1="282" x2="696" y2="282" stroke="#deded9"/>
+                <text x="16" y="309" class="svg-step" style="font-weight: 600">LeJEPA</text>
+                <text x="102" y="302" class="svg-step">same encoder</text>
+                <text x="102" y="318" class="svg-sub">SWA optional</text>
+                <text x="222" y="309" class="svg-step">no</text>
+                <text x="282" y="309" class="svg-step">—</text>
+                <text x="346" y="302" class="svg-step">none</text>
+                <text x="346" y="318" class="svg-sub">global-view mean</text>
+                <text x="468" y="302" class="svg-step">SIGReg</text>
+                <text x="468" y="318" class="svg-sub">λ = 0.05</text>
+                <text x="596" y="309" class="svg-step">no EMA</text>
+                <line x1="10" y1="328" x2="696" y2="328" stroke="#252525"/>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Read from the pins: <code>ijepa/src/train.py:169-336</code>, <code>jepa/app/vjepa/train.py:222-459</code>,
+              <code>vjepa2/app/vjepa/train.py:222-478</code>, <code>vjepa2/app/vjepa_2_1/train.py:361-737</code>,
+              <code>vjepa2/app/vjepa_droid/train.py:257-449</code>, and LeJEPA v3 §5.1 and §6.1 for the last row. "LN" is
+              LayerNorm on the targets; 2-AC applies it only when <code>normalize_reps</code> is set. Part 2's step figure shows
+              the data path; this one shows only the guards.
+            </p>
+          </figure>
+          <p>
+            Figure {{fig-p3-anatomy}} puts the six side by side. None of the five Meta systems trains with an active loss term
+            against collapse, and the one that has a hook ships it at zero. What the first four share is an asymmetry: the target
+            side gets no gradient, and the context side must pass through a predictor before it is compared. That is BYOL's 2020
+            recipe, which <a href="../the-idea/#p1-family-tree">Part 1's family tree</a> traces into I-JEPA. LeJEPA, the last
+            row, inverts the design: no EMA, no stop-gradient, no predictor, and one explicit term. The next section asks why the
+            asymmetric recipe works at all, given that the collapsed point is still a minimum of its loss.
+          </p>

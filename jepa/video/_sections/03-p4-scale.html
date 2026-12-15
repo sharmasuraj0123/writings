@@ -1,0 +1,254 @@
+          <h2 id="p4-scale"><span class="secnum">{{S}}</span>V-JEPA 2: what the scale-up is made of, and what the configs ship</h2>
+          <p>
+            V-JEPA 2's abstract claims pretraining on over a million hours of internet video, 77.3 top-1 on SSv2, 39.7 recall@5 on
+            Epic-Kitchens-100 action anticipation, and an action-conditioned post-training, 2-AC, on under 62 hours of unlabelled
+            robot video, deployed zero-shot on Franka arms in two labs (2506.09985 v1, Abstract) <span class="src">from the paper</span>.
+            The model keeps V-JEPA's tubelets, multi-block masks and loss, and replaces the sin-cos positions with 3D-RoPE, which the
+            paper says stabilises the largest models (§2.1).
+          </p>
+
+          <h3>Four ingredients, as the paper counts them</h3>
+          <p>
+            Starting from a V-JEPA ViT-L trained on 2M videos, the paper credits four changes with average-accuracy gains over six
+            tasks (§2.2, Figure 3). Data from 2M to 22M videos adds 1.0. Model size from 300M to 1B parameters (ViT-g) adds 1.5.
+            A longer schedule, 90K to 252K iterations, adds 0.8. Higher resolution and longer clips bring the total to 88.2, +4.0
+            in all <span class="src">from the paper</span>. The data is VideoMix22M, a weighted mix of SSv2, Kinetics, HowTo100M,
+            a curated slice of YT-Temporal-1B and ImageNet, with each image repeated as a 16-frame static clip (Table 1). The
+            curation is retrieval-based: scenes under 4 s are dropped, the remaining clips are clustered and matched against curated
+            target sets, and the result is credited with +1.4 over uncurated YT1B at ViT-L (App. A.1). The paper sizes YT1B twice: 1.4
+            million video-hours in the text, 1.6M hours in Table 1 (<a href="../register/#D108">D108</a>).
+          </p>
+          <p>
+            The schedule changes shape. V-JEPA warmed up and decayed on a cosine; V-JEPA 2 warms up, holds the learning rate
+            constant, then cools down (Table 9: 12K warmup steps from 1e-4 to 5.25e-4, then a 12K cooldown to 1e-6, at batch 3,072).
+            "We simplified the recipe from Bardes et al. (2024) by maintaining fixed teacher EMA and weight decay coefficients",
+            here 0.99925 and 0.04 (§2.4). Resolution rises only in the cooldown: train at 16 frames and 256 px, then cool down at 64
+            frames and 384 px. The paper credits this with an 8.4× saving in GPU time and estimates about 60 GPU-years to train
+            ViT-g at 64×384×384 from the start (§2.4). None of these runs can be checked on a CPU.
+          </p>
+          <p>
+            Evaluation changes too. V-JEPA 2's frozen-encoder probe is four blocks, three self-attention blocks and a
+            cross-attention block with a learned query (<code>num_probe_blocks: 4</code> in
+            <code>vjepa2/configs/eval/vitl/ssv2.yaml:12-13</code>), against V-JEPA's single cross-attention block
+            (<a href="../register/#D127">D127</a>). In Table 4 the six-task average is 86.0 (ViT-L), 86.4 (ViT-H), 87.5 (ViT-g) and
+            88.2 (ViT-g at 384 px), SSv2 rises from 73.7 to 77.3, and image-only encoders score 49.9 to 55.4 on SSv2. These numbers
+            are not comparable with V-JEPA's, which used a lighter probe.
+          </p>
+          <p>
+            The prediction headline is Epic-Kitchens-100 action anticipation: given video up to a moment, name the verb, noun and
+            action that come next. A probe with one classifier per target, each trained with a focal loss, reads the frozen ViT-g
+            at 384 px and reaches 39.7 recall@5, which the paper calls a 44% relative gain over PlausiVL (§6). The text calls the
+            LLM-based baselines "up to 7 billion parameters"; V-JEPA 2.1's Table 5 lists PlausiVL at 8B
+            (<a href="../register/#D115">D115</a>). Aligned to an 8B language model, V-JEPA 2 also reports video question-answering
+            scores, PerceptionTest 84.0 and MVP 44.5 among them (§1). Every one of these is a GPU result with a trained probe or
+            adapter on top of the frozen encoder.
+          </p>
+
+          <h3>What the configs ship</h3>
+          <p>
+            The release reaches none of that recipe exactly (Figure {{fig-p4-drift}}). Every V-JEPA 2 pretrain and cooldown config
+            trains on three video CSVs, K710, SSv2 and HowTo100M, at 0.335, 0.100 and 0.565
+            (<code>vjepa2/configs/train/vitg16/pretrain-256px-16f.yaml:9-16</code>) <span class="src">from the code</span>. Those
+            are the paper's weights renormalised after removing curated YT1B and ImageNet: 0.188 / (1 − 0.188 − 0.250) = 0.335.
+            Neither the curated list nor images appear (<a href="../register/#D109">D109</a>, class C). Whether the released
+            weights saw them cannot be settled from public artefacts.
+          </p>
+          <p>
+            The ViT-g pretrain config runs 800 epochs × 300 iterations = 240K steps, with a 40-epoch (12K) warmup to a learning
+            rate equal to <code>final_lr</code>, so it is constant after warmup. The paper's "252K" is both the total in the text
+            and the pre-cooldown length in the Figure 5 caption (<a href="../register/#D110">D110</a>). The cooldown is a separate
+            config with <code>is_anneal: true</code>, <code>final_lr: 1.0e-06</code> and <code>ipe_scale: 1.25</code>. The trainer
+            builds a linear decay whose horizon is <code>int(ipe_scale * num_epochs * iterations_per_epoch)</code>
+            (<code>vjepa2/app/vjepa/utils.py:253-259</code>), here 1.25 × 40 × 300 = 15,000 steps. The schedule itself,
+            <code>vjepa2/src/utils/schedulers.py:96-112</code>:
+          </p>
+<pre><code>class LinearDecaySchedule(object):
+
+    def __init__(self, optimizer, ref_lr, T_max, last_epoch=-1, final_lr=0.0):
+        self.optimizer = optimizer
+        self.ref_lr = ref_lr
+        self.final_lr = final_lr
+        self.T_max = T_max
+        self._step = 0.0
+
+    def step(self):
+        self._step += 1
+        progress = float(self._step) / float(max(1, self.T_max))
+        new_lr = self.ref_lr + progress * (self.final_lr - self.ref_lr)
+        for group in self.optimizer.param_groups:
+            group["lr"] = new_lr
+
+        return new_lr</code></pre>
+          <p>
+            The run stops after 12,000 of the 15,000 steps, at progress 0.8. The learning rate ends at 5.25e-4 − 0.8 × (5.25e-4 −
+            1e-6) = 1.058e-4, about a hundred times the paper's 1e-6 (<a href="../register/#D121">D121</a>, class D)
+            <span class="recon">reconstruction</span>. Two more configs are placeholders. The 256-px ViT-g cooldown runs 4 epochs × 30 iterations = 120 steps
+            against the paper's 12K. The ViT-L and ViT-H pretrain configs run <code>epochs: 10</code>, 3K steps inside a 40-epoch
+            warmup, so the learning rate peaks near 2.06e-4 of the intended 5.25e-4 and the configs cannot reproduce the released
+            ViT-L or ViT-H as written (D110). Figure {{fig-p4-schedules}} draws all four.
+          </p>
+
+          <figure class="figure" id="fig-p4-schedules">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">V-JEPA 2 learning rate: the paper's Table 9 against the shipped configs</p>
+            </div>
+            <div class="figure-body plain">
+              <svg viewBox="0 0 700 600" style="min-width: 640px" role="img" aria-label="Three line charts of learning rate for V-JEPA 2. Top, the whole ViT-g run: the paper warms up from 1e-4 to 5.25e-4 over 12K steps, holds it to 252K and cools down over 12K steps to 1e-6; the shipped configs warm up the same way, hold to 240K, then the 384-pixel cooldown runs 12K steps of a ramp planned for 15K and stops at 1.058e-4. Middle, the cooldown zoomed: paper to 1e-6 at 12K steps, shipped 384-pixel config stopping at 1.058e-4 at 12K, shipped 256-pixel config 120 steps also ending at 1.058e-4. Bottom, the ViT-L and ViT-H pretrain configs: 3K steps inside a 12K warmup, peaking at 2.06e-4 instead of 5.25e-4.">
+              <defs><marker id="fig-p4-schedules-dot" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6"><circle cx="5" cy="5" r="4" fill="#3c6f97"/></marker></defs>
+              <text x="20" y="36" class="svg-lane">V-JEPA 2 ViT-g, WHOLE RUN</text>
+              <line x1="80" y1="180.0" x2="660" y2="180.0" stroke="#deded9"/>
+              <text x="74" y="184.0" text-anchor="end" class="svg-sub">0</text>
+              <line x1="80" y1="158.3" x2="660" y2="158.3" stroke="#deded9"/>
+              <text x="74" y="162.3" text-anchor="end" class="svg-sub">1e-4</text>
+              <line x1="80" y1="136.7" x2="660" y2="136.7" stroke="#deded9"/>
+              <text x="74" y="140.7" text-anchor="end" class="svg-sub">2e-4</text>
+              <line x1="80" y1="115.0" x2="660" y2="115.0" stroke="#deded9"/>
+              <text x="74" y="119.0" text-anchor="end" class="svg-sub">3e-4</text>
+              <line x1="80" y1="93.3" x2="660" y2="93.3" stroke="#deded9"/>
+              <text x="74" y="97.3" text-anchor="end" class="svg-sub">4e-4</text>
+              <line x1="80" y1="71.7" x2="660" y2="71.7" stroke="#deded9"/>
+              <text x="74" y="75.7" text-anchor="end" class="svg-sub">5e-4</text>
+              <line x1="80" y1="50.0" x2="660" y2="50.0" stroke="#deded9"/>
+              <text x="74" y="54.0" text-anchor="end" class="svg-sub">6e-4</text>
+              <line x1="80.0" y1="180" x2="80.0" y2="185" stroke="#b8b8b1"/>
+              <text x="80.0" y="198" text-anchor="middle" class="svg-sub">0</text>
+              <line x1="105.8" y1="180" x2="105.8" y2="185" stroke="#b8b8b1"/>
+              <text x="105.8" y="198" text-anchor="middle" class="svg-sub">12K</text>
+              <line x1="208.9" y1="180" x2="208.9" y2="185" stroke="#b8b8b1"/>
+              <text x="208.9" y="198" text-anchor="middle" class="svg-sub">60K</text>
+              <line x1="337.8" y1="180" x2="337.8" y2="185" stroke="#b8b8b1"/>
+              <text x="337.8" y="198" text-anchor="middle" class="svg-sub">120K</text>
+              <line x1="466.7" y1="180" x2="466.7" y2="185" stroke="#b8b8b1"/>
+              <text x="466.7" y="198" text-anchor="middle" class="svg-sub">180K</text>
+              <line x1="595.6" y1="180" x2="595.6" y2="185" stroke="#b8b8b1"/>
+              <text x="595.6" y="198" text-anchor="middle" class="svg-sub">240K</text>
+              <text x="660" y="214" text-anchor="end" class="svg-sub">iteration</text>
+              <polyline points="80.0,158.3 105.8,66.2 621.3,66.2 647.1,179.8" fill="none" stroke="#d98226" stroke-width="2.0" stroke-dasharray="6 4"/>
+              <polyline points="80.0,158.3 105.8,66.2 595.6,66.2 621.3,157.1" fill="none" stroke="#3c6f97" stroke-width="1.8"/>
+              <circle cx="621.3" cy="157.1" r="3.5" fill="#3c6f97"/>
+              <text x="402.2" y="58.2" text-anchor="middle" class="svg-sub">5.25e-4 held (paper and shipped)</text>
+              <text x="587.0" y="145.3" text-anchor="end" class="svg-sub" style="fill:#3c6f97">shipped ends at 1.058e-4</text>
+              <text x="587.0" y="168.1" text-anchor="end" class="svg-sub" style="fill:#d98226">paper ends at 1e-6</text>
+              <line x1="420" y1="22" x2="446" y2="22" stroke="#d98226" stroke-width="2" stroke-dasharray="6 4"/><text x="452" y="26" class="svg-sub">paper, Table 9</text>
+              <line x1="550" y1="22" x2="576" y2="22" stroke="#3c6f97" stroke-width="1.8"/><text x="582" y="26" class="svg-sub">shipped</text>
+              <text x="20" y="256" class="svg-lane">THE COOLDOWN, ZOOMED</text>
+              <line x1="80" y1="390.0" x2="660" y2="390.0" stroke="#deded9"/>
+              <text x="74" y="394.0" text-anchor="end" class="svg-sub">0</text>
+              <line x1="80" y1="370.0" x2="660" y2="370.0" stroke="#deded9"/>
+              <text x="74" y="374.0" text-anchor="end" class="svg-sub">1e-4</text>
+              <line x1="80" y1="350.0" x2="660" y2="350.0" stroke="#deded9"/>
+              <text x="74" y="354.0" text-anchor="end" class="svg-sub">2e-4</text>
+              <line x1="80" y1="330.0" x2="660" y2="330.0" stroke="#deded9"/>
+              <text x="74" y="334.0" text-anchor="end" class="svg-sub">3e-4</text>
+              <line x1="80" y1="310.0" x2="660" y2="310.0" stroke="#deded9"/>
+              <text x="74" y="314.0" text-anchor="end" class="svg-sub">4e-4</text>
+              <line x1="80" y1="290.0" x2="660" y2="290.0" stroke="#deded9"/>
+              <text x="74" y="294.0" text-anchor="end" class="svg-sub">5e-4</text>
+              <line x1="80" y1="270.0" x2="660" y2="270.0" stroke="#deded9"/>
+              <text x="74" y="274.0" text-anchor="end" class="svg-sub">6e-4</text>
+              <line x1="80.0" y1="390" x2="80.0" y2="395" stroke="#b8b8b1"/>
+              <text x="80.0" y="408" text-anchor="middle" class="svg-sub">0</text>
+              <line x1="196.0" y1="390" x2="196.0" y2="395" stroke="#b8b8b1"/>
+              <text x="196.0" y="408" text-anchor="middle" class="svg-sub">3K</text>
+              <line x1="312.0" y1="390" x2="312.0" y2="395" stroke="#b8b8b1"/>
+              <text x="312.0" y="408" text-anchor="middle" class="svg-sub">6K</text>
+              <line x1="428.0" y1="390" x2="428.0" y2="395" stroke="#b8b8b1"/>
+              <text x="428.0" y="408" text-anchor="middle" class="svg-sub">9K</text>
+              <line x1="544.0" y1="390" x2="544.0" y2="395" stroke="#b8b8b1"/>
+              <text x="544.0" y="408" text-anchor="middle" class="svg-sub">12K</text>
+              <line x1="660.0" y1="390" x2="660.0" y2="395" stroke="#b8b8b1"/>
+              <text x="660.0" y="408" text-anchor="middle" class="svg-sub">15K</text>
+              <text x="660" y="424" text-anchor="end" class="svg-sub">cooldown step</text>
+              <polyline points="80.0,285.0 544.0,389.8" fill="none" stroke="#d98226" stroke-width="2.0" stroke-dasharray="6 4"/>
+              <polyline points="80.0,285.0 544.0,368.8" fill="none" stroke="#3c6f97" stroke-width="1.8"/>
+              <polyline points="544.0,368.8 660.0,389.8" fill="none" stroke="#b8b8b1" stroke-width="1.4" stroke-dasharray="2 3"/>
+              <circle cx="544.0" cy="368.8" r="3.5" fill="#3c6f97"/>
+              <polyline points="80.0,285.0 84.6,368.8" fill="none" stroke="#ad4b43" stroke-width="1.8"/>
+              <circle cx="84.6" cy="368.8" r="3" fill="#ad4b43"/>
+              <text x="551.7" y="358.8" class="svg-sub" style="fill:#3c6f97">384 px: 1.058e-4</text>
+              <text x="680" y="340.0" text-anchor="end" class="svg-sub">ramp planned to 15K</text>
+              <text x="103.2" y="384.0" class="svg-sub" style="fill:#ad4b43">256 px: 120 steps, also 1.058e-4</text>
+              <text x="20" y="456" class="svg-lane">ViT-L AND ViT-H PRETRAIN CONFIGS</text>
+              <line x1="80" y1="550.0" x2="660" y2="550.0" stroke="#deded9"/>
+              <text x="74" y="554.0" text-anchor="end" class="svg-sub">0</text>
+              <line x1="80" y1="523.3" x2="660" y2="523.3" stroke="#deded9"/>
+              <text x="74" y="527.3" text-anchor="end" class="svg-sub">2e-4</text>
+              <line x1="80" y1="496.7" x2="660" y2="496.7" stroke="#deded9"/>
+              <text x="74" y="500.7" text-anchor="end" class="svg-sub">4e-4</text>
+              <line x1="80" y1="470.0" x2="660" y2="470.0" stroke="#deded9"/>
+              <text x="74" y="474.0" text-anchor="end" class="svg-sub">6e-4</text>
+              <line x1="80.0" y1="550" x2="80.0" y2="555" stroke="#b8b8b1"/>
+              <text x="80.0" y="568" text-anchor="middle" class="svg-sub">0</text>
+              <line x1="225.0" y1="550" x2="225.0" y2="555" stroke="#b8b8b1"/>
+              <text x="225.0" y="568" text-anchor="middle" class="svg-sub">3K</text>
+              <line x1="370.0" y1="550" x2="370.0" y2="555" stroke="#b8b8b1"/>
+              <text x="370.0" y="568" text-anchor="middle" class="svg-sub">6K</text>
+              <line x1="515.0" y1="550" x2="515.0" y2="555" stroke="#b8b8b1"/>
+              <text x="515.0" y="568" text-anchor="middle" class="svg-sub">9K</text>
+              <line x1="660.0" y1="550" x2="660.0" y2="555" stroke="#b8b8b1"/>
+              <text x="660.0" y="568" text-anchor="middle" class="svg-sub">12K</text>
+              <text x="660" y="584" text-anchor="end" class="svg-sub">iteration</text>
+              <polyline points="80.0,536.7 660.0,480.0" fill="none" stroke="#b8b8b1" stroke-width="1.4" stroke-dasharray="5 4"/>
+              <polyline points="80.0,536.7 225.0,522.5" fill="none" stroke="#3c6f97" stroke-width="2.0"/>
+              <circle cx="225.0" cy="522.5" r="3.5" fill="#3c6f97"/>
+              <text x="234.7" y="538.5" class="svg-sub" style="fill:#3c6f97">run ends at 3K: 2.06e-4</text>
+              <text x="447.3" y="484.7" text-anchor="end" class="svg-sub">40-epoch warmup to 5.25e-4</text>
+              </svg>
+            </div>
+            <p class="figure-caption">
+              Computed from the configs and <code>schedulers.py</code>, not from training logs, which are not released. The paper's
+              trace follows the Figure 5 caption (252K, then 12K of cooldown); its text calls 252K the total. EMA momentum is 0.99925
+              throughout in every V-JEPA 2 config; V-JEPA ramped it from 0.998.
+            </p>
+          </figure>
+
+          <h3>Release day, and what V-JEPA 2 dropped</h3>
+          <p>
+            The cooldown configs shipped on 9 June 2025 with <code>is_anneal: true</code> and an <code>anneal_ckpt</code>, but the
+            trainer of that commit, <code>11b731c</code>, read neither key. Anneal handling and <code>LinearDecaySchedule</code>
+            arrived on 15 August 2025 in <code>2edefcb</code> ("Add annealing to main training file (#72)"). A cooldown launched
+            from the release code would have run the ordinary warmup-cosine path (<a href="../register/#D130">D130</a>, class E)
+            <span class="src">from the code</span>. The step also changed. V-JEPA clipped gradients at norm 10 after warmup and
+            ramped EMA and weight decay; V-JEPA 2 fixes both, and no trainer in <code>vjepa2</code>, whether
+            <code>app/vjepa</code>, <code>app/vjepa_droid</code> or <code>app/vjepa_2_1</code>, clips gradients anywhere. The step
+            calls <code>scaler.unscale_</code> and then nothing uses it (<a href="../register/#D131">D131</a>). The loss and its
+            layer-normed EMA targets are V-JEPA's, unchanged.
+          </p>
+
+          <figure class="figure" id="fig-p4-drift">
+            <div class="figure-head">
+              <span class="figure-label">Figure {{N}}</span>
+              <p class="figure-title">Where the shipped configs and code depart from the papers, across V-JEPA 2, 2-AC and 2.1</p>
+            </div>
+            <div class="figure-body">
+              <table style="min-width: 640px">
+                <thead><tr><th>setting</th><th>paper</th><th>shipped config or code</th><th>finding</th></tr></thead>
+                <tbody>
+                  <tr><td colspan="4" style="background: var(--paper-soft)"><strong>V-JEPA 2 (ViT-g; 2506.09985v1)</strong></td></tr>
+                  <tr><td>Data mix</td><td>VideoMix22M: SSv2 0.056, Kinetics 0.188, HowTo100M 0.318, curated YT1B 0.188, ImageNet 0.250 (Table 1)</td><td>K710 0.335, SSv2 0.100, HowTo100M 0.565: no YT1B, no images</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D109">D109</a> · C</td></tr>
+                  <tr><td>Steps</td><td>"252K" iterations (§2.2); 252K + 12K cooldown (Fig. 5)</td><td>800 × 300 = 240K, then a separate cooldown config</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D110">D110</a> · C</td></tr>
+                  <tr><td>Cooldown end LR</td><td>1e-6 (Table 9)</td><td>≈ 1.058e-4: the run stops at 80% of the ramp</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D121">D121</a> · D</td></tr>
+                  <tr><td>Cooldown length</td><td>12K steps</td><td>384 px: 40 × 300 = 12K; 256 px: 4 × 30 = 120</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D110">D110</a> · C</td></tr>
+                  <tr><td>ViT-L / ViT-H pretrain</td><td>(the released models)</td><td>10 epochs = 3K steps, inside a 12K warmup</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D110">D110</a> · C</td></tr>
+                  <tr><td>Cooldown flag</td><td>—</td><td>release-day trainer ignored <code>is_anneal</code> until 2025-08-15</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D130">D130</a> · E</td></tr>
+                  <tr><td colspan="4" style="background: var(--paper-soft)"><strong>V-JEPA 2-AC (Droid post-training)</strong></td></tr>
+                  <tr><td>Clip length</td><td>16 frames, T = 15 (§3.1)</td><td>8 frames at 4 fps: 2 s, 7 teacher-forced steps</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D111">D111</a> · C</td></tr>
+                  <tr><td>Action sampling</td><td>L1 ball, radius 0.075 (§4.1)</td><td>box: each xyz coordinate clipped to ±maxnorm</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D112">D112</a> · C</td></tr>
+                  <tr><td colspan="4" style="background: var(--paper-soft)"><strong>V-JEPA 2.1 (ViT-G; 2603.14482v3)</strong></td></tr>
+                  <tr><td>λ, video / image</td><td>0.5 / 0.7 (Table 12)</td><td>0.5 / 0.5</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D113">D113</a> · C</td></tr>
+                  <tr><td>Deep-supervision levels</td><td>blocks 12, 24, 36, 48, "equally spaced"</td><td>blocks 12, 24, 38, 48</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D113">D113</a> · C</td></tr>
+                  <tr><td>Data</td><td>VisionMix163M: YT-1B 0.720, LVD-142M images</td><td>the V-JEPA 2 three-source mix and ImageNet-1K</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D113">D113</a> · C</td></tr>
+                  <tr><td>Global batch</td><td>128 clips + 2,304 images</td><td>3,072 clips + 4,608 images (arithmetic)</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D113">D113</a> · C</td></tr>
+                  <tr><td>LR and steps</td><td>135K steps, warmup to 5.25e-4</td><td>6e-4 constant for 1,000 × 300 = 300K</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D113">D113</a> · C</td></tr>
+                  <tr><td>Cooldown resolution</td><td>384-px video, 512-px images</td><td>256 px for both</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D113">D113</a> · C</td></tr>
+                  <tr><td>Gram loss</td><td>related work only</td><td>undocumented switches, off, weight 10.0</td><td style="background: var(--purple-soft); white-space: nowrap"><a href="../register/#D113">D113</a> · C</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="figure-caption">
+              Paper column: the paper at the version read, with its section or table. Shipped column: the configs and trainers at
+              <code>vjepa2@204698b45b</code>, read in code; the 2.1 batch is arithmetic from the trainer. The 2-AC and 2.1 rows are
+              discussed in their own sections below.
+            </p>
+          </figure>
