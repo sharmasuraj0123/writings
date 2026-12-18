@@ -14,7 +14,7 @@ meta.json keys: title, status_pill, kicker, dek, byline (text after "Suraj Sharm
 The chrome (tokens, CSS, threadbar, floating TOC, rail, masthead, footer, paper.js) is copied
 byte-for-byte from TEMPLATE, so every post stays self-contained and identical in chrome (AGENTS.md §5).
 """
-import html.parser, json, re, sys, os, pathlib
+import html.parser, json, re, subprocess, sys, os, pathlib
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE = HERE / "liveblocks-for-xo-space" / "index.html"
@@ -129,6 +129,9 @@ def build(slugdir: pathlib.Path):
 </html>
 """
     (slugdir / "index.html").write_text(out, encoding="utf-8")
+    # Author markup comes from feed.xml, so a piece not in the feed yet gets it on the next run.
+    subprocess.run([sys.executable, str(HERE / "tools" / "add-article-jsonld.py"), "--write", "--only", meta["canonical_slug"]],
+                   cwd=HERE, check=True, stdout=sys.stderr)
     return validate(slugdir)
 
 def validate(slugdir: pathlib.Path):
