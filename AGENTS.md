@@ -30,6 +30,7 @@ contract you follow every time you create or edit a page.
 <head>   description · author · theme-color #ffffff · icon ../assets/favicon.svg
          canonical https://quirq.ai/<slug>/ · og:* + twitter:* incl. og:image
          <title>… — XO Research</title> · inline <style> (tokens + chrome + page CSS)
+         Article JSON-LD before </head>, written by tools/add-article-jsonld.py (§7)
 <body>
   <div class="progress" aria-hidden="true"></div>
   <header class="threadbar">        XO logo + "Writings" + author status
@@ -133,6 +134,9 @@ ARIA per the flagship.
    not guess), `thumbnail`, `attachments`.
 5. Add the `feed.xml` item (link/guid `https://quirq.ai/<slug>/`, RFC-822
    pubDate, description = one-line dek).
+   Then run `python3 tools/add-article-jsonld.py --write` (author markup, read
+   from the feed item) and `python3 tools/make-sitemap.py`. Never edit the
+   `kp:article` block by hand.
 6. Rebuild the landing-page search index: `python3 tools/build-search-index.py`
    (writes `search-index.json`; the post is still found by title and topics
    without it, but not by its body text).
